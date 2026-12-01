@@ -9,7 +9,7 @@ target_include_directories(native_app_glue PUBLIC
 
 find_package(OpenXR REQUIRED CONFIG)
 
-add_library(depth3d SHARED main.cpp decoder.cpp net.cpp audio.cpp)
+add_library(depth3d SHARED main.cpp decoder.cpp net.cpp audio.cpp ui.cpp)
 target_include_directories(depth3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
 

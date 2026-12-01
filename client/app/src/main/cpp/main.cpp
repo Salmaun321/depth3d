@@ -17,6 +17,8 @@
 #include <openxr/openxr_platform.h>
 
 #include <cmath>
+#include <ctime>
+#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -24,6 +26,7 @@
 #include "decoder.h"
 #include "net.h"
 #include "protocol.h"
+#include "ui.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Depth3D", __VA_ARGS__)
 #define XR(x)                                                                \
@@ -35,7 +38,8 @@
 constexpr bool kFlipVertical = false;  // inverta se a imagem aparecer de cabeca para baixo
 
 // ---- Ajustes da tela virtual (controlados pelos controles e salvos no headset) ----
-// Direito: analogico cima/baixo = zoom | esquerda/direita = curvatura | A = cor de fundo | B = resetar
+// Direito: analogico cima/baixo = zoom | esquerda/direita = curvatura | A = fundo / ambiente | B = resetar
+//          clique no analogico = navegador de arquivos
 // Esquerdo: analogico cima/baixo = distancia | esquerda/direita = -10 s / +10 s (player)
 //           X = play/pause (player) | Y = alternar 2D/3D
 struct Settings {
@@ -54,6 +58,7 @@ static const float kBgColors[][3] = {
     {0.85f, 0.85f, 0.85f},  // branco suave
 };
 constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
+constexpr int kBgAmbient = kNumBg;  // ultimo estado do botao A: extensao ambiente das bordas
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
 
 constexpr int kW = proto::kMaxW, kH = proto::kMaxH;  // tamanho maximo do swapchain
@@ -99,6 +104,38 @@ struct App {
     std::vector<XrSwapchainImageOpenGLESKHR> bgImages;
     GLuint bgFbo = 0;
     int bgRendered = -1;
+
+    // Swapchains auxiliares (ambiente, barra de andamento, navegador)
+    struct Sc { XrSwapchain sc = XR_NULL_HANDLE; std::vector<GLuint> fbos; int w = 0, h = 0; };
+    Sc ambSc, barSc, uiSc;
+    Ui ui;
+    GLuint ambProg = 0, ambTex = 0;
+    GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1;
+    GLint locVidRect = -1, locVidMono = -1, locVidAmb = -1, locAmbScale = -1, locAmbFlip = -1;
+    float contentRect[4] = {0, 0, 1, 1};
+    bool ambValid = false, ambDirty = false, ambRendered = false;
+    float ambEx = 3.f, ambEy = 3.f;
+    XrAction actMenu = XR_NULL_HANDLE;
+    bool prevMenu = false;
+    // Barra de andamento
+    uint32_t lastStatusSeq = 0;
+    bool lastPaused = false, lastPlayer = false, barVisible = false;
+    double barUntil = 0, lastPosS = 0, lastStatusT = 0;
+    // Navegador
+    struct Entry { char type; std::string label, key; unsigned long long sizeMB; };
+    struct Browser {
+        bool open = false, loading = false, dirty = true;
+        std::string path, error;
+        std::vector<std::string> titles;
+        std::vector<int> selStack;
+        std::vector<Entry> items;
+        int sel = 0, scroll = 0;
+        uint32_t reqId = 0;
+        float repeatT = 0;
+        int repeatDir = 0, pendingSel = 0;
+        double reqT = 0;
+    } br;
+    std::string lastName;
 
     AImageReader* reader = nullptr;
     Decoder* dec = nullptr;
@@ -149,8 +186,10 @@ static bool initGl(App& s) {
         uniform bool uFlip;
         uniform vec2 uScale;  // recorte: o decodificador pode alocar linhas extras (ex. 2176)
         out vec2 vUv;
+        out vec2 vEye;
         void main() {
             vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+            vEye = vec2(p.x, 1.0 - p.y);
             vUv = vec2(p.x, uFlip ? p.y : 1.0 - p.y) * uScale;
             gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
         })";
@@ -159,12 +198,21 @@ static bool initGl(App& s) {
         precision highp float;
         uniform samplerExternalOES uTex;
         uniform bool uLinearize;
+        uniform vec4 uRect;   // area util (sem barras pretas) no olho
+        uniform bool uMono;
+        uniform bool uAmbient;
         in vec2 vUv;
+        in vec2 vEye;
         out vec4 oColor;
         vec3 srgbToLinear(vec3 c) {
             return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
         }
         void main() {
+            vec2 e = vec2(uMono ? vEye.x : fract(vEye.x * 2.0), vEye.y);
+            if (uAmbient && (e.x < uRect.x || e.y < uRect.y || e.x > uRect.z || e.y > uRect.w)) {
+                oColor = vec4(0.0);  // barras pretas ficam transparentes: o ambiente aparece por tras
+                return;
+            }
             vec3 c = texture(uTex, vUv).rgb;
             oColor = vec4(uLinearize ? srgbToLinear(c) : c, 1.0);
         })";
@@ -175,6 +223,52 @@ static bool initGl(App& s) {
     s.locLinearize = glGetUniformLocation(s.program, "uLinearize");
     s.locFlip = glGetUniformLocation(s.program, "uFlip");
     s.locScale = glGetUniformLocation(s.program, "uScale");
+    s.locVidRect = glGetUniformLocation(s.program, "uRect");
+    s.locVidMono = glGetUniformLocation(s.program, "uMono");
+    s.locVidAmb = glGetUniformLocation(s.program, "uAmbient");
+
+    // Shader da extensao ambiente: estica e desfoca as cores das bordas para fora do conteudo.
+    const char* afs = R"(#version 320 es
+        precision highp float;
+        uniform sampler2D uAmb;
+        uniform vec4 uRect;     // conteudo dentro da tela (0..1)
+        uniform vec2 uE;        // tamanho da camada ambiente em "telas"
+        uniform float uAspect;  // largura/altura da tela
+        uniform bool uLin;
+        in vec2 vUv;
+        out vec4 o;
+        void main() {
+            vec2 p = (vUv - 0.5) * uE + 0.5;                  // coordenadas da tela
+            vec2 q = (p - uRect.xy) / (uRect.zw - uRect.xy);  // coordenadas do conteudo
+            vec2 outside = max(max(-q, q - 1.0), 0.0) * (uRect.zw - uRect.xy);
+            float d = length(outside * vec2(uAspect, 1.0));   // distancia fora do conteudo (em alturas de tela)
+            float r = 0.03 + d * 0.35;                         // desfoque cresce com a distancia
+            vec3 c = vec3(0.0);
+            for (int j = -2; j <= 2; ++j)
+                for (int i = -2; i <= 2; ++i)
+                    c += texture(uAmb, clamp(q + vec2(float(i), float(j)) * r * 0.5, 0.0, 1.0)).rgb;
+            c /= 25.0;
+            if (uLin) c = pow(c, vec3(2.2));
+            float a = exp(-d * 1.4) * 0.85;                    // some aos poucos na periferia
+            o = vec4(c * a, a);
+        })";
+    s.ambProg = glCreateProgram();
+    glAttachShader(s.ambProg, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(s.ambProg, compile(GL_FRAGMENT_SHADER, afs));
+    glLinkProgram(s.ambProg);
+    s.locAmbRect = glGetUniformLocation(s.ambProg, "uRect");
+    s.locAmbE = glGetUniformLocation(s.ambProg, "uE");
+    s.locAmbAspect = glGetUniformLocation(s.ambProg, "uAspect");
+    s.locAmbLin = glGetUniformLocation(s.ambProg, "uLin");
+    s.locAmbScale = glGetUniformLocation(s.ambProg, "uScale");
+    s.locAmbFlip = glGetUniformLocation(s.ambProg, "uFlip");
+    glGenTextures(1, &s.ambTex);
+    glBindTexture(GL_TEXTURE_2D, s.ambTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    s.ui.init();
     glGenVertexArrays(1, &s.vao);
 
     glGenTextures(1, &s.extTex);
@@ -290,6 +384,30 @@ static bool initXr(App& s) {
     xrEnumerateSwapchainImages(s.bgSwapchain, nb, &nb, (XrSwapchainImageBaseHeader*)s.bgImages.data());
     glGenFramebuffers(1, &s.bgFbo);
 
+    auto makeSc = [&](App::Sc& sc, int w, int h) {
+        XrSwapchainCreateInfo ci2 = swc;
+        ci2.width = w;
+        ci2.height = h;
+        if (XR_FAILED(xrCreateSwapchain(s.session, &ci2, &sc.sc))) return false;
+        uint32_t n = 0;
+        xrEnumerateSwapchainImages(sc.sc, 0, &n, nullptr);
+        std::vector<XrSwapchainImageOpenGLESKHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+        xrEnumerateSwapchainImages(sc.sc, n, &n, (XrSwapchainImageBaseHeader*)imgs.data());
+        sc.fbos.resize(n);
+        glGenFramebuffers(n, sc.fbos.data());
+        for (uint32_t i = 0; i < n; ++i) {
+            glBindFramebuffer(GL_FRAMEBUFFER, sc.fbos[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, imgs[i].image, 0);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        sc.w = w;
+        sc.h = h;
+        return true;
+    };
+    makeSc(s.ambSc, 512, 288);
+    makeSc(s.barSc, 1600, 160);
+    makeSc(s.uiSc, 1600, 1000);
+
     // Acoes dos controles.
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy(asci.actionSetName, "tela");
@@ -308,6 +426,7 @@ static bool initXr(App& s) {
     mkAction("botao_b", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actB);
     mkAction("botao_x", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actX);
     mkAction("botao_y", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actY);
+    mkAction("menu", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actMenu);
     auto path = [&](const char* str) { XrPath p = XR_NULL_PATH; xrStringToPath(s.instance, str, &p); return p; };
     const XrActionSuggestedBinding binds[] = {
         {s.actStickR, path("/user/hand/right/input/thumbstick")},
@@ -316,6 +435,8 @@ static bool initXr(App& s) {
         {s.actB, path("/user/hand/right/input/b/click")},
         {s.actX, path("/user/hand/left/input/x/click")},
         {s.actY, path("/user/hand/left/input/y/click")},
+        {s.actMenu, path("/user/hand/right/input/thumbstick/click")},
+        {s.actMenu, path("/user/hand/left/input/thumbstick/click")},
     };
     for (const char* prof : {"/interaction_profiles/bytedance/pico4_controller",
                              "/interaction_profiles/oculus/touch_controller"}) {
@@ -417,6 +538,9 @@ static void renderToSwapchain(App& s) {
     glUniform1i(s.locLinearize, s.srgbSwapchain ? 1 : 0);
     glUniform1i(s.locFlip, kFlipVertical ? 1 : 0);
     glUniform2f(s.locScale, s.scaleU, s.scaleV);
+    glUniform4f(s.locVidRect, s.contentRect[0], s.contentRect[1], s.contentRect[2], s.contentRect[3]);
+    glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
+    glUniform1i(s.locVidAmb, (s.set.bg == kBgAmbient && s.ambValid) ? 1 : 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     glBindVertexArray(s.vao);
@@ -432,7 +556,7 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    if (fscanf(f, "%f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg) == 4 && t.bg >= 0 && t.bg < kNumBg) s.set = t;
+    if (fscanf(f, "%f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg) == 4 && t.bg >= 0 && t.bg <= kBgAmbient) s.set = t;
     fclose(f);
 }
 
@@ -444,6 +568,276 @@ static void saveSettings(App& s) {
 }
 
 static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+
+static double nowS() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static GLuint acquireSc(App::Sc& sc) {
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(sc.sc, &ai, &idx))) return 0;
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(sc.sc, &wi);
+    return sc.fbos[idx];
+}
+
+static void releaseSc(App::Sc& sc) {
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(sc.sc, &ri);
+}
+
+// ---------------------------------------------------------------- navegador de arquivos
+
+static void requestList(App& s, const std::string& path, int restoreSel) {
+    auto& b = s.br;
+    b.path = path;
+    b.loading = true;
+    b.error.clear();
+    b.items.clear();
+    b.pendingSel = restoreSel;
+    b.reqId++;
+    b.reqT = nowS();
+    b.dirty = true;
+    if (s.rx) s.rx->sendCommand(proto::CMD_LIST, (int32_t)b.reqId, path);
+}
+
+static void pollBrowser(App& s) {
+    auto& b = s.br;
+    uint32_t id;
+    std::string text;
+    if (s.rx && s.rx->takeListing(id, text) && id == b.reqId) {
+        b.items.clear();
+        std::stringstream ss(text);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (line.size() < 2 || line[1] != '|') continue;
+            std::vector<std::string> f;
+            size_t st = 2;
+            for (;;) {
+                size_t k = line.find('|', st);
+                f.push_back(line.substr(st, k == std::string::npos ? std::string::npos : k - st));
+                if (k == std::string::npos) break;
+                st = k + 1;
+            }
+            const char t = line[0];
+            if (t == 'A') b.items.push_back({'A', f[0], "", 0});
+            else if (t == 'D' && f.size() >= 2) b.items.push_back({'D', f[0], f[1], 0});
+            else if (t == 'F' && f.size() >= 2) b.items.push_back({'F', f[0], f[0], strtoull(f[1].c_str(), nullptr, 10)});
+            else if (t == 'E') b.error = f[0];
+        }
+        b.loading = false;
+        b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
+        b.dirty = true;
+    }
+    if (b.open && b.loading && nowS() - b.reqT > 1.5 && s.rx) {  // UDP perdido: pede de novo
+        b.reqT = nowS();
+        s.rx->sendCommand(proto::CMD_LIST, (int32_t)b.reqId, b.path);
+    }
+}
+
+static void toggleBrowser(App& s) {
+    s.br.open = !s.br.open;
+    s.br.dirty = true;
+    if (s.br.open && s.br.items.empty() && !s.br.loading) requestList(s, s.br.path, 0);
+}
+
+static void browserInput(App& s, float ry, bool aEdge, bool bEdge, float dt) {
+    auto& b = s.br;
+    const int dir = ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0);  // analogico para cima = item anterior
+    int move = 0;
+    if (dir != b.repeatDir) { move = dir; b.repeatT = 0.35f; b.repeatDir = dir; }
+    else if (dir != 0 && (b.repeatT -= dt) <= 0) { move = dir; b.repeatT = 0.08f; }
+    if (move && !b.items.empty()) {
+        b.sel = std::min(std::max(b.sel + move, 0), (int)b.items.size() - 1);
+        b.dirty = true;
+    }
+    if (aEdge && !b.items.empty() && !b.loading) {
+        const auto e = b.items[b.sel];
+        if (e.type == 'A') {
+            s.rx->sendCommand(proto::CMD_DESKTOP);
+            b.open = false;
+        } else if (e.type == 'D') {
+            b.titles.push_back(e.label);
+            b.selStack.push_back(b.sel);
+            requestList(s, b.path.empty() ? e.key : b.path + "/" + e.key, 0);
+        } else if (e.type == 'F') {
+            s.rx->sendCommand(proto::CMD_OPEN, 0, b.path + "/" + e.key);
+            b.open = false;
+        }
+        b.dirty = true;
+    }
+    if (bEdge) {
+        if (b.path.empty()) { b.open = false; return; }
+        size_t k = b.path.find_last_of('/');
+        std::string parent = k == std::string::npos ? "" : b.path.substr(0, k);
+        if (!b.titles.empty()) b.titles.pop_back();
+        int sel = 0;
+        if (!b.selStack.empty()) { sel = b.selStack.back(); b.selStack.pop_back(); }
+        requestList(s, parent, sel);
+    }
+}
+
+static void renderBrowser(App& s) {
+    auto& b = s.br;
+    if (!b.dirty) return;
+    GLuint fbo = acquireSc(s.uiSc);
+    if (!fbo) return;
+    Ui& ui = s.ui;
+    const int W = s.uiSc.w, H = s.uiSc.h;
+    ui.begin(fbo, W, H, s.srgbSwapchain);
+    ui.rect(0, 0, W, H, 0x16181DF2);
+    ui.rect(0, 0, W, 90, 0x23262EFF);
+    std::string title = "Mídia";
+    for (auto& t : b.titles) title += "  /  " + t;
+    ui.text(40, 60, title, 42, 0xFFFFFFFF, W - 80);
+
+    const float top = 110, rowH = 62;
+    const int vis = 13, n = (int)b.items.size();
+    if (b.sel < b.scroll) b.scroll = b.sel;
+    if (b.sel >= b.scroll + vis) b.scroll = b.sel - vis + 1;
+    for (int i = b.scroll; i < n && i < b.scroll + vis; ++i) {
+        const auto& e = b.items[i];
+        const float y = top + (i - b.scroll) * rowH;
+        if (i == b.sel) ui.rect(20, y, W - 40, rowH - 6, 0x3D6DE0FF);
+        if (e.type == 'D') {
+            ui.rect(44, y + 12, 18, 8, 0xE8B84AFF);
+            ui.rect(44, y + 18, 38, 26, 0xE8B84AFF);
+        } else if (e.type == 'F') {
+            ui.rect(44, y + 10, 34, 36, 0x4F8FE8FF);
+            ui.tri(55, y + 18, 55, y + 38, 70, y + 28, 0xFFFFFFFF);
+        } else {
+            ui.rect(44, y + 12, 38, 28, 0x55C27AFF);
+            ui.rect(56, y + 40, 14, 6, 0x55C27AFF);
+        }
+        float maxLabel = W - 160;
+        if (e.type == 'F' && e.sizeMB > 0) {
+            char sz[32];
+            if (e.sizeMB >= 1024) snprintf(sz, sizeof(sz), "%.1f GB", e.sizeMB / 1024.0);
+            else snprintf(sz, sizeof(sz), "%llu MB", e.sizeMB);
+            const float w = ui.textWidth(sz, 30);
+            ui.text(W - 50 - w, y + 40, sz, 30, 0xC8CCD6FF);
+            maxLabel -= w + 40;
+        }
+        ui.text(104, y + 42, e.label, 36, 0xFFFFFFFF, maxLabel);
+    }
+    if (b.loading) ui.text(60, top + 50, "Carregando...", 36, 0xC8CCD6FF);
+    else if (!b.error.empty()) ui.text(60, top + 50, b.error, 36, 0xFF7A7AFF);
+    else if (n == 0) ui.text(60, top + 50, "Nenhum vídeo nesta pasta", 36, 0xC8CCD6FF);
+    if (n > vis) {  // barra de rolagem
+        const float trackH = vis * rowH, h = trackH * vis / n;
+        ui.rect(W - 14, top, 6, trackH, 0xFFFFFF20);
+        ui.rect(W - 14, top + (trackH - h) * b.scroll / (n - vis), 6, h, 0xFFFFFF90);
+    }
+    ui.rect(0, H - 70, W, 70, 0x23262EFF);
+    ui.text(40, H - 24, "A abrir  ·  B voltar  ·  Analógico cima/baixo navegar  ·  Clique no analógico fecha", 28, 0xAEB4C0FF, W - 80);
+    ui.end();
+    releaseSc(s.uiSc);
+    b.dirty = false;
+}
+
+// ---------------------------------------------------------------- barra de andamento
+
+static void fmtTime(double sec, char* out, size_t n) {
+    int t = (int)(sec < 0 ? 0 : sec);
+    if (t >= 3600) snprintf(out, n, "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
+    else snprintf(out, n, "%d:%02d", t / 60, t % 60);
+}
+
+static void updateBar(App& s) {
+    if (!s.rx) return;
+    const Receiver::Status st = s.rx->status();
+    const double now = nowS();
+    if (!st.valid || !(st.flags & proto::ST_PLAYER)) { s.barVisible = false; s.lastPlayer = false; return; }
+    bool render = false;
+    if (st.seq != s.lastStatusSeq) {
+        const double pos = st.posMs / 1000.0;
+        const bool paused = (st.flags & proto::ST_PAUSED) != 0;
+        const double expected = s.lastPosS + (s.lastPaused ? 0.0 : now - s.lastStatusT);
+        if (!s.lastPlayer || paused != s.lastPaused || fabs(pos - expected) > 2.5 || st.name != s.lastName)
+            s.barUntil = now + 4.0;  // inicio, pausa/play, pulo ou outro arquivo
+        s.lastPosS = pos;
+        s.lastStatusT = now;
+        s.lastPaused = paused;
+        s.lastPlayer = true;
+        s.lastName = st.name;
+        s.lastStatusSeq = st.seq;
+        render = true;
+    }
+    const bool visible = s.lastPaused || now < s.barUntil;
+    if (visible && (render || !s.barVisible)) {
+        GLuint fbo = acquireSc(s.barSc);
+        if (fbo) {
+            Ui& ui = s.ui;
+            const int W = s.barSc.w, H = s.barSc.h;
+            ui.begin(fbo, W, H, s.srgbSwapchain);
+            ui.rect(0, 0, W, H, 0x101216D9);
+            if (s.lastPaused) {
+                ui.rect(44, 36, 18, 58, 0xFFFFFFFF);
+                ui.rect(76, 36, 18, 58, 0xFFFFFFFF);
+            } else {
+                ui.tri(44, 34, 44, 96, 98, 65, 0xFFFFFFFF);
+            }
+            const double dur = st.durMs / 1000.0;
+            char a[16], b[16], t[48];
+            fmtTime(s.lastPosS, a, sizeof(a));
+            fmtTime(dur, b, sizeof(b));
+            snprintf(t, sizeof(t), "%s / %s", a, b);
+            const float tw = ui.textWidth(t, 36);
+            ui.text(W - 40 - tw, 72, t, 36, 0xFFFFFFFF);
+            ui.text(130, 72, s.lastName, 36, 0xFFFFFFFF, W - 130 - tw - 80);
+            const float x0 = 130, tw2 = W - 170, frac = dur > 0 ? (float)std::min(1.0, s.lastPosS / dur) : 0.f;
+            ui.rect(x0, 108, tw2, 12, 0xFFFFFF40);
+            ui.rect(x0, 108, tw2 * frac, 12, 0x3D8BFFFF);
+            ui.rect(x0 + tw2 * frac - 7, 100, 14, 28, 0xFFFFFFFF);
+            ui.end();
+            releaseSc(s.barSc);
+        }
+    }
+    s.barVisible = visible;
+}
+
+// ---------------------------------------------------------------- extensao ambiente
+
+static void updateAmbient(App& s, float angle) {
+    std::vector<uint8_t> rgb;
+    uint16_t r[4];
+    if (s.rx && s.rx->takeAmbient(rgb, r)) {
+        glBindTexture(GL_TEXTURE_2D, s.ambTex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, proto::kAmbW, proto::kAmbH, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+        for (int i = 0; i < 4; ++i) s.contentRect[i] = r[i] / 65535.f;
+        s.ambValid = true;
+        s.ambDirty = true;
+    }
+    const float ex = angle > 0.01f ? std::min(3.f, 6.0f / angle) : 3.f;  // cilindro: no maximo ~340 graus
+    if (ex != s.ambEx) { s.ambEx = ex; s.ambDirty = true; }
+    if (s.set.bg != kBgAmbient || !s.ambValid || (!s.ambDirty && s.ambRendered)) return;
+    GLuint fbo = acquireSc(s.ambSc);
+    if (!fbo) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, s.ambSc.w, s.ambSc.h);
+    glDisable(GL_BLEND);
+    glUseProgram(s.ambProg);
+    glUniform2f(s.locAmbScale, 1.f, 1.f);
+    glUniform1i(s.locAmbFlip, 0);
+    glUniform4f(s.locAmbRect, s.contentRect[0], s.contentRect[1], s.contentRect[2], s.contentRect[3]);
+    glUniform2f(s.locAmbE, s.ambEx, s.ambEy);
+    const int eyeW = s.dec->mono() ? s.vidW : s.vidW / 2;
+    glUniform1f(s.locAmbAspect, eyeW / (float)std::max(1, s.vidH));
+    glUniform1i(s.locAmbLin, s.srgbSwapchain ? 1 : 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s.ambTex);
+    glBindVertexArray(s.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    releaseSc(s.ambSc);
+    s.ambDirty = false;
+    s.ambRendered = true;
+}
 
 static void handleInput(App& s, float dt) {
     XrActiveActionSet aas{s.actionSet, XR_NULL_PATH};
@@ -479,11 +873,25 @@ static void handleInput(App& s, float dt) {
     // analogico esquerdo para os lados: pula 10 s (um pulo por empurrao)
     if (fabsf(l.x) > 0.7f && s.seekArmed && s.rx) { s.rx->sendCommand(proto::CMD_SEEK, l.x > 0 ? 10 : -10); s.seekArmed = false; }
     if (fabsf(l.x) < 0.3f) s.seekArmed = true;
+    const bool menu = btn(s.actMenu);
+    if (menu && !s.prevMenu) toggleBrowser(s);
+    s.prevMenu = menu;
+    if (s.br.open) {  // navegador aberto: analogico e A/B controlam a lista
+        browserInput(s, r.y, a && !s.prevA, b && !s.prevB, dt);
+        s.prevA = a;
+        s.prevB = b;
+        return;
+    }
     bool moving = false;
     if (r.y != 0) { s.set.width = clampf(s.set.width * expf(r.y * dt * 0.9f), 0.8f, 12.f); moving = true; }
     if (r.x != 0 && s.hasCylinder) { s.set.curve = clampf(s.set.curve + r.x * dt * 0.5f, 0.f, 1.f); moving = true; }
     if (l.y != 0) { s.set.distance = clampf(s.set.distance - l.y * dt * 1.2f, 0.6f, 8.f); moving = true; }
-    if (a && !s.prevA) { s.set.bg = (s.set.bg + 1) % kNumBg; s.settingsDirty = true; }
+    if (a && !s.prevA) {
+        s.set.bg = (s.set.bg + 1) % (kNumBg + 1);
+        s.settingsDirty = true;
+        s.ambRendered = false;
+        LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : "cor");
+    }
     if (b && !s.prevB) { s.set = Settings{}; s.settingsDirty = true; }
     s.prevA = a;
     s.prevB = b;
@@ -502,7 +910,7 @@ static void renderBackground(App& s) {
     glBindFramebuffer(GL_FRAMEBUFFER, s.bgFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.bgImages[idx].image, 0);
     glViewport(0, 0, 128, 64);
-    const float* c = kBgColors[s.set.bg];
+    const float* c = kBgColors[s.set.bg == kBgAmbient ? 0 : s.set.bg];
     auto lin = [&](float v) { return s.srgbSwapchain ? powf(v, 2.2f) : v; };
     glClearColor(lin(c[0]), lin(c[1]), lin(c[2]), 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -520,14 +928,21 @@ static void renderFrame(App& s) {
     xrBeginFrame(s.session, &fbi);
 
     handleInput(s, fs.predictedDisplayPeriod * 1e-9f);
+    pollBrowser(s);
     renderBackground(s);
+    const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
+    updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);
     if (updateVideoTexture(s)) renderToSwapchain(s);
+    updateBar(s);
+    if (s.br.open) renderBrowser(s);
 
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pviews[2];
     XrCompositionLayerQuad quads[2];
     XrCompositionLayerCylinderKHR cyls[2];
-    const XrCompositionLayerBaseHeader* layers[3];
+    XrCompositionLayerQuad ambQ, barQ, uiQ;
+    XrCompositionLayerCylinderKHR ambC;
+    const XrCompositionLayerBaseHeader* layers[8];
     uint32_t layerCount = 0;
     if (fs.shouldRender) {
         // Fundo colorido (camada de projecao que cobre toda a visao).
@@ -557,6 +972,40 @@ static void renderFrame(App& s) {
             const int eyeW = mono ? s.vidW : s.vidW / 2;
             const float height = s.set.width * s.vidH / (float)eyeW;
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
+
+            // Extensao ambiente: camada grande atras da tela, 0,4 m mais longe.
+            if (s.set.bg == kBgAmbient && s.ambValid && s.ambRendered) {
+                XrSwapchainSubImage asub{};
+                asub.swapchain = s.ambSc.sc;
+                asub.imageRect = {{0, 0}, {s.ambSc.w, s.ambSc.h}};
+                if (curved) {
+                    const float angle = s.set.curve * kMaxCurveRad, radius = s.set.width / angle;
+                    const float ra = radius + 0.4f, aa = angle * s.ambEx;
+                    const float ha = height * s.ambEy * ra / radius;
+                    ambC = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+                    ambC.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    ambC.space = s.space;
+                    ambC.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                    ambC.subImage = asub;
+                    ambC.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+                    ambC.pose.position = {0.f, 0.f, radius - s.set.distance};
+                    ambC.radius = ra;
+                    ambC.centralAngle = aa;
+                    ambC.aspectRatio = ra * aa / ha;
+                    layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&ambC;
+                } else {
+                    const float k = (s.set.distance + 0.4f) / s.set.distance;
+                    ambQ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+                    ambQ.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    ambQ.space = s.space;
+                    ambQ.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                    ambQ.subImage = asub;
+                    ambQ.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+                    ambQ.pose.position = {0.f, 0.f, -(s.set.distance + 0.4f)};
+                    ambQ.size = {s.set.width * s.ambEx * k, height * s.ambEy * k};
+                    layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&ambQ;
+                }
+            }
             for (int eye = 0; eye < 2; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
@@ -569,6 +1018,7 @@ static void renderFrame(App& s) {
                     const float radius = s.set.width / angle;
                     XrCompositionLayerCylinderKHR& c = cyls[eye];
                     c = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+                    c.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                     c.space = s.space;
                     c.eyeVisibility = vis;
                     c.subImage = sub;
@@ -581,6 +1031,7 @@ static void renderFrame(App& s) {
                 } else {
                     XrCompositionLayerQuad& q = quads[eye];
                     q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+                    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                     q.space = s.space;
                     q.eyeVisibility = vis;
                     q.subImage = sub;
@@ -590,6 +1041,37 @@ static void renderFrame(App& s) {
                     layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&q;
                 }
             }
+
+            // Barra de andamento: na parte de baixo da tela, um pouco a frente.
+            if (s.barVisible) {
+                const float bw = std::min(s.set.width * 0.75f, 2.6f), bh = bw * s.barSc.h / s.barSc.w;
+                barQ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+                barQ.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                barQ.space = s.space;
+                barQ.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                barQ.subImage.swapchain = s.barSc.sc;
+                barQ.subImage.imageRect = {{0, 0}, {s.barSc.w, s.barSc.h}};
+                barQ.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+                barQ.pose.position = {0.f, -height * 0.5f + bh * 0.5f + height * 0.04f, -(s.set.distance - 0.08f)};
+                barQ.size = {bw, bh};
+                layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&barQ;
+            }
+        }
+
+        // Navegador de arquivos: painel a frente de tudo.
+        if (s.br.open) {
+            const float z = std::max(0.6f, std::min(s.set.distance - 0.15f, 1.6f));
+            const float w = 1.5f * z / 1.6f;
+            uiQ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+            uiQ.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            uiQ.space = s.space;
+            uiQ.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            uiQ.subImage.swapchain = s.uiSc.sc;
+            uiQ.subImage.imageRect = {{0, 0}, {s.uiSc.w, s.uiSc.h}};
+            uiQ.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+            uiQ.pose.position = {0.f, 0.f, -z};
+            uiQ.size = {w, w * s.uiSc.h / s.uiSc.w};
+            layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&uiQ;
         }
     }
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
