@@ -1,0 +1,26 @@
+#pragma once
+#include <cuda_runtime.h>
+#include <cstdint>
+
+// Captura (BGRA) -> tensor RGB planar normalizado na resolucao do modelo.
+void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s);
+
+// min/max da saida do modelo (bits de float >= 0, mm[0]=min, mm[1]=max).
+void launchMinMax(const float* d, int n, unsigned int* mm, cudaStream_t s);
+
+// Normaliza para [0,1] e aplica suavizacao temporal (anti-flicker) com reset por pixel em cortes de cena.
+void launchTemporal(const float* raw, float* hist, int n, float mn, float mx,
+                    float alpha, float cut, bool reset, cudaStream_t s);
+
+// Upsample guiado (joint bilateral) da profundidade baixa-res para a resolucao do olho,
+// alinhando as bordas da profundidade as bordas reais da imagem.
+void launchUpsample(const float* lo, int lw, int lh, cudaTextureObject_t guide,
+                    float* hi, int w, int h, cudaStream_t s);
+
+// DIBR por forward-warp com z-buffer (atomicMax): gera os dois olhos em buf (2w x h).
+void launchWarp(cudaTextureObject_t src, const float* depth, int w, int h,
+                unsigned long long* buf, float maxDisp, float conv, bool swapEyes, cudaStream_t s);
+
+// Preenche oclusoes usando sempre o pixel de FUNDO vizinho e escreve o SBS final (ARGB para NVENC).
+void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
+                int maxSearch, cudaStream_t s);

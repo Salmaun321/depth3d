@@ -1,0 +1,114 @@
+#include "decoder.h"
+#include "net.h"
+#include "protocol.h"
+#include <android/log.h>
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Depth3D", __VA_ARGS__)
+
+// Extrai VPS/SPS/PPS (NAL 32/33/34) do access unit para usar como csd-0.
+static std::vector<uint8_t> extractParamSets(const std::vector<uint8_t>& d) {
+    std::vector<size_t> starts;  // posicao do primeiro byte de cada NAL
+    for (size_t i = 0; i + 3 <= d.size(); ++i)
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) { starts.push_back(i + 3); i += 2; }
+    std::vector<uint8_t> csd;
+    for (size_t k = 0; k < starts.size(); ++k) {
+        size_t s = starts[k];
+        size_t e = (k + 1 < starts.size()) ? starts[k + 1] - 3 : d.size();
+        while (e > s && d[e - 1] == 0) --e;  // remove zero extra de start code de 4 bytes
+        if (s >= d.size()) continue;
+        int type = (d[s] >> 1) & 0x3f;
+        if (type >= 32 && type <= 34) {
+            const uint8_t sc[4] = {0, 0, 0, 1};
+            csd.insert(csd.end(), sc, sc + 4);
+            csd.insert(csd.end(), d.begin() + s, d.begin() + e);
+        }
+    }
+    return csd;
+}
+
+bool Decoder::start(ANativeWindow* window, Receiver* rx) {
+    win_ = window;
+    rx_ = rx;
+    run_ = true;
+    th_ = std::thread(&Decoder::run, this);
+    return true;
+}
+
+void Decoder::stop() {
+    if (!run_.exchange(false)) return;
+    if (th_.joinable()) th_.join();
+    if (codec_) {
+        AMediaCodec_stop(codec_);
+        AMediaCodec_delete(codec_);
+        codec_ = nullptr;
+    }
+}
+
+bool Decoder::configure(const uint8_t* csd, size_t n) {
+    codec_ = AMediaCodec_createDecoderByType("video/hevc");
+    if (!codec_) { LOG("Sem decodificador HEVC"); return false; }
+    AMediaFormat* fmt = AMediaFormat_new();
+    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, proto::kStreamW);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, proto::kStreamH);
+    AMediaFormat_setBuffer(fmt, "csd-0", csd, n);
+    AMediaFormat_setInt32(fmt, "low-latency", 1);
+    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);  // Qualcomm (XR2)
+    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
+    AMediaFormat_setInt32(fmt, "priority", 0);
+    AMediaFormat_setInt32(fmt, "operating-rate", 120);
+    media_status_t st = AMediaCodec_configure(codec_, fmt, win_, nullptr, 0);
+    AMediaFormat_delete(fmt);
+    if (st != AMEDIA_OK) {
+        LOG("AMediaCodec_configure falhou: %d", st);
+        AMediaCodec_delete(codec_);
+        codec_ = nullptr;
+        return false;
+    }
+    AMediaCodec_start(codec_);
+    LOG("Decodificador HEVC %dx%d iniciado", proto::kStreamW, proto::kStreamH);
+    return true;
+}
+
+void Decoder::drain() {
+    AMediaCodecBufferInfo info;
+    for (;;) {
+        ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec_, &info, 0);
+        if (ob >= 0) AMediaCodec_releaseOutputBuffer(codec_, ob, true);  // renderiza na Surface
+        else if (ob == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || ob == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
+        else break;
+    }
+}
+
+void Decoder::run() {
+    std::vector<uint8_t> au;
+    bool key = false;
+    int64_t pts = 0;
+    while (run_) {
+        if (!rx_->pop(au, key, 20)) {
+            if (codec_) drain();
+            continue;
+        }
+        if (!codec_) {
+            std::vector<uint8_t> csd = extractParamSets(au);
+            if (csd.empty() || !key) { rx_->requestIdr(); continue; }
+            if (!configure(csd.data(), csd.size())) continue;
+        }
+        ssize_t ib = AMediaCodec_dequeueInputBuffer(codec_, 20000);
+        if (ib >= 0) {
+            size_t cap = 0;
+            uint8_t* p = AMediaCodec_getInputBuffer(codec_, ib, &cap);
+            size_t n = std::min(cap, au.size());
+            if (n < au.size()) LOG("Buffer de entrada pequeno (%zu < %zu)", cap, au.size());
+            memcpy(p, au.data(), n);
+            AMediaCodec_queueInputBuffer(codec_, ib, 0, n, pts, 0);
+            pts += 16666;
+        } else {
+            rx_->requestIdr();
+        }
+        drain();
+    }
+}

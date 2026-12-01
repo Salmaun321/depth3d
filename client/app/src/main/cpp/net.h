@@ -1,0 +1,49 @@
+#pragma once
+#include <netinet/in.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+// Recebe os pacotes UDP, remonta os frames HEVC e recupera perdas com a paridade XOR.
+class Receiver {
+public:
+    ~Receiver() { stop(); }
+    bool start();
+    void stop();
+    bool pop(std::vector<uint8_t>& au, bool& key, int timeoutMs);
+    void requestIdr();
+
+private:
+    struct Pending {
+        uint32_t bytes = 0;
+        int dataCount = 0;
+        bool key = false;
+        int got = 0;
+        std::vector<uint8_t> data;
+        std::vector<uint8_t> have;
+        std::vector<std::vector<uint8_t>> parity;
+    };
+    void loop();
+    void onPacket(const uint8_t* p, int n, const sockaddr_in& from);
+    void tryRecover(Pending& f, int g);
+
+    int sock_ = -1;
+    std::thread th_;
+    std::atomic<bool> run_{false};
+    sockaddr_in server_{};
+    std::atomic<bool> haveServer_{false};
+
+    std::map<uint32_t, Pending> pend_;
+    uint32_t lastDelivered_ = 0;
+    bool anyDelivered_ = false;
+
+    std::deque<std::pair<std::vector<uint8_t>, bool>> q_;
+    std::mutex qMx_;
+    std::condition_variable qCv_;
+    std::atomic<int64_t> lastIdrMs_{0};
+};
