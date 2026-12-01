@@ -88,8 +88,9 @@ static void onFinishEffects(effect_runtime* rt, command_list* cmd, resource_view
     const resource_desc cd = dev->get_resource_desc(bb);
     if (cd.texture.samples > 1) return;
 
-    // depth buffer escolhido pelo ReShade (aba "Add-ons" > Generic Depth), via o efeito Depth3D.fx
-    const effect_texture_variable var = rt->find_texture_variable("Depth3D.fx", "Depth3D_Depth");
+    // depth do jogo ja copiado pelo efeito Depth3D.fx para uma textura R32F (formato que pode ser compartilhado
+    // entre DirectX 12 e 11, ao contrario dos formatos de depth/stencil dos jogos)
+    const effect_texture_variable var = rt->find_texture_variable("Depth3D.fx", "Depth3D_Out");
     if (!var.handle) return;
     resource_view srv{};
     rt->get_texture_binding(var, &srv, nullptr);

@@ -32,7 +32,7 @@ private:
     ComPtr<ID3D11Buffer> cb_;
     HANDLE map_ = nullptr;
     const gameshare::Header* sh_ = nullptr;
-    uint32_t generation_ = 0, lastFrame_ = 0;
+    uint32_t generation_ = 0, lastFrame_ = 0, failedGeneration_ = 0;
     ULONGLONG lastFrameTick_ = 0;
     bool open_ = false;
     int w_ = 0, h_ = 0, dw_ = 0, dh_ = 0;

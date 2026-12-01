@@ -79,18 +79,29 @@ bool GameSource::openTextures() {
     closeTextures();
     HANDLE proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, sh_->pid);
     if (!proc) { printf("Jogo: sem permissao para acessar o processo do jogo (rode os dois no mesmo nivel de admin).\n"); return false; }
-    auto openOne = [&](uint64_t h, ComPtr<ID3D11Texture2D>& tex) {
+    auto openOne = [&](uint64_t h, ComPtr<ID3D11Texture2D>& tex, const char* what, int i) {
         HANDLE mine = nullptr;
-        if (!h || !DuplicateHandle(proc, (HANDLE)(uintptr_t)h, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        if (!h) { printf("Jogo: %s[%d] sem handle.\n", what, i); return false; }
+        if (!DuplicateHandle(proc, (HANDLE)(uintptr_t)h, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            printf("Jogo: DuplicateHandle(%s[%d]) falhou, erro %lu.\n", what, i, GetLastError());
             return false;
+        }
         HRESULT hr = dev1_->OpenSharedResource1(mine, IID_PPV_ARGS(&tex));
         CloseHandle(mine);
+        if (FAILED(hr)) printf("Jogo: OpenSharedResource1(%s[%d], formato %u) falhou: 0x%08lx.\n", what, i,
+                               what[0] == 'i' ? sh_->colorFormat : sh_->depthFormat, (unsigned long)hr);
         return SUCCEEDED(hr);
     };
     bool ok = true;
-    for (int i = 0; i < gameshare::kSlots && ok; ++i) ok = openOne(sh_->color[i], srcC_[i]) && openOne(sh_->depth[i], srcD_[i]);
+    for (int i = 0; i < gameshare::kSlots && ok; ++i)
+        ok = openOne(sh_->color[i], srcC_[i], "imagem", i) && openOne(sh_->depth[i], srcD_[i], "depth", i);
     CloseHandle(proc);
-    if (!ok) { printf("Jogo: falha ao abrir as texturas compartilhadas (o jogo esta na mesma placa de video?).\n"); closeTextures(); return false; }
+    if (!ok) {
+        printf("Jogo: nao foi possivel abrir as texturas do jogo; tentarei de novo quando o jogo recria-las.\n");
+        failedGeneration_ = sh_->generation;
+        closeTextures();
+        return false;
+    }
 
     w_ = (int)sh_->width; h_ = (int)sh_->height; dw_ = (int)sh_->depthWidth; dh_ = (int)sh_->depthHeight;
     const DXGI_FORMAT cv = colorView(sh_->colorFormat, hdr_), dv = depthView(sh_->depthFormat);
@@ -149,7 +160,10 @@ bool GameSource::available() {
         UnmapViewOfFile(sh_); CloseHandle(map_); sh_ = nullptr; map_ = nullptr;
         return false;
     }
-    if (!open_ || sh_->generation != generation_) return openTextures();
+    if (!open_ || sh_->generation != generation_) {
+        if (sh_->generation == failedGeneration_) return false;  // ja falhou para estas texturas: nao insiste
+        return openTextures();
+    }
     return true;
 }
 
