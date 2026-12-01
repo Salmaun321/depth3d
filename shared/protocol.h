@@ -27,7 +27,27 @@ enum : uint8_t {
     PKT_LIST    = 23,  // servidor -> cliente: listagem de pasta (texto), frameId = id do pedido, em fatias
     PKT_SUB     = 24,  // servidor -> cliente: legenda atual (frameId = id da legenda), em fatias
     PKT_SUBTRACKS = 25,  // servidor -> cliente: lista de faixas de legenda (texto), em fatias
+    PKT_PING    = 30,  // cliente -> servidor: payload = uint64 tempo do cliente (us)
+    PKT_PONG    = 31,  // servidor -> cliente: payload = uint64 tempo do cliente + uint64 tempo do servidor (us)
+    PKT_STATS   = 32,  // cliente -> servidor: ClientStats
+    PKT_SRVSTATS = 33, // servidor -> cliente: texto com os tempos do servidor
+    PKT_NACK    = 34,  // cliente -> servidor: frameId + lista de indices (uint16) de pacotes perdidos
+    PKT_LOSS    = 35,  // cliente -> servidor: frame perdido de vez (frameId) -> recuperacao de referencia
 };
+
+// Estatisticas que o Pico envia a cada 0,5 s (valores do ultimo intervalo, exceto os medios).
+#pragma pack(push, 1)
+struct ClientStats {
+    uint32_t rxPackets, rxBytes;   // recebidos no intervalo
+    uint32_t lostPackets;          // pacotes de dados que nao chegaram (antes da correcao)
+    uint32_t fecRecovered;         // recuperados pela paridade
+    uint32_t nackSent, retransRecv;
+    uint32_t framesOk, framesLost; // frames entregues / perdidos de vez
+    uint32_t freezeMs;             // tempo congelado esperando recuperacao
+    float rttMs, jitterMs, latencyMs, decodeMs;
+    int16_t linkMbps, rssi, freqMHz, reserved;
+};
+#pragma pack(pop)
 
 // Conteudo de PKT_SUB: SubHeader seguido de texto UTF-8 (SUB_TEXT) ou de retangulos (SUB_BITMAP):
 //   por retangulo: uint16 x, y, w, h normalizados (0..65535 do quadro do video), uint16 pw, ph (pixels),
@@ -55,7 +75,9 @@ enum : uint16_t {
     CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
 };
 
-enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };  // MONO: mesma imagem nos dois olhos
+// MONO: mesma imagem nos dois olhos. RECOVERY: primeiro frame que referencia so frames validos apos uma perda.
+// RETRANS: pacote reenviado. Header.reserved (em video) = horario da captura no servidor (ms, modulo 65536).
+enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2, FLAG_RECOVERY = 4, FLAG_RETRANS = 8 };
 
 #pragma pack(push, 1)
 struct Header {

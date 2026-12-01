@@ -9,6 +9,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <map>
+#include <memory>
+#include "protocol.h"
 
 // Servidor UDP: descobre o Pico pelo HELLO dele, envia frames fatiados com
 // paridade XOR (FEC) e espalha o envio ao longo de paceMs para nao estourar o Wi-Fi.
@@ -40,10 +43,24 @@ public:
     void sendStatus(uint32_t posMs, uint32_t durMs, uint8_t flags, const std::string& name);
     // Cores das bordas (kAmbW x kAmbH RGB) + retangulo do conteudo (0..65535).
     void sendAmbient(const uint8_t* rgb, const uint16_t rect[4]);
-    void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key);
+    void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, bool recovery, uint16_t captureMs);
+    // Frame perdido de vez no Pico (-1 = nenhum).
+    int64_t takeLoss() { return lostFrame_.exchange(-1); }
+    // Ultimas estatisticas do Pico (valid=false se ainda nao chegaram).
+    bool clientStats(proto::ClientStats& st);
+    void sendSrvStats(const std::string& text);
+    std::atomic<uint32_t> retransSent{0};
 
 private:
-    struct Item { std::vector<uint8_t> data; uint32_t id; bool key; };
+    struct Item { std::shared_ptr<std::vector<uint8_t>> data; uint32_t id; bool key, recovery; uint16_t capMs; };
+    void sendPacket(const Item& it, int idx, bool retrans, const sockaddr_in& to);
+    void handleNack(const uint8_t* payload, int len, uint32_t frameId);
+    std::mutex histMx_;
+    std::map<uint32_t, Item> history_;  // ultimos frames enviados (para reenvio)
+    std::atomic<int64_t> lostFrame_{-1};
+    std::mutex statsMx_;
+    proto::ClientStats cstats_{};
+    bool cstatsValid_ = false;
     void recvLoop();
     void sendLoop();
     void sendFrame(const Item& it);

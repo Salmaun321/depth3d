@@ -52,7 +52,7 @@ void UdpServer::stop() {
 }
 
 void UdpServer::recvLoop() {
-    uint8_t buf[2048];
+    uint8_t buf[4096];
     while (run_) {
         sockaddr_in from{};
         int fl = sizeof(from);
@@ -77,6 +77,29 @@ void UdpServer::recvLoop() {
                 }
             } else if (h.type == PKT_IDR_REQ) {
                 idrReq_ = true;
+            } else if (h.type == PKT_PING && h.len >= 8) {
+                uint8_t pong[sizeof(Header) + 16];
+                Header r{};
+                r.magic = kMagic;
+                r.type = PKT_PONG;
+                r.len = 16;
+                LARGE_INTEGER f, c;
+                QueryPerformanceFrequency(&f);
+                QueryPerformanceCounter(&c);
+                uint64_t srvUs = (uint64_t)(c.QuadPart * 1000000.0 / f.QuadPart);
+                memcpy(pong, &r, sizeof(r));
+                memcpy(pong + sizeof(r), buf + sizeof(Header), 8);
+                memcpy(pong + sizeof(r) + 8, &srvUs, 8);
+                sendto(sock_, (const char*)pong, sizeof(pong), 0, (sockaddr*)&from, sizeof(from));
+            } else if (h.type == PKT_STATS && h.len >= sizeof(ClientStats)) {
+                std::lock_guard<std::mutex> lk(statsMx_);
+                memcpy(&cstats_, buf + sizeof(Header), sizeof(ClientStats));
+                cstatsValid_ = true;
+            } else if (h.type == PKT_NACK) {
+                handleNack(buf + sizeof(Header), std::min<int>(h.len, n - (int)sizeof(Header)), h.frameId);
+            } else if (h.type == PKT_LOSS) {
+                int64_t cur = lostFrame_.load();
+                if ((int64_t)h.frameId > cur) lostFrame_ = (int64_t)h.frameId;
             } else if (h.type == PKT_CMD) {
                 std::string payload;
                 if (h.len > 0 && n >= (int)sizeof(Header) + h.len)
@@ -104,10 +127,16 @@ void UdpServer::recvLoop() {
     }
 }
 
-void UdpServer::submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key) {
+void UdpServer::submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, bool recovery, uint16_t captureMs) {
+    Item it{std::make_shared<std::vector<uint8_t>>(std::move(au)), frameId, key, recovery, captureMs};
+    {
+        std::lock_guard<std::mutex> lk(histMx_);
+        history_[frameId] = it;
+        while (history_.size() > 12) history_.erase(history_.begin());
+    }
     {
         std::lock_guard<std::mutex> lk(qMx_);
-        q_.push_back(Item{std::move(au), frameId, key});
+        q_.push_back(it);
     }
     qCv_.notify_one();
 }
@@ -126,29 +155,63 @@ void UdpServer::sendLoop() {
     }
 }
 
+// Monta e envia o pacote de dados idx (ou, se idx >= dataCount, a paridade do grupo idx - dataCount).
+void UdpServer::sendPacket(const Item& it, int idx, bool retrans, const sockaddr_in& to) {
+    const std::vector<uint8_t>& au = *it.data;
+    const int P = kPayload, G = kFecGroup;
+    const int dataCount = (int)((au.size() + P - 1) / P);
+    uint8_t pkt[sizeof(Header) + kPayload];
+    Header* h = (Header*)pkt;
+    h->magic = kMagic;
+    h->flags = (it.key ? FLAG_KEYFRAME : 0) | (mono_ ? FLAG_MONO : 0) | (it.recovery ? FLAG_RECOVERY : 0) |
+               (retrans ? FLAG_RETRANS : 0);
+    h->frameId = it.id;
+    h->frameBytes = (uint32_t)au.size();
+    h->dataCount = (uint16_t)dataCount;
+    h->streamW = streamW_;
+    h->streamH = streamH_;
+    h->reserved = it.capMs;
+    if (idx < dataCount) {
+        const size_t off = (size_t)idx * P;
+        const int len = (int)std::min<size_t>(P, au.size() - off);
+        h->type = PKT_VIDEO;
+        h->idx = (uint16_t)idx;
+        h->len = (uint16_t)len;
+        memcpy(pkt + sizeof(Header), au.data() + off, len);
+        sendto(sock_, (const char*)pkt, (int)sizeof(Header) + len, 0, (sockaddr*)&to, sizeof(to));
+    } else {
+        const int g = idx - dataCount;
+        const int first = g * G, last = std::min(first + G, dataCount);
+        uint8_t* par = pkt + sizeof(Header);
+        memset(par, 0, P);
+        for (int i = first; i < last; ++i) {
+            const size_t off = (size_t)i * P;
+            const int len = (int)std::min<size_t>(P, au.size() - off);
+            for (int k = 0; k < len; ++k) par[k] ^= au[off + k];
+        }
+        h->type = PKT_PARITY;
+        h->idx = (uint16_t)g;
+        h->len = (uint16_t)P;
+        sendto(sock_, (const char*)pkt, (int)sizeof(Header) + P, 0, (sockaddr*)&to, sizeof(to));
+    }
+}
+
 void UdpServer::sendFrame(const Item& it) {
     sockaddr_in to;
     {
         std::lock_guard<std::mutex> lk(clientMx_);
         to = client_;
     }
-    const std::vector<uint8_t>& au = it.data;
     const int P = kPayload, G = kFecGroup;
-    const int dataCount = (int)((au.size() + P - 1) / P);
-    if (dataCount == 0 || dataCount > 65535) return;
+    const int dataCount = (int)((it.data->size() + P - 1) / P);
+    if (dataCount == 0 || dataCount > 60000) return;
     const int groups = (dataCount + G - 1) / G;
-    const int total = dataCount + groups;
-
-    std::vector<uint8_t> pkt(sizeof(Header) + P);
-    std::vector<uint8_t> parity(P);
-    Header* h = (Header*)pkt.data();
 
     LARGE_INTEGER freq, t0, t;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
     // ritmo constante: cada pacote leva o tempo que ele ocupa num link de linkMbps_
     const double perPktMs = (sizeof(Header) + P) * 8.0 / (linkMbps_ * 1000.0);
-    (void)total;
     int sent = 0;
     auto pace = [&] {
         ++sent;
@@ -159,59 +222,44 @@ void UdpServer::sendFrame(const Item& it) {
             _mm_pause();
         }
     };
-
     for (int g = 0; g < groups; ++g) {
-        std::fill(parity.begin(), parity.end(), 0);
         const int first = g * G, last = std::min(first + G, dataCount);
-        for (int i = first; i < last; ++i) {
-            const size_t off = (size_t)i * P;
-            const int len = (int)std::min<size_t>(P, au.size() - off);
-            h->magic = kMagic;
-            h->type = PKT_VIDEO;
-            h->flags = (it.key ? FLAG_KEYFRAME : 0) | (mono_ ? FLAG_MONO : 0);
-            h->frameId = it.id;
-            h->frameBytes = (uint32_t)au.size();
-            h->idx = (uint16_t)i;
-            h->dataCount = (uint16_t)dataCount;
-            h->len = (uint16_t)len;
-            h->streamW = streamW_;
-            h->streamH = streamH_;
-            h->reserved = 0;
-            memcpy(pkt.data() + sizeof(Header), au.data() + off, len);
-            for (int k = 0; k < len; ++k) parity[k] ^= au[off + k];
-            sendto(sock_, (const char*)pkt.data(), (int)sizeof(Header) + len, 0, (sockaddr*)&to, sizeof(to));
-            pace();
-        }
-        h->type = PKT_PARITY;
-        h->idx = (uint16_t)g;
-        h->len = (uint16_t)P;
-        memcpy(pkt.data() + sizeof(Header), parity.data(), P);
-        sendto(sock_, (const char*)pkt.data(), (int)pkt.size(), 0, (sockaddr*)&to, sizeof(to));
+        for (int i = first; i < last; ++i) { sendPacket(it, i, false, to); pace(); }
+        sendPacket(it, dataCount + g, false, to);
         pace();
     }
 }
 
-void UdpServer::sendAudio(const int16_t* samples, int frames, int channels, int rate) {
-    if (!hasClient_) return;
+void UdpServer::handleNack(const uint8_t* payload, int len, uint32_t frameId) {
+    Item it;
+    {
+        std::lock_guard<std::mutex> lk(histMx_);
+        auto f = history_.find(frameId);
+        if (f == history_.end()) return;
+        it = f->second;
+    }
     sockaddr_in to;
     {
         std::lock_guard<std::mutex> lk(clientMx_);
         to = client_;
     }
-    const int bytes = frames * channels * 2;
-    if (bytes <= 0 || bytes > kPayload) return;
-    uint8_t pkt[sizeof(Header) + kPayload];
-    Header h{};
-    h.magic = kMagic;
-    h.type = PKT_AUDIO;
-    h.frameId = audioSeq_++;
-    h.frameBytes = (uint32_t)rate;
-    h.dataCount = (uint16_t)channels;
-    h.len = (uint16_t)bytes;
-    memcpy(pkt, &h, sizeof(h));
-    memcpy(pkt + sizeof(h), samples, bytes);
-    sendto(sock_, (const char*)pkt, (int)sizeof(h) + bytes, 0, (sockaddr*)&to, sizeof(to));
+    const int dataCount = (int)((it.data->size() + kPayload - 1) / kPayload);
+    for (int k = 0; k + 1 < len; k += 2) {
+        uint16_t idx;
+        memcpy(&idx, payload + k, 2);
+        if (idx < dataCount) { sendPacket(it, idx, true, to); retransSent++; }
+    }
 }
+
+bool UdpServer::clientStats(proto::ClientStats& st) {
+    std::lock_guard<std::mutex> lk(statsMx_);
+    if (!cstatsValid_) return false;
+    st = cstats_;
+    cstatsValid_ = false;
+    return true;
+}
+
+void UdpServer::sendSrvStats(const std::string& text) { sendChunks(PKT_SRVSTATS, 0, text); }
 
 std::string UdpServer::takeOpenRequest() {
     std::lock_guard<std::mutex> lk(openMx_);

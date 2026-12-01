@@ -25,6 +25,11 @@
 #include "net_udp.h"
 #include "protocol.h"
 #include "video_source.h"
+#include "optical_flow.h"
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <atomic>
 
 using clk = std::chrono::steady_clock;
 
@@ -48,6 +53,9 @@ struct Config {
     int audioDelayMs = 0;  // + atrasa o audio, - adianta
     bool loop = false;
     std::vector<std::string> media;  // pastas de midia navegaveis pelo Pico
+    int preset = 4;        // NVENC P1 (rapido) .. P7 (qualidade)
+    int aiEvery = 1;       // intervalo minimo (em frames) entre execucoes da IA de profundidade
+    bool flow = true;      // optical flow para levar a profundidade entre frames
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -75,6 +83,9 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--audio-delay") c.audioDelayMs = atoi(next());
         else if (a == "--loop") c.loop = true;
         else if (a == "--media") c.media.push_back(next());
+        else if (a == "--preset") c.preset = atoi(next());
+        else if (a == "--ai-every") c.aiEvery = std::max(1, atoi(next()));
+        else if (a == "--no-flow") c.flow = false;
         else if (a == "--res") {
             int w = 0, h = 0;
             if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
@@ -141,54 +152,124 @@ static cudaTextureObject_t makeTexture(cudaArray_t arr) {
         }                                                                                     \
     } while (0)
 
-// Conversao 2D -> 3D (IA de profundidade + DIBR) e montagem do frame de saida.
+static uint64_t nowUs() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)(c.QuadPart * 1000000.0 / f.QuadPart);
+}
+
+// Conversao 2D -> 3D. A IA de profundidade roda em paralelo (stream proprio); quando o resultado de um
+// frame anterior fica pronto, o optical flow o "carrega" ate o frame atual. Entre resultados, o mapa de
+// profundidade acompanha o movimento pelo optical flow. Sem optical flow, roda de forma sincrona como antes.
 struct Pipeline {
-    int W = 0, H = 0, OW = 0;
+    int W = 0, H = 0, OW = 0, lw = 0, lh = 0, ln = 0;
     DepthTRT depth;
-    float* hist = nullptr;
+    OpticalFlow flow;
+    bool flowOn = false;
+    float* hist[2] = {};
+    int hc = 0;
+    float* fresh[2] = {};
     float* depthHi = nullptr;
     unsigned long long* zbuf = nullptr;
-    uint8_t* out = nullptr;
+    uint8_t* out[2] = {};
     size_t pitch = 0;
     unsigned int* mmDev = nullptr;
-    unsigned int* mmHost = nullptr;
-    bool reset = true;
-    float emaMin = 0.f, emaMax = 1.f;
-    double msDepth = 0;
+    float* emaDev = nullptr;
+    cudaStream_t stAI = nullptr;
+    cudaEvent_t evPre = nullptr, evAI = nullptr;
+    bool aiBusy = false;
+    long long frameNo = 0, aiFrame = 0, lastAIStart = -1000;
+    int flowSlotOf[16];
+    std::atomic<bool> reset{true};
+    std::atomic<int> aiDone{0}, frames3d{0};
 
-    bool init(const Config& c) {
+    bool init(const Config& c, CUcontext ctx, cudaStream_t st) {
         W = c.streamW / 2; H = c.streamH; OW = c.streamW;
         if (!depth.load(c.engine)) return false;
-        const int ln = depth.outW() * depth.outH();
-        return cudaMalloc(&hist, ln * sizeof(float)) == cudaSuccess &&
-               cudaMalloc(&depthHi, (size_t)W * H * sizeof(float)) == cudaSuccess &&
-               cudaMalloc(&zbuf, (size_t)OW * H * sizeof(unsigned long long)) == cudaSuccess &&
-               cudaMallocPitch(&out, &pitch, (size_t)OW * 4, H) == cudaSuccess &&
-               cudaMalloc(&mmDev, 2 * sizeof(unsigned int)) == cudaSuccess &&
-               cudaMallocHost(&mmHost, 2 * sizeof(unsigned int)) == cudaSuccess;
+        lw = depth.outW(); lh = depth.outH(); ln = lw * lh;
+        bool ok = true;
+        for (int i = 0; i < 2; ++i) {
+            ok &= cudaMalloc(&hist[i], ln * sizeof(float)) == cudaSuccess;
+            ok &= cudaMalloc(&fresh[i], ln * sizeof(float)) == cudaSuccess;
+        }
+        size_t p2 = 0;
+        ok &= cudaMalloc(&depthHi, (size_t)W * H * sizeof(float)) == cudaSuccess;
+        ok &= cudaMalloc(&zbuf, (size_t)OW * H * sizeof(unsigned long long)) == cudaSuccess;
+        ok &= cudaMallocPitch(&out[0], &pitch, (size_t)OW * 4, H) == cudaSuccess;
+        ok &= cudaMallocPitch(&out[1], &p2, (size_t)OW * 4, H) == cudaSuccess;
+        ok &= cudaMalloc(&mmDev, 2 * sizeof(unsigned int)) == cudaSuccess;
+        ok &= cudaMalloc(&emaDev, 2 * sizeof(float)) == cudaSuccess;
+        cudaMemset(emaDev, 0, 2 * sizeof(float));
+        cudaStreamCreateWithFlags(&stAI, cudaStreamNonBlocking);
+        cudaEventCreateWithFlags(&evPre, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&evAI, cudaEventDisableTiming);
+        for (int& v : flowSlotOf) v = -1;
+        if (c.flow) flowOn = flow.init(ctx, lw, lh, st);
+        if (!flowOn) printf("Optical flow desligado: IA sincrona a cada frame.\n");
+        return ok;
     }
 
-    // Converte uma imagem 2D em SBS 3D (OW x H) em out.
-    void convert3D(cudaTextureObject_t tex, const Config& c, cudaStream_t st) {
-        auto t0 = clk::now();
-        const int lw = depth.outW(), lh = depth.outH(), ln = lw * lh;
-        launchPreprocess(tex, depth.input(), depth.inW(), depth.inH(), st);
-        depth.infer(st);
-        launchMinMax(depth.output(), ln, mmDev, st);
-        cudaMemcpyAsync(mmHost, mmDev, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
-        msDepth += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        float mn, mx;
-        memcpy(&mn, &mmHost[0], 4);
-        memcpy(&mx, &mmHost[1], 4);
-        if (reset) { emaMin = mn; emaMax = mx; }
-        else { emaMin += 0.1f * (mn - emaMin); emaMax += 0.1f * (mx - emaMax); }
-        launchTemporal(depth.output(), hist, ln, emaMin, emaMax, c.alpha, 0.15f, reset, st);
-        reset = false;
-        launchUpsample(hist, lw, lh, tex, depthHi, W, H, st);
+    void runAI(cudaTextureObject_t tex, cudaStream_t s, bool resetEma) {
+        launchPreprocess(tex, depth.input(), depth.inW(), depth.inH(), s);
+        depth.infer(s);
+        launchMinMax(depth.output(), ln, mmDev, s);
+        launchEma(mmDev, emaDev, resetEma, s);
+        launchNormalize(depth.output(), emaDev, fresh[0], ln, s);
+    }
+
+    // Converte uma imagem 2D em SBS 3D (OW x H) em out[buf].
+    void convert3D(cudaTextureObject_t tex, const Config& c, cudaStream_t st, int buf) {
+        ++frameNo;
+        ++frames3d;
+        const bool rst = reset.exchange(false);
+        if (rst) flow.reset();
+        const int slot = flowOn ? flow.run(tex, st) : -1;
+        flowSlotOf[frameNo % 16] = slot;
+
+        if (!flowOn || rst) {
+            if (aiBusy) { cudaStreamSynchronize(stAI); aiBusy = false; }
+            runAI(tex, st, rst);
+            launchMerge(fresh[0], hist[hc], ln, c.alpha, 0.15f, rst, st);
+            ++aiDone;
+        } else {
+            // 1) o historico acompanha o movimento ate este frame
+            if (slot >= 0) {
+                launchWarpFlow(hist[hc], hist[hc ^ 1], lw, lh, flow.flow(slot), flow.flowPitch(slot), flow.flowW(), flow.flowH(), st);
+                hc ^= 1;
+            }
+            // 2) resultado novo da IA? leva do frame em que foi calculado ate agora e junta
+            if (aiBusy && cudaEventQuery(evAI) == cudaSuccess) {
+                int a = 0;
+                for (long long f = aiFrame + 1; f <= frameNo; ++f) {
+                    const int sl = flowSlotOf[f % 16];
+                    if (sl < 0 || frameNo - f >= OpticalFlow::kRing) continue;
+                    launchWarpFlow(fresh[a], fresh[a ^ 1], lw, lh, flow.flow(sl), flow.flowPitch(sl), flow.flowW(), flow.flowH(), st);
+                    a ^= 1;
+                }
+                launchMerge(fresh[a], hist[hc], ln, c.alpha, 0.15f, false, st);
+                aiBusy = false;
+                ++aiDone;
+            }
+            // 3) dispara a proxima execucao da IA (em paralelo)
+            if (!aiBusy && frameNo - lastAIStart >= c.aiEvery) {
+                launchPreprocess(tex, depth.input(), depth.inW(), depth.inH(), st);
+                cudaEventRecord(evPre, st);
+                cudaStreamWaitEvent(stAI, evPre, 0);
+                depth.infer(stAI);
+                launchMinMax(depth.output(), ln, mmDev, stAI);
+                launchEma(mmDev, emaDev, false, stAI);
+                launchNormalize(depth.output(), emaDev, fresh[0], ln, stAI);
+                cudaEventRecord(evAI, stAI);
+                aiBusy = true;
+                aiFrame = frameNo;
+                lastAIStart = frameNo;
+            }
+        }
+        launchUpsample(hist[hc], lw, lh, tex, depthHi, W, H, st);
         cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
         launchWarp(tex, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
-        launchFill(zbuf, W, H, out, pitch, (int)c.maxDisp + 4, st);
+        launchFill(zbuf, W, H, out[buf], pitch, (int)c.maxDisp + 4, st);
     }
 };
 
@@ -200,7 +281,8 @@ struct EncoderHolder {
         if (enc && ew == w && eh == h && efps == fps) return true;
         enc.reset();
         enc = std::make_unique<NvencEncoder>();
-        if (!enc->init(ctx, ew, eh, efps, c.mbps, c.tenBit, (CUdeviceptr)p.out, p.pitch)) return false;
+        if (!enc->init(ctx, ew, eh, efps, c.mbps, c.tenBit, c.preset, {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch))
+            return false;
         w = ew; h = eh; fps = efps;
         net.setStreamSize(ew, eh);
         net.setMono(mono);
@@ -210,18 +292,77 @@ struct EncoderHolder {
 };
 
 struct Stats {
+    std::mutex mx;
     clk::time_point t = clk::now();
-    int frames = 0;
+    int frames = 0, recov = 0, idr = 0;
     double bytes = 0, procMs = 0, encMs = 0;
-    void add(double proc, double enc, size_t b) { ++frames; procMs += proc; encMs += enc; bytes += (double)b; }
-    void print(Pipeline& p, const char* extra) {
+    void addProc(double ms) { std::lock_guard<std::mutex> lk(mx); procMs += ms; }
+    void addEnc(double ms, size_t b, bool rec, bool key) {
+        std::lock_guard<std::mutex> lk(mx);
+        ++frames; encMs += ms; bytes += (double)b; recov += rec; idr += key;
+    }
+    // Imprime no console e envia o resumo ao Pico (1x por segundo).
+    void print(Pipeline& p, UdpServer& net, const char* extra) {
         if (clk::now() - t < std::chrono::seconds(1)) return;
+        std::lock_guard<std::mutex> lk(mx);
+        const int ai = p.aiDone.exchange(0), f3 = p.frames3d.exchange(0);
+        const uint32_t re = net.retransSent.exchange(0);
+        char line[256];
         if (frames) {
-            printf("%d fps | total %.1f ms (IA %.1f, NVENC %.1f) | %.0f Mbps%s\n", frames, procMs / frames,
-                   p.msDepth / frames, encMs / frames, bytes * 8 / 1e6, extra);
+            char aiTxt[48] = "2D";
+            if (f3) snprintf(aiTxt, sizeof(aiTxt), "IA %d/%d frames%s", ai, f3, p.flowOn ? " + flow" : "");
+            snprintf(line, sizeof(line), "%d fps | preparo %.1f ms, NVENC %.1f ms | %s | %.0f Mbps | reenvios %u, recup. %d, IDR %d",
+                     frames, procMs / frames, encMs / frames, aiTxt, bytes * 8 / 1e6, re, recov, idr);
+            printf("%s%s\n", line, extra);
+            net.sendSrvStats(line);
         }
-        frames = 0; bytes = 0; procMs = 0; encMs = 0; p.msDepth = 0;
+        proto::ClientStats cs;
+        if (net.clientStats(cs)) {
+            const double lossPct = cs.rxPackets ? 100.0 * cs.lostPackets / (cs.rxPackets + cs.lostPackets) : 0;
+            printf("  Pico: perda %.2f%% (FEC %u, reenvio %u) | RTT %.1f ms, jitter %.1f ms | latencia %.0f ms | "
+                   "Wi-Fi %d Mbps %d dBm %d MHz | frames perdidos %u, congelado %u ms\n",
+                   lossPct, cs.fecRecovered, cs.retransRecv, cs.rttMs, cs.jitterMs, cs.latencyMs, cs.linkMbps, cs.rssi,
+                   cs.freqMHz, cs.framesLost, cs.freezeMs);
+        }
+        frames = 0; bytes = 0; procMs = 0; encMs = 0; recov = 0; idr = 0;
         t = clk::now();
+    }
+};
+
+// Thread do NVENC: codifica o buffer N enquanto o laco principal ja prepara o N+1.
+struct EncodeThread {
+    struct Job { int buf; bool mono; int fps; uint32_t frameId; uint16_t capMs; };
+    std::thread th;
+    std::mutex mx;
+    std::condition_variable cv;
+    std::deque<Job> q;
+    bool busy[2] = {false, false};
+    bool run = true, failed = false;
+
+    int acquire() {  // espera um buffer livre
+        std::unique_lock<std::mutex> lk(mx);
+        cv.wait(lk, [&] { return !busy[0] || !busy[1] || failed; });
+        int b = !busy[0] ? 0 : 1;
+        busy[b] = true;
+        return b;
+    }
+    void release(int b) {  // buffer preparado mas nao enviado (ex.: frame descartado)
+        std::lock_guard<std::mutex> lk(mx);
+        busy[b] = false;
+        cv.notify_all();
+    }
+    void submit(const Job& j) {
+        std::lock_guard<std::mutex> lk(mx);
+        q.push_back(j);
+        cv.notify_all();
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mx);
+            run = false;
+            cv.notify_all();
+        }
+        if (th.joinable()) th.join();
     }
 };
 
@@ -292,7 +433,7 @@ int main() {
     CU_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
     Pipeline pipe;
-    if (!pipe.init(c)) return 1;
+    if (!pipe.init(c, cuCtx, stream)) return 1;
     const int W = pipe.W, H = pipe.H, OW = pipe.OW;
 
     UdpServer net;
@@ -301,7 +442,49 @@ int main() {
     EncoderHolder enc;
     Stats stats;
     uint32_t frameId = 0;
-    bool forceIdr = true;
+    std::atomic<bool> forceIdr{true};
+    EncodeThread encTh;
+    encTh.th = std::thread([&] {
+        cuCtxSetCurrent(cuCtx);
+        std::vector<uint8_t> au;
+        while (true) {
+            EncodeThread::Job j;
+            {
+                std::unique_lock<std::mutex> lk(encTh.mx);
+                encTh.cv.wait(lk, [&] { return !encTh.q.empty() || !encTh.run; });
+                if (!encTh.run) break;
+                j = encTh.q.front();
+                encTh.q.pop_front();
+            }
+            if (!enc.ensure(cuCtx, c, pipe, net, j.mono ? W : OW, H, j.fps, j.mono)) {
+                std::lock_guard<std::mutex> lk(encTh.mx);
+                encTh.failed = true;
+                encTh.cv.notify_all();
+                break;
+            }
+            // Perda no Pico: invalida o frame perdido como referencia (ou IDR se ja e antigo demais)
+            bool recovery = false;
+            const int64_t lost = net.takeLoss();
+            if (lost >= 0) {
+                if ((int64_t)j.frameId - lost <= 5 && enc.enc->invalidate((uint64_t)lost)) recovery = true;
+                else forceIdr = true;
+            }
+            const bool idr = net.takeIdrRequest() | forceIdr.exchange(false);
+            auto t0 = clk::now();
+            bool key = false;
+            if (!enc.enc->encode(j.buf, j.frameId, idr, au, key)) {
+                std::lock_guard<std::mutex> lk(encTh.mx);
+                encTh.failed = true;
+                encTh.cv.notify_all();
+                break;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            stats.addEnc(ms, au.size(), recovery && !key, key);
+            net.submit(std::move(au), j.frameId, key, recovery && !key, j.capMs);
+            au = std::vector<uint8_t>();
+            encTh.release(j.buf);
+        }
+    });
 
     // Extensao ambiente (64x36 RGB), enviada ~30x por segundo
     uint8_t* ambDev = nullptr;
@@ -320,17 +503,11 @@ int main() {
         net.sendAmbient(ambHost, rr);
     };
 
-    auto encodeAndSend = [&](bool mono, int fps, double procMs) -> bool {
-        if (!enc.ensure(cuCtx, c, pipe, net, mono ? W : OW, H, fps, mono)) return false;
-        auto t0 = clk::now();
-        const bool idr = net.takeIdrRequest() || forceIdr;
-        forceIdr = false;
-        std::vector<uint8_t> au;
-        bool key = false;
-        if (!enc.enc->encode(idr, au, key)) return false;
-        double encMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        stats.add(procMs + encMs, encMs, au.size());
-        net.submit(std::move(au), frameId++, key);
+    // Entrega o buffer preparado ao NVENC (em outra thread) e segue.
+    auto encodeAndSend = [&](int buf, bool mono, int fps, double procMs, uint16_t capMs) -> bool {
+        if (encTh.failed) return false;
+        stats.addProc(procMs);
+        encTh.submit({buf, mono, fps, frameId++, capMs});
         return true;
     };
     auto toggle2d = [&] {
@@ -377,7 +554,10 @@ int main() {
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
             if (clk::now() - lastStatus > std::chrono::seconds(1)) { net.sendStatus(0, 0, 0, ""); lastStatus = clk::now(); }
 
+            const int buf = encTh.acquire();
+            if (encTh.failed) return Next::Quit;
             auto t0 = clk::now();
+            const uint16_t capMs = (uint16_t)((nowUs() / 1000) & 0xFFFF);
             if (cudaGraphicsMapResources(1, &capRes, stream) != cudaSuccess) return Next::Quit;
             cudaArray_t arr;
             cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0);
@@ -395,8 +575,8 @@ int main() {
                 cudaDestroySurfaceObject(surf);
             }
             cudaTextureObject_t tex = makeTexture(arr);
-            if (c.mode2d) launchCopyToOut(tex, pipe.out, pipe.pitch, W, H, 0, stream);
-            else pipe.convert3D(tex, c, stream);
+            if (c.mode2d) launchCopyToOut(tex, pipe.out[buf], pipe.pitch, W, H, 0, stream);
+            else pipe.convert3D(tex, c, stream, buf);
             static const float full[4] = {0, 0, 1, 1};
             sendAmbient(tex, full);
             cudaStreamSynchronize(stream);
@@ -404,8 +584,8 @@ int main() {
             cudaGraphicsUnmapResources(1, &capRes, stream);
             double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
 
-            if (!encodeAndSend(c.mode2d, c.fps, procMs)) return Next::Quit;
-            stats.print(pipe, "");
+            if (!encodeAndSend(buf, c.mode2d, c.fps, procMs, capMs)) return Next::Quit;
+            stats.print(pipe, net, "");
 
             next += period;
             auto now = clk::now();
@@ -579,24 +759,27 @@ int main() {
             status(false);
             if (position() - pts > 2.0 / vfps) continue;  // atrasado: descarta
 
+            const int buf = encTh.acquire();
+            if (encTh.failed) return Next::Quit;
             auto t0 = clk::now();
+            const uint16_t capMs = (uint16_t)((nowUs() / 1000) & 0xFFFF);
             if (vid.stereo()) {
-                launchCopyToOut(vid.texLeft(), pipe.out, pipe.pitch, W, H, 0, stream);
-                if (!c.mode2d) launchCopyToOut(vid.texRight(), pipe.out, pipe.pitch, W, H, W, stream);
+                launchCopyToOut(vid.texLeft(), pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                if (!c.mode2d) launchCopyToOut(vid.texRight(), pipe.out[buf], pipe.pitch, W, H, W, stream);
             } else if (c.mode2d) {
-                launchCopyToOut(vid.texLeft(), pipe.out, pipe.pitch, W, H, 0, stream);
+                launchCopyToOut(vid.texLeft(), pipe.out[buf], pipe.pitch, W, H, 0, stream);
             } else {
-                pipe.convert3D(vid.texLeft(), c, stream);
+                pipe.convert3D(vid.texLeft(), c, stream, buf);
             }
             sendAmbient(vid.texLeft(), vid.contentRect());
             cudaStreamSynchronize(stream);
             double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-            if (!encodeAndSend(c.mode2d, vfps, procMs)) return Next::Quit;
+            if (!encodeAndSend(buf, c.mode2d, vfps, procMs, capMs)) return Next::Quit;
 
             char extra[64], posBuf[32];
             fmtTime(pts, posBuf);
             snprintf(extra, sizeof(extra), " | %s / %s", posBuf, durBuf);
-            stats.print(pipe, extra);
+            stats.print(pipe, net, extra);
         }
     };
 
@@ -611,6 +794,7 @@ int main() {
         }
     }
 
+    encTh.stop();
     net.stop();
     cudaGraphicsUnregisterResource(capRes);
     timeEndPeriod(1);

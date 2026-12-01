@@ -264,6 +264,61 @@ __global__ void kAmbient(cudaTextureObject_t src, float u0, float v0, float u1, 
     o[2] = (uint8_t)fminf(acc.z * k, 255.f);
 }
 
+__global__ void kLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float4 c = tex2D<float4>(src, (x + 0.5f) / w, (y + 0.5f) / h);
+    out[(size_t)y * pitch + x] = (uint8_t)__float2uint_rn(__saturatef(0.114f * c.x + 0.587f * c.y + 0.299f * c.z) * 255.f);
+}
+
+__global__ void kEma(const unsigned int* mm, float* ema, bool reset) {
+    float mn = __uint_as_float(mm[0]), mx = __uint_as_float(mm[1]);
+    if (reset || !(ema[1] > ema[0])) { ema[0] = mn; ema[1] = mx; }
+    else { ema[0] += 0.1f * (mn - ema[0]); ema[1] += 0.1f * (mx - ema[1]); }
+}
+
+__global__ void kNormalize(const float* raw, const float* ema, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float d = (fmaxf(raw[i], 0.f) - ema[0]) / fmaxf(ema[1] - ema[0], 1e-6f);
+    out[i] = fminf(fmaxf(d, 0.f), 1.f);
+}
+
+__device__ __forceinline__ float bilin(const float* m, int w, int h, float x, float y) {
+    x = fminf(fmaxf(x, 0.f), w - 1.001f);
+    y = fminf(fmaxf(y, 0.f), h - 1.001f);
+    int x0 = (int)x, y0 = (int)y;
+    float ax = x - x0, ay = y - y0;
+    const float* r0 = m + (size_t)y0 * w;
+    const float* r1 = r0 + w;
+    return (r0[x0] * (1 - ax) + r0[x0 + 1] * ax) * (1 - ay) + (r1[x0] * (1 - ax) + r1[x0 + 1] * ax) * ay;
+}
+
+__global__ void kWarpFlow(const float* src, float* dst, int w, int h, const short2* flow, size_t fpitch, int fw, int fh) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    // vetor (grade 4x4, S10.5) interpolado: do pixel atual para onde ele estava no frame anterior
+    float gx = fminf(fmaxf((x + 0.5f) / 4.f - 0.5f, 0.f), fw - 1.001f);
+    float gy = fminf(fmaxf((y + 0.5f) / 4.f - 0.5f, 0.f), fh - 1.001f);
+    int x0 = (int)gx, y0 = (int)gy;
+    float ax = gx - x0, ay = gy - y0;
+    auto F = [&](int xx, int yy) {
+        short2 v = reinterpret_cast<const short2*>(reinterpret_cast<const char*>(flow) + (size_t)yy * fpitch)[xx];
+        return make_float2(v.x / 32.f, v.y / 32.f);
+    };
+    float2 a = F(x0, y0), b = F(min(x0 + 1, fw - 1), y0), c = F(x0, min(y0 + 1, fh - 1)), d = F(min(x0 + 1, fw - 1), min(y0 + 1, fh - 1));
+    float fx = (a.x * (1 - ax) + b.x * ax) * (1 - ay) + (c.x * (1 - ax) + d.x * ax) * ay;
+    float fy = (a.y * (1 - ax) + b.y * ax) * (1 - ay) + (c.y * (1 - ax) + d.y * ax) * ay;
+    dst[(size_t)y * w + x] = bilin(src, w, h, x + fx, y + fy);
+}
+
+__global__ void kMerge(const float* fresh, float* hist, int n, float alpha, float cut, bool reset) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float d = fresh[i], p = hist[i];
+    hist[i] = (reset || fabsf(d - p) > cut) ? d : p + alpha * (d - p);
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -305,4 +360,18 @@ void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_
 void launchAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h,
                    cudaStream_t s) {
     kAmbient<<<grid2(w, h), kBlk, 0, s>>>(src, u0, v0, u1, v1, rgb, w, h);
+}
+void launchLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, cudaStream_t s) {
+    kLuma<<<grid2(w, h), kBlk, 0, s>>>(src, out, pitch, w, h);
+}
+void launchEma(const unsigned int* mm, float* ema, bool reset, cudaStream_t s) { kEma<<<1, 1, 0, s>>>(mm, ema, reset); }
+void launchNormalize(const float* raw, const float* ema, float* out, int n, cudaStream_t s) {
+    kNormalize<<<(n + 255) / 256, 256, 0, s>>>(raw, ema, out, n);
+}
+void launchWarpFlow(const float* src, float* dst, int w, int h, const short2* flow, size_t flowPitch, int fw, int fh,
+                    cudaStream_t s) {
+    kWarpFlow<<<grid2(w, h), kBlk, 0, s>>>(src, dst, w, h, flow, flowPitch, fw, fh);
+}
+void launchMerge(const float* fresh, float* hist, int n, float alpha, float cut, bool reset, cudaStream_t s) {
+    kMerge<<<(n + 255) / 256, 256, 0, s>>>(fresh, hist, n, alpha, cut, reset);
 }

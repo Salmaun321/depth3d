@@ -42,3 +42,16 @@ void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_
 // Media das cores do conteudo (retangulo u0,v0-u1,v1 da textura) em uma imagem pequena RGB (extensao ambiente).
 void launchAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h,
                    cudaStream_t s);
+
+// ---- profundidade com optical flow ----
+// Luminancia (8 bits) da textura em w x h para a entrada do optical flow.
+void launchLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, cudaStream_t s);
+// Atualiza o min/max suavizado (ema[0..1]) na GPU a partir de mm (bits de float), sem esperar a CPU.
+void launchEma(const unsigned int* mm, float* ema, bool reset, cudaStream_t s);
+// Normaliza a saida do modelo para 0..1 usando ema.
+void launchNormalize(const float* raw, const float* ema, float* out, int n, cudaStream_t s);
+// Leva o mapa src (do frame anterior) para o frame atual seguindo o fluxo (dst pode nao ser src).
+void launchWarpFlow(const float* src, float* dst, int w, int h, const short2* flow, size_t flowPitch, int fw, int fh,
+                    cudaStream_t s);
+// Junta a profundidade nova com o historico (no lugar): corta para a nova onde mudou muito.
+void launchMerge(const float* fresh, float* hist, int n, float alpha, float cut, bool reset, cudaStream_t s);

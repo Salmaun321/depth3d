@@ -12,8 +12,8 @@
         }                                                                   \
     } while (0)
 
-bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool tenBit,
-                        CUdeviceptr input, size_t pitch) {
+bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool tenBit, int presetNum,
+                        const std::vector<CUdeviceptr>& inputs, size_t pitch) {
     w_ = w; h_ = h; pitch_ = pitch;
     HMODULE lib = LoadLibraryA("nvEncodeAPI64.dll");  // vem com o driver NVIDIA
     if (!lib) { printf("nvEncodeAPI64.dll nao encontrada (driver NVIDIA).\n"); return false; }
@@ -28,7 +28,10 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     sp.apiVersion = NVENCAPI_VERSION;
     NV_CHECK(fn_.nvEncOpenEncodeSessionEx(&sp, &enc_));
 
-    const GUID preset = NV_ENC_PRESET_P5_GUID;  // P5: boa qualidade, ainda cabe em 16 ms a 7680x2160
+    static const GUID presets[7] = {NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID,
+                                    NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID};
+    presetNum = presetNum < 1 ? 1 : (presetNum > 7 ? 7 : presetNum);
+    const GUID preset = presets[presetNum - 1];  // P1 = mais rapido ... P7 = melhor qualidade
     const NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
     NV_ENC_PRESET_CONFIG pc{NV_ENC_PRESET_CONFIG_VER};
@@ -53,9 +56,9 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     NV_ENC_CONFIG_HEVC& hc = cfg.encodeCodecConfig.hevcConfig;
     hc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hc.repeatSPSPPS = 1;
-    hc.enableIntraRefresh = 1;           // espalha o "keyframe" em varios frames: sem picos no Wi-Fi
-    hc.intraRefreshPeriod = fps * 2;
-    hc.intraRefreshCnt = fps / 4;
+    // Sem intra refresh: as perdas sao recuperadas por reenvio de pacotes e invalidacao de referencia,
+    // e o intra refresh impede a codificacao dividida entre os 2 chips NVENC da 4090.
+    hc.maxNumRefFramesInDPB = 6;         // guarda frames antigos validos para usar como referencia apos uma perda
     hc.chromaFormatIDC = 1;
     hc.level = NV_ENC_LEVEL_AUTOSELECT;
     hc.tier = NV_ENC_TIER_HEVC_HIGH;
@@ -86,24 +89,38 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     NV_CHECK(fn_.nvEncCreateBitstreamBuffer(enc_, &bb));
     bs_ = bb.bitstreamBuffer;
 
-    NV_ENC_REGISTER_RESOURCE rr{NV_ENC_REGISTER_RESOURCE_VER};
-    rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-    rr.resourceToRegister = (void*)input;
-    rr.width = w;
-    rr.height = h;
-    rr.pitch = (uint32_t)pitch;
-    rr.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;  // bytes na memoria: B,G,R,A
-    rr.bufferUsage = NV_ENC_INPUT_IMAGE;
-    NV_CHECK(fn_.nvEncRegisterResource(enc_, &rr));
-    reg_ = rr.registeredResource;
+    int engines = 0;
+    {
+        NV_ENC_CAPS_PARAM cp{NV_ENC_CAPS_PARAM_VER};
+        cp.capsToQuery = NV_ENC_CAPS_NUM_ENCODER_ENGINES;
+        fn_.nvEncGetEncodeCaps(enc_, NV_ENC_CODEC_HEVC_GUID, &cp, &engines);
+    }
 
-    printf("NVENC HEVC %s %dx%d @ %d fps, %d Mbps CBR\n", tenBit ? "Main10" : "Main", w, h, fps, mbps);
+    for (CUdeviceptr input : inputs) {
+        NV_ENC_REGISTER_RESOURCE rr{NV_ENC_REGISTER_RESOURCE_VER};
+        rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        rr.resourceToRegister = (void*)input;
+        rr.width = w;
+        rr.height = h;
+        rr.pitch = (uint32_t)pitch;
+        rr.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;  // bytes na memoria: B,G,R,A
+        rr.bufferUsage = NV_ENC_INPUT_IMAGE;
+        NV_CHECK(fn_.nvEncRegisterResource(enc_, &rr));
+        reg_.push_back(rr.registeredResource);
+    }
+
+    printf("NVENC HEVC %s %dx%d @ %d fps, %d Mbps CBR, preset P%d, %d chip(s) NVENC%s\n", tenBit ? "Main10" : "Main", w, h,
+           fps, mbps, presetNum, engines, engines > 1 ? " (frame dividido entre eles)" : "");
     return true;
 }
 
-bool NvencEncoder::encode(bool forceIdr, std::vector<uint8_t>& out, bool& isKey) {
+bool NvencEncoder::invalidate(uint64_t frameId) {
+    return fn_.nvEncInvalidateRefFrames(enc_, frameId) == NV_ENC_SUCCESS;
+}
+
+bool NvencEncoder::encode(int buf, uint64_t frameId, bool forceIdr, std::vector<uint8_t>& out, bool& isKey) {
     NV_ENC_MAP_INPUT_RESOURCE mr{NV_ENC_MAP_INPUT_RESOURCE_VER};
-    mr.registeredResource = reg_;
+    mr.registeredResource = reg_[buf];
     NV_CHECK(fn_.nvEncMapInputResource(enc_, &mr));
 
     NV_ENC_PIC_PARAMS pp{NV_ENC_PIC_PARAMS_VER};
@@ -114,7 +131,7 @@ bool NvencEncoder::encode(bool forceIdr, std::vector<uint8_t>& out, bool& isKey)
     pp.inputPitch = (uint32_t)pitch_;
     pp.outputBitstream = bs_;
     pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-    pp.inputTimeStamp = ts_++;
+    pp.inputTimeStamp = frameId;
     if (forceIdr) pp.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     NVENCSTATUS st = fn_.nvEncEncodePicture(enc_, &pp);
     if (st != NV_ENC_SUCCESS) {
@@ -135,7 +152,7 @@ bool NvencEncoder::encode(bool forceIdr, std::vector<uint8_t>& out, bool& isKey)
 
 NvencEncoder::~NvencEncoder() {
     if (!enc_) return;
-    if (reg_) fn_.nvEncUnregisterResource(enc_, reg_);
+    for (auto r : reg_) fn_.nvEncUnregisterResource(enc_, r);
     if (bs_) fn_.nvEncDestroyBitstreamBuffer(enc_, bs_);
     fn_.nvEncDestroyEncoder(enc_);
 }
