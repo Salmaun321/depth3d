@@ -109,10 +109,12 @@ void Decoder::run() {
             continue;
         }
         const int sw = rx_->streamW(), sh = rx_->streamH();
-        if (!codec_ || sw != w_ || sh != h_) {
+        const bool mono = rx_->mono();
+        if (!codec_ || sw != w_ || sh != h_ || mono != mono_) {
             std::vector<uint8_t> csd = extractParamSets(au);
             if (csd.empty() || !key || sw <= 0 || sh <= 0) { rx_->requestIdr(); continue; }
             if (!configure(csd.data(), csd.size(), sw, sh)) continue;
+            mono_ = mono;
             needKey_ = true;
         }
         // Depois de uma perda, congela no ultimo frame bom ate chegar um IDR (evita blocos verdes).

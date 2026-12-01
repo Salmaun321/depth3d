@@ -16,6 +16,7 @@ public:
     AImageReader* reader() const { return reader_.load(); }
     int width() const { return w_; }
     int height() const { return h_; }
+    bool mono() const { return mono_; }
     void stop();
 
 private:
@@ -25,6 +26,7 @@ private:
 
     std::atomic<AImageReader*> reader_{nullptr};
     std::atomic<int> w_{0}, h_{0};
+    std::atomic<bool> mono_{false};
     Receiver* rx_ = nullptr;
     AMediaCodec* codec_ = nullptr;
     std::thread th_;

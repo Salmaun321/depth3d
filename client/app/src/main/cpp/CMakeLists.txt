@@ -9,11 +9,11 @@ target_include_directories(native_app_glue PUBLIC
 
 find_package(OpenXR REQUIRED CONFIG)
 
-add_library(depth3d SHARED main.cpp decoder.cpp net.cpp)
+add_library(depth3d SHARED main.cpp decoder.cpp net.cpp audio.cpp)
 target_include_directories(depth3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
 
 target_link_libraries(depth3d
     native_app_glue
     OpenXR::openxr_loader
-    android log EGL GLESv3 mediandk nativewindow)
+    android log EGL GLESv3 mediandk nativewindow aaudio)

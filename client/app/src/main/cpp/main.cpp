@@ -36,7 +36,8 @@ constexpr bool kFlipVertical = false;  // inverta se a imagem aparecer de cabeca
 
 // ---- Ajustes da tela virtual (controlados pelos controles e salvos no headset) ----
 // Direito: analogico cima/baixo = zoom | esquerda/direita = curvatura | A = cor de fundo | B = resetar
-// Esquerdo: analogico cima/baixo = distancia
+// Esquerdo: analogico cima/baixo = distancia | esquerda/direita = -10 s / +10 s (player)
+//           X = play/pause (player) | Y = alternar 2D/3D
 struct Settings {
     float width = 3.2f;     // largura da tela em metros
     float distance = 2.0f;  // distancia em metros
@@ -91,7 +92,9 @@ struct App {
     bool hasCylinder = false;
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction actStickR = XR_NULL_HANDLE, actStickL = XR_NULL_HANDLE, actA = XR_NULL_HANDLE, actB = XR_NULL_HANDLE;
-    bool prevA = false, prevB = false;
+    XrAction actX = XR_NULL_HANDLE, actY = XR_NULL_HANDLE;
+    bool prevA = false, prevB = false, prevX = false, prevY = false, seekArmed = true;
+    Receiver* rx = nullptr;
     XrSwapchain bgSwapchain = XR_NULL_HANDLE;
     std::vector<XrSwapchainImageOpenGLESKHR> bgImages;
     GLuint bgFbo = 0;
@@ -303,19 +306,23 @@ static bool initXr(App& s) {
     mkAction("stick_l", XR_ACTION_TYPE_VECTOR2F_INPUT, &s.actStickL);
     mkAction("botao_a", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actA);
     mkAction("botao_b", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actB);
+    mkAction("botao_x", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actX);
+    mkAction("botao_y", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actY);
     auto path = [&](const char* str) { XrPath p = XR_NULL_PATH; xrStringToPath(s.instance, str, &p); return p; };
     const XrActionSuggestedBinding binds[] = {
         {s.actStickR, path("/user/hand/right/input/thumbstick")},
         {s.actStickL, path("/user/hand/left/input/thumbstick")},
         {s.actA, path("/user/hand/right/input/a/click")},
         {s.actB, path("/user/hand/right/input/b/click")},
+        {s.actX, path("/user/hand/left/input/x/click")},
+        {s.actY, path("/user/hand/left/input/y/click")},
     };
     for (const char* prof : {"/interaction_profiles/bytedance/pico4_controller",
                              "/interaction_profiles/oculus/touch_controller"}) {
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         sb.interactionProfile = path(prof);
         sb.suggestedBindings = binds;
-        sb.countSuggestedBindings = 4;
+        sb.countSuggestedBindings = sizeof(binds) / sizeof(binds[0]);
         XrResult r = xrSuggestInteractionProfileBindings(s.instance, &sb);
         LOG("Bindings %s: %d", prof, r);
     }
@@ -464,7 +471,14 @@ static void handleInput(App& s, float dt) {
     };
 
     const XrVector2f r = vec(s.actStickR), l = vec(s.actStickL);
-    const bool a = btn(s.actA), b = btn(s.actB);
+    const bool a = btn(s.actA), b = btn(s.actB), x = btn(s.actX), y = btn(s.actY);
+    if (y && !s.prevY && s.rx) s.rx->sendCommand(proto::CMD_TOGGLE_2D);
+    if (x && !s.prevX && s.rx) s.rx->sendCommand(proto::CMD_PLAY_PAUSE);
+    s.prevX = x;
+    s.prevY = y;
+    // analogico esquerdo para os lados: pula 10 s (um pulo por empurrao)
+    if (fabsf(l.x) > 0.7f && s.seekArmed && s.rx) { s.rx->sendCommand(proto::CMD_SEEK, l.x > 0 ? 10 : -10); s.seekArmed = false; }
+    if (fabsf(l.x) < 0.3f) s.seekArmed = true;
     bool moving = false;
     if (r.y != 0) { s.set.width = clampf(s.set.width * expf(r.y * dt * 0.9f), 0.8f, 12.f); moving = true; }
     if (r.x != 0 && s.hasCylinder) { s.set.curve = clampf(s.set.curve + r.x * dt * 0.5f, 0.f, 1.f); moving = true; }
@@ -539,13 +553,14 @@ static void renderFrame(App& s) {
         }
 
         if (s.hasContent) {
-            const int eyeW = s.vidW / 2;
+            const bool mono = s.dec->mono();  // 2D: a imagem inteira vai para os dois olhos
+            const int eyeW = mono ? s.vidW : s.vidW / 2;
             const float height = s.set.width * s.vidH / (float)eyeW;
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
             for (int eye = 0; eye < 2; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
-                sub.imageRect.offset = {eye * eyeW, 0};
+                sub.imageRect.offset = {mono ? 0 : eye * eyeW, 0};
                 sub.imageRect.extent = {eyeW, s.vidH};
                 const XrEyeVisibility vis = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 if (curved) {
@@ -616,6 +631,7 @@ void android_main(android_app* app) {
 
     Receiver rx;
     rx.start();
+    s.rx = &rx;
     Decoder dec;
     s.dec = &dec;
     dec.start(&rx);

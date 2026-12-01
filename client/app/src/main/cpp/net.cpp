@@ -40,6 +40,7 @@ void Receiver::stop() {
     qCv_.notify_all();
     if (th_.joinable()) th_.join();
     close(sock_);
+    audio_.close();
 }
 
 void Receiver::requestIdr() {
@@ -49,6 +50,16 @@ void Receiver::requestIdr() {
     Header h{};
     h.magic = kMagic;
     h.type = PKT_IDR_REQ;
+    sendto(sock_, &h, sizeof(h), 0, (sockaddr*)&server_, sizeof(server_));
+}
+
+void Receiver::sendCommand(uint16_t cmd, int32_t arg) {
+    if (!haveServer_) return;
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_CMD;
+    h.idx = cmd;
+    h.frameId = (uint32_t)arg;
     sendto(sock_, &h, sizeof(h), 0, (sockaddr*)&server_, sizeof(server_));
 }
 
@@ -111,7 +122,13 @@ void Receiver::tryRecover(Pending& f, int g) {
 void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     Header h;
     memcpy(&h, p, sizeof(h));
-    if (h.magic != kMagic || (h.type != PKT_VIDEO && h.type != PKT_PARITY)) return;
+    if (h.magic != kMagic) return;
+    if (h.type == PKT_AUDIO) {
+        if (haveServer_ && h.dataCount > 0 && n >= (int)sizeof(Header) + h.len)
+            audio_.push((const int16_t*)(p + sizeof(Header)), h.len / (2 * h.dataCount), h.dataCount, (int)h.frameBytes);
+        return;
+    }
+    if (h.type != PKT_VIDEO && h.type != PKT_PARITY) return;
     if (!haveServer_) {
         server_ = from;
         haveServer_ = true;
@@ -133,7 +150,7 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         f.parity.resize((f.dataCount + kFecGroup - 1) / kFecGroup);
     }
     if (h.flags & FLAG_KEYFRAME) f.key = true;
-    if (h.streamW && h.streamH) { streamW_ = h.streamW; streamH_ = h.streamH; }
+    if (h.streamW && h.streamH) { streamW_ = h.streamW; streamH_ = h.streamH; mono_ = (h.flags & FLAG_MONO) != 0; }
     const uint8_t* payload = p + sizeof(Header);
 
     int g;

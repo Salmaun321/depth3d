@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "audio.h"
 
 // Recebe os pacotes UDP, remonta os frames HEVC e recupera perdas com a paridade XOR.
 class Receiver {
@@ -18,6 +19,8 @@ public:
     bool pop(std::vector<uint8_t>& au, bool& key, int timeoutMs);
     void requestIdr();
     bool takeLoss() { return loss_.exchange(false); }
+    bool mono() const { return mono_; }
+    void sendCommand(uint16_t cmd, int32_t arg = 0);
     int streamW() const { return streamW_; }
     int streamH() const { return streamH_; }
 
@@ -51,4 +54,6 @@ private:
     std::atomic<int64_t> lastIdrMs_{0};
     std::atomic<bool> loss_{false};
     std::atomic<int> streamW_{0}, streamH_{0};
+    std::atomic<bool> mono_{false};
+    AudioPlayer audio_;
 };
