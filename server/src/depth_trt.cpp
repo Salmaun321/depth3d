@@ -49,7 +49,8 @@ bool DepthTRT::load(const std::string& path) {
             ctx_->setTensorAddress(name, out_);
         }
     }
-    printf("Profundidade: entrada %dx%d, saida %dx%d\n", inW_, inH_, outW_, outH_);
+    printf("Profundidade: %s (%.0f MB), entrada %dx%d, saida %dx%d\n", path.c_str(), data.size() / 1048576.0, inW_, inH_,
+           outW_, outH_);
     return in_ && out_;
 }
 
