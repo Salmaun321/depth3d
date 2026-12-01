@@ -415,3 +415,25 @@ void UdpServer::sendAmbient(const uint8_t* rgb, const uint16_t rect[4]) {
         sendto(sock_, (const char*)pkt, (int)sizeof(h) + h.len, 0, (sockaddr*)&to, sizeof(to));
     }
 }
+
+void UdpServer::sendAudio(const int16_t* samples, int frames, int channels, int rate) {
+    if (!hasClient_) return;
+    sockaddr_in to;
+    {
+        std::lock_guard<std::mutex> lk(clientMx_);
+        to = client_;
+    }
+    const int bytes = frames * channels * 2;
+    if (bytes <= 0 || bytes > kPayload) return;
+    uint8_t pkt[sizeof(Header) + kPayload];
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_AUDIO;
+    h.frameId = audioSeq_++;
+    h.frameBytes = (uint32_t)rate;
+    h.dataCount = (uint16_t)channels;
+    h.len = (uint16_t)bytes;
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), samples, bytes);
+    sendto(sock_, (const char*)pkt, (int)sizeof(h) + bytes, 0, (sockaddr*)&to, sizeof(to));
+}

@@ -78,7 +78,6 @@ private:
     int64_t lastPingUs_ = 0, lastStatsUs_ = 0, lastTransit_ = 0;
     bool haveTransit_ = false;
     proto::ClientStats last_{};
-    Assembler srvAsm_;
     std::string srvText_;
 
     int sock_ = -1;
@@ -124,5 +123,5 @@ private:
         std::string out;
         void add(const proto::Header& h, const uint8_t* payload);
     };
-    Assembler subAsm_, tracksAsm_;
+    Assembler subAsm_, tracksAsm_, srvAsm_;
 };
