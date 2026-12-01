@@ -36,6 +36,8 @@ public:
     cudaTextureObject_t texLeft() const { return tex_[0]; }
     cudaTextureObject_t texRight() const { return tex_[1]; }
     double fps() const { return fps_; }
+    // Area util do canvas (sem as barras pretas), normalizada 0..1: u0, v0, u1, v1.
+    const float* contentRect() const { return rect_; }
     double duration() const { return duration_; }
 
     struct AudioChunk { double pts; std::vector<int16_t> samples; };  // 240 frames estereo
@@ -65,6 +67,7 @@ private:
 
     SrcLayout layout_ = SrcLayout::Mono2D;
     int eyeW_ = 0, eyeH_ = 0;
+    float rect_[4] = {0, 0, 1, 1};
     cudaArray_t canvas_[2] = {};
     cudaSurfaceObject_t surf_[2] = {};
     cudaTextureObject_t tex_[2] = {};

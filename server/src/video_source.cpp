@@ -208,6 +208,12 @@ bool VideoSource::convertVideo(AVFrame* f, cudaStream_t s) {
     const bool bt709 = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && h >= 720);
 
     auto region = [&](int i, int x0, int y0, int rw, int rh, float aspect) {
+        float dw = (float)eyeW_, dh = (float)eyeH_;
+        if (aspect > (float)eyeW_ / eyeH_) dh = eyeW_ / aspect; else dw = eyeH_ * aspect;
+        rect_[0] = (eyeW_ - dw) * 0.5f / eyeW_;
+        rect_[1] = (eyeH_ - dh) * 0.5f / eyeH_;
+        rect_[2] = 1.f - rect_[0];
+        rect_[3] = 1.f - rect_[1];
         launchYuvToCanvas(y, py, uv, puv, p010, x0, y0, rw, rh, aspect, bt709, surf_[i], eyeW_, eyeH_, s);
     };
     switch (layout_) {

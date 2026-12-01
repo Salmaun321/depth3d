@@ -13,6 +13,9 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
+#include <shellapi.h>
+#include <shlobj.h>
 
 #include "audio_loopback.h"
 #include "capture.h"
@@ -44,9 +47,13 @@ struct Config {
     std::string layout = "auto";
     int audioDelayMs = 0;  // + atrasa o audio, - adianta
     bool loop = false;
+    std::vector<std::string> media;  // pastas de midia navegaveis pelo Pico
 };
 
-static Config parseArgs(int argc, char** argv) {
+static Config parseArgs(int argc, std::vector<std::string>& argvS) {
+    std::vector<char*> argvP;
+    for (auto& a : argvS) argvP.push_back(a.data());
+    char** argv = argvP.data();
     Config c;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -67,6 +74,7 @@ static Config parseArgs(int argc, char** argv) {
         else if (a == "--layout") c.layout = next();
         else if (a == "--audio-delay") c.audioDelayMs = atoi(next());
         else if (a == "--loop") c.loop = true;
+        else if (a == "--media") c.media.push_back(next());
         else if (a == "--res") {
             int w = 0, h = 0;
             if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
@@ -222,13 +230,42 @@ static void fmtTime(double s, char* buf) {
     sprintf(buf, "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
 }
 
-int main(int argc, char** argv) {
-    Config c = parseArgs(argc, argv);
-    const bool player = !c.play.empty();
+static std::string toUtf8(const wchar_t* w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+static std::string baseName(const std::string& p) {
+    size_t k = p.find_last_of("/\\");
+    return k == std::string::npos ? p : p.substr(k + 1);
+}
+
+enum class Next { Quit, Desktop, Open };
+
+int main() {
+    SetConsoleOutputCP(CP_UTF8);
+    int wargc = 0;
+    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    std::vector<std::string> args;
+    for (int i = 0; i < wargc; ++i) args.push_back(toUtf8(wargv[i]));
+    LocalFree(wargv);
+    Config c = parseArgs((int)args.size(), args);
+
+    // Pastas de midia: Videos do usuario + as passadas com --media
+    {
+        PWSTR vids = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &vids))) c.media.insert(c.media.begin(), toUtf8(vids));
+        CoTaskMemFree(vids);
+    }
+
     printf("=== Depth3D Server ===\n"
            "Atalhos: Ctrl+Alt+Cima/Baixo = forca 3D | Ctrl+Alt+Esq/Dir = convergencia | Ctrl+Alt+S = inverter olhos\n"
-           "         Ctrl+Alt+D = alternar 2D/3D     | Ctrl+Alt+Q = sair\n");
-    if (player) printf("Player:  Ctrl+Alt+P = play/pause | Ctrl+Alt+PgUp/PgDn = -10 s / +10 s\n");
+           "         Ctrl+Alt+D = alternar 2D/3D     | Ctrl+Alt+Q = sair\n"
+           "Player:  Ctrl+Alt+P = play/pause | Ctrl+Alt+PgUp/PgDn = -10 s / +10 s\n"
+           "Pastas de midia visiveis no Pico:\n");
+    for (auto& m : c.media) printf("  - %s\n", m.c_str());
     printf("\n");
 
     timeBeginPeriod(1);
@@ -242,16 +279,11 @@ int main(int argc, char** argv) {
         printf("Resolucao invalida %dx%d (min 640x360, max %dx%d).\n", c.streamW, c.streamH, proto::kMaxW, proto::kMaxH);
         return 1;
     }
-    printf("Stream: %dx%d em 3D (%dx%d por olho) / %dx%d em 2D\n", c.streamW, c.streamH, c.streamW / 2,
-           c.streamH, c.streamW / 2, c.streamH);
 
-    // CUDA (no mesmo adaptador do monitor, no modo desktop)
     DesktopCapture cap;
+    if (!cap.init(c.monitor)) return 1;
     int cudaDev = 0;
-    if (!player) {
-        if (!cap.init(c.monitor)) return 1;
-        CU_CHECK(cudaD3D11GetDevice(&cudaDev, cap.adapter()));
-    }
+    CU_CHECK(cudaD3D11GetDevice(&cudaDev, cap.adapter()));
     CU_CHECK(cudaSetDevice(cudaDev));
     CU_CHECK(cudaFree(0));
     CUcontext cuCtx = nullptr;
@@ -264,11 +296,29 @@ int main(int argc, char** argv) {
     const int W = pipe.W, H = pipe.H, OW = pipe.OW;
 
     UdpServer net;
+    net.setMediaRoots(c.media);
     if (!net.start(proto::kPort, (double)c.linkMbps)) return 1;
     EncoderHolder enc;
     Stats stats;
     uint32_t frameId = 0;
     bool forceIdr = true;
+
+    // Extensao ambiente (64x36 RGB), enviada ~30x por segundo
+    uint8_t* ambDev = nullptr;
+    uint8_t* ambHost = nullptr;
+    CU_CHECK(cudaMalloc(&ambDev, proto::kAmbW * proto::kAmbH * 3));
+    CU_CHECK(cudaMallocHost(&ambHost, proto::kAmbW * proto::kAmbH * 3));
+    auto lastAmb = clk::now();
+    auto sendAmbient = [&](cudaTextureObject_t tex, const float r[4]) {
+        if (clk::now() - lastAmb < std::chrono::milliseconds(33)) return;
+        lastAmb = clk::now();
+        launchAmbient(tex, r[0], r[1], r[2], r[3], ambDev, proto::kAmbW, proto::kAmbH, stream);
+        cudaMemcpyAsync(ambHost, ambDev, proto::kAmbW * proto::kAmbH * 3, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        uint16_t rr[4];
+        for (int i = 0; i < 4; ++i) rr[i] = (uint16_t)lrintf(std::min(std::max(r[i], 0.f), 1.f) * 65535.f);
+        net.sendAmbient(ambHost, rr);
+    };
 
     auto encodeAndSend = [&](bool mono, int fps, double procMs) -> bool {
         if (!enc.ensure(cuCtx, c, pipe, net, mono ? W : OW, H, fps, mono)) return false;
@@ -290,30 +340,36 @@ int main(int argc, char** argv) {
         printf("Alternando para %s\n", c.mode2d ? "2D" : "3D");
     };
 
-    // =====================================================================  MODO DESKTOP
-    if (!player) {
-        cudaGraphicsResource* capRes = nullptr;
-        CU_CHECK(cudaGraphicsD3D11RegisterResource(&capRes, cap.texture(), cudaGraphicsRegisterFlagsSurfaceLoadStore));
-        unsigned int* cursorDev = nullptr;
-        CU_CHECK(cudaMalloc(&cursorDev, 256 * 256 * sizeof(unsigned int)));
+    cudaGraphicsResource* capRes = nullptr;
+    CU_CHECK(cudaGraphicsD3D11RegisterResource(&capRes, cap.texture(), cudaGraphicsRegisterFlagsSurfaceLoadStore));
+    unsigned int* cursorDev = nullptr;
+    CU_CHECK(cudaMalloc(&cursorDev, 256 * 256 * sizeof(unsigned int)));
+    std::string openPath = c.play;
 
+    // ================================================================= MODO DESKTOP
+    auto runDesktop = [&]() -> Next {
+        printf("Modo area de trabalho.\n");
         AudioLoopback loopback;
         if (c.audio) loopback.start(&net);
-
         const auto period = std::chrono::nanoseconds(1000000000LL / c.fps);
         auto next = clk::now();
+        auto lastStatus = clk::now();
+        net.cmdDesktop = 0;
         while (true) {
             bool newFrame = false;
-            if (!cap.acquire(0, newFrame)) break;
+            if (!cap.acquire(0, newFrame)) return Next::Quit;
             Commands cmd = handleKeys(c, net);
-            if (cmd.quit) break;
+            if (cmd.quit) return Next::Quit;
             if (cmd.toggle2d) toggle2d();
+            openPath = net.takeOpenRequest();
+            if (!openPath.empty()) return Next::Open;
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
+            if (clk::now() - lastStatus > std::chrono::seconds(1)) { net.sendStatus(0, 0, 0, ""); lastStatus = clk::now(); }
 
             auto t0 = clk::now();
-            CU_CHECK(cudaGraphicsMapResources(1, &capRes, stream));
+            if (cudaGraphicsMapResources(1, &capRes, stream) != cudaSuccess) return Next::Quit;
             cudaArray_t arr;
-            CU_CHECK(cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0));
+            cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0);
             if (cap.takeCursorShapeDirty())
                 cudaMemcpyAsync(cursorDev, cap.cursorPixels().data(), cap.cursorPixels().size() * 4,
                                 cudaMemcpyHostToDevice, stream);
@@ -330,12 +386,14 @@ int main(int argc, char** argv) {
             cudaTextureObject_t tex = makeTexture(arr);
             if (c.mode2d) launchCopyToOut(tex, pipe.out, pipe.pitch, W, H, 0, stream);
             else pipe.convert3D(tex, c, stream);
-            CU_CHECK(cudaStreamSynchronize(stream));
+            static const float full[4] = {0, 0, 1, 1};
+            sendAmbient(tex, full);
+            cudaStreamSynchronize(stream);
             cudaDestroyTextureObject(tex);
             cudaGraphicsUnmapResources(1, &capRes, stream);
             double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
 
-            if (!encodeAndSend(c.mode2d, c.fps, procMs)) break;
+            if (!encodeAndSend(c.mode2d, c.fps, procMs)) return Next::Quit;
             stats.print(pipe, "");
 
             next += period;
@@ -343,107 +401,135 @@ int main(int argc, char** argv) {
             if (next > now) std::this_thread::sleep_until(next);
             else next = now;
         }
-        loopback.stop();
-        net.stop();
-        cudaGraphicsUnregisterResource(capRes);
-        timeEndPeriod(1);
-        WSACleanup();
-        return 0;
-    }
-
-    // =====================================================================  MODO PLAYER
-    VideoSource vid;
-    if (!vid.open(c.play, cuCtx, W, H, c.layout)) return 1;
-    const int vfps = std::max(1, std::min(120, (int)lround(vid.fps())));
-    const double delay = c.audioDelayMs / 1000.0;
-    char durBuf[32];
-    fmtTime(vid.duration(), durBuf);
-
-    // Relogio de reproducao: posicao = basePts + (agora - baseWall), parado quando pausado.
-    double basePts = 0;
-    clk::time_point baseWall = clk::now();
-    bool paused = false, started = false;
-    double pausedPos = 0;
-    auto position = [&] {
-        if (paused) return pausedPos;
-        return basePts + std::chrono::duration<double>(clk::now() - baseWall).count();
-    };
-    auto pumpAudio = [&] {
-        VideoSource::AudioChunk ch;
-        while (vid.popAudio(position() - delay, ch))
-            if (c.audio) net.sendAudio(ch.samples.data(), VideoSource::kChunkFrames, 2, VideoSource::kAudioRate);
     };
 
-    printf("Aguardando o Pico para comecar a reproducao...\n");
-    bool quit = false;
-    while (!quit) {
-        Commands cmd = handleKeys(c, net);
-        if (cmd.quit) break;
-        if (cmd.toggle2d) toggle2d();
-        if (!net.hasClient()) { Sleep(50); forceIdr = true; if (started && !paused) { pausedPos = position(); paused = true; } continue; }
-        if (cmd.playPause && started) {
-            if (paused) { basePts = pausedPos; baseWall = clk::now(); paused = false; printf("Play\n"); }
-            else { pausedPos = position(); paused = true; printf("Pausado\n"); }
-        }
-        if (cmd.seek && started) {
-            double target = position() + cmd.seek;
-            vid.seek(target);
-            char b[32];
-            fmtTime(std::max(0.0, target), b);
-            printf("Pulando para %s\n", b);
-            started = false;  // o relogio reinicia no proximo frame decodificado
-            pipe.reset = true;
-            forceIdr = true;
-        }
-        if (paused) {
-            // reenvia o ultimo frame de vez em quando para o Pico nao ficar sem imagem
-            Sleep(20);
-            continue;
-        }
+    // ================================================================= MODO PLAYER
+    auto runPlayer = [&](const std::string& file) -> Next {
+        VideoSource vid;
+        if (!vid.open(file, cuCtx, W, H, c.layout)) return Next::Desktop;
+        const std::string name = baseName(file);
+        printf("Tocando: %s\n", name.c_str());
+        const int vfps = std::max(1, std::min(120, (int)lround(vid.fps())));
+        const double delay = c.audioDelayMs / 1000.0;
+        const uint32_t durMs = (uint32_t)(vid.duration() * 1000);
+        char durBuf[32];
+        fmtTime(vid.duration(), durBuf);
+        pipe.reset = true;
+        forceIdr = true;
+        net.cmdPlayPause = 0;
+        net.cmdSeek = 0;
+        net.cmdDesktop = 0;
 
-        double pts = 0;
-        VideoSource::Result r = vid.next(pts, stream);
-        if (r == VideoSource::End) {
-            if (c.loop) { vid.seek(0); started = false; continue; }
-            printf("Fim do video. Ctrl+Alt+PgUp volta 10 s, Ctrl+Alt+Q sai.\n");
-            pausedPos = position();
-            paused = true;
-            continue;
-        }
-        if (r == VideoSource::Error) { printf("Erro ao decodificar o video.\n"); break; }
+        double basePts = 0, pausedPos = 0, lastPts = 0;
+        clk::time_point baseWall = clk::now();
+        bool paused = false, started = false;
+        auto position = [&] {
+            if (paused || !started) return started ? pausedPos : lastPts;
+            return basePts + std::chrono::duration<double>(clk::now() - baseWall).count();
+        };
+        auto lastStatus = clk::now() - std::chrono::seconds(1);
+        auto status = [&](bool force) {
+            if (!force && clk::now() - lastStatus < std::chrono::milliseconds(250)) return;
+            lastStatus = clk::now();
+            net.sendStatus((uint32_t)(std::max(0.0, position()) * 1000), durMs,
+                           proto::ST_PLAYER | (paused ? proto::ST_PAUSED : 0), name);
+        };
+        auto pumpAudio = [&] {
+            VideoSource::AudioChunk ch;
+            while (vid.popAudio(position() - delay, ch))
+                if (c.audio) net.sendAudio(ch.samples.data(), VideoSource::kChunkFrames, 2, VideoSource::kAudioRate);
+        };
 
-        if (!started) { basePts = pts; baseWall = clk::now(); started = true; }
-        // espera a hora do frame (enviando o audio no tempo certo enquanto isso)
-        while (position() < pts) {
+        while (true) {
+            Commands cmd = handleKeys(c, net);
+            if (cmd.quit) return Next::Quit;
+            if (cmd.toggle2d) toggle2d();
+            if (net.cmdDesktop.exchange(0)) return Next::Desktop;
+            openPath = net.takeOpenRequest();
+            if (!openPath.empty()) return Next::Open;
+            if (!net.hasClient()) {
+                Sleep(50);
+                forceIdr = true;
+                if (started && !paused) { pausedPos = position(); paused = true; }
+                continue;
+            }
+            if (cmd.playPause && started) {
+                if (paused) { basePts = pausedPos; baseWall = clk::now(); paused = false; printf("Play\n"); }
+                else { pausedPos = position(); paused = true; printf("Pausado\n"); }
+                status(true);
+            }
+            if (cmd.seek && started) {
+                double target = std::max(0.0, position() + cmd.seek);
+                if (vid.duration() > 0) target = std::min(target, std::max(0.0, vid.duration() - 1));
+                vid.seek(target);
+                char b[32];
+                fmtTime(target, b);
+                printf("Pulando para %s\n", b);
+                lastPts = target;
+                started = false;
+                pipe.reset = true;
+                forceIdr = true;
+                status(true);
+            }
+            if (paused) { status(false); Sleep(20); continue; }
+
+            double pts = 0;
+            VideoSource::Result r = vid.next(pts, stream);
+            if (r == VideoSource::End) {
+                if (c.loop) { vid.seek(0); started = false; continue; }
+                printf("Fim do video.\n");
+                pausedPos = position();
+                paused = true;
+                status(true);
+                continue;
+            }
+            if (r == VideoSource::Error) { printf("Erro ao decodificar o video.\n"); return Next::Desktop; }
+
+            if (!started) { basePts = pts; baseWall = clk::now(); started = true; paused = false; }
+            lastPts = pts;
+            while (position() < pts) {
+                pumpAudio();
+                status(false);
+                if (net.cmdPlayPause.load() || net.cmdSeek.load() || net.cmdDesktop.load()) break;
+                Sleep(1);
+            }
             pumpAudio();
-            if (net.cmdPlayPause.load() || net.cmdSeek.load()) break;
-            Sleep(1);
-        }
-        pumpAudio();
-        // frame muito atrasado: descarta (a decodificacao continua)
-        if (position() - pts > 2.0 / vfps) continue;
+            status(false);
+            if (position() - pts > 2.0 / vfps) continue;  // atrasado: descarta
 
-        auto t0 = clk::now();
-        if (vid.stereo()) {
-            // 3D nativo do arquivo: nada de IA
-            launchCopyToOut(vid.texLeft(), pipe.out, pipe.pitch, W, H, 0, stream);
-            if (!c.mode2d) launchCopyToOut(vid.texRight(), pipe.out, pipe.pitch, W, H, W, stream);
-        } else if (c.mode2d) {
-            launchCopyToOut(vid.texLeft(), pipe.out, pipe.pitch, W, H, 0, stream);
+            auto t0 = clk::now();
+            if (vid.stereo()) {
+                launchCopyToOut(vid.texLeft(), pipe.out, pipe.pitch, W, H, 0, stream);
+                if (!c.mode2d) launchCopyToOut(vid.texRight(), pipe.out, pipe.pitch, W, H, W, stream);
+            } else if (c.mode2d) {
+                launchCopyToOut(vid.texLeft(), pipe.out, pipe.pitch, W, H, 0, stream);
+            } else {
+                pipe.convert3D(vid.texLeft(), c, stream);
+            }
+            sendAmbient(vid.texLeft(), vid.contentRect());
+            cudaStreamSynchronize(stream);
+            double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            if (!encodeAndSend(c.mode2d, vfps, procMs)) return Next::Quit;
+
+            char extra[64], posBuf[32];
+            fmtTime(pts, posBuf);
+            snprintf(extra, sizeof(extra), " | %s / %s", posBuf, durBuf);
+            stats.print(pipe, extra);
+        }
+    };
+
+    Next nx = openPath.empty() ? Next::Desktop : Next::Open;
+    while (nx != Next::Quit) {
+        if (nx == Next::Open) {
+            std::string f = openPath;
+            nx = runPlayer(f);
         } else {
-            pipe.convert3D(vid.texLeft(), c, stream);
+            nx = runDesktop();
         }
-        CU_CHECK(cudaStreamSynchronize(stream));
-        double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        if (!encodeAndSend(c.mode2d, vfps, procMs)) break;
-
-        char extra[64], posBuf[32];
-        fmtTime(pts, posBuf);
-        snprintf(extra, sizeof(extra), " | %s / %s", posBuf, durBuf);
-        stats.print(pipe, extra);
     }
 
     net.stop();
+    cudaGraphicsUnregisterResource(capRes);
     timeEndPeriod(1);
     WSACleanup();
     return 0;

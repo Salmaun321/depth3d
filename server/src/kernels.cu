@@ -190,6 +190,25 @@ __global__ void kYuvToCanvas(const uint8_t* yp, size_t pitchY, const uint8_t* uv
     surf2Dwrite(o, canvas, x * 4, y);
 }
 
+__global__ void kAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float3 acc = make_float3(0, 0, 0);
+    const int N = 6;
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            float u = u0 + (u1 - u0) * (x + (i + 0.5f) / N) / w;
+            float v = v0 + (v1 - v0) * (y + (j + 0.5f) / N) / h;
+            float4 c = tex2D<float4>(src, u, v);
+            acc.x += c.z; acc.y += c.y; acc.z += c.x;  // BGRA -> RGB
+        }
+    const float k = 255.f / (N * N);
+    uint8_t* o = rgb + (y * w + x) * 3;
+    o[0] = (uint8_t)fminf(acc.x * k, 255.f);
+    o[1] = (uint8_t)fminf(acc.y * k, 255.f);
+    o[2] = (uint8_t)fminf(acc.z * k, 255.f);
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -226,4 +245,8 @@ void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_
                        int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
                        cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s) {
     kYuvToCanvas<<<grid2(w, h), kBlk, 0, s>>>(y, pitchY, uv, pitchUV, p010, sx0, sy0, sw, sh, aspect, bt709, canvas, w, h);
+}
+void launchAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h,
+                   cudaStream_t s) {
+    kAmbient<<<grid2(w, h), kBlk, 0, s>>>(src, u0, v0, u1, v1, rgb, w, h);
 }

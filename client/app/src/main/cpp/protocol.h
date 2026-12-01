@@ -22,12 +22,24 @@ enum : uint8_t {
     PKT_IDR_REQ = 11,  // cliente -> servidor: pede um keyframe (IDR)
     PKT_CMD     = 12,  // cliente -> servidor: comando (idx = CMD_*, frameId = argumento int32)
     PKT_AUDIO   = 20,  // servidor -> cliente: PCM s16 intercalado (frameBytes = taxa, dataCount = canais)
+    PKT_AMBIENT = 21,  // servidor -> cliente: cores das bordas (64x36 RGB) em fatias; frameId = seq
+    PKT_STATUS  = 22,  // servidor -> cliente: estado do player (frameId = posicao ms, frameBytes = duracao ms)
+    PKT_LIST    = 23,  // servidor -> cliente: listagem de pasta (texto), frameId = id do pedido, em fatias
 };
+
+// Extensao ambiente: imagem pequena das bordas do conteudo.
+constexpr int kAmbW = 64, kAmbH = 36, kAmbRowsPerPkt = 7;
+
+// Status
+enum : uint8_t { ST_PLAYER = 1, ST_PAUSED = 2 };
 
 enum : uint16_t {
     CMD_TOGGLE_2D  = 1,  // alterna 2D/3D
     CMD_PLAY_PAUSE = 2,  // player: play/pause
     CMD_SEEK       = 3,  // player: pular N segundos (argumento com sinal)
+    CMD_LIST       = 4,  // pede a listagem de uma pasta (payload = caminho UTF-8, frameId = id do pedido)
+    CMD_OPEN       = 5,  // abre um arquivo no player (payload = caminho UTF-8)
+    CMD_DESKTOP    = 6,  // fecha o player e volta para a area de trabalho
 };
 
 enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };  // MONO: mesma imagem nos dois olhos

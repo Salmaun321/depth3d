@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <sstream>
 
 using namespace proto;
 
@@ -50,7 +52,7 @@ void UdpServer::stop() {
 }
 
 void UdpServer::recvLoop() {
-    uint8_t buf[256];
+    uint8_t buf[2048];
     while (run_) {
         sockaddr_in from{};
         int fl = sizeof(from);
@@ -76,7 +78,18 @@ void UdpServer::recvLoop() {
             } else if (h.type == PKT_IDR_REQ) {
                 idrReq_ = true;
             } else if (h.type == PKT_CMD) {
-                if (h.idx == CMD_TOGGLE_2D) cmdToggle2d++;
+                std::string payload;
+                if (h.len > 0 && n >= (int)sizeof(Header) + h.len)
+                    payload.assign((const char*)buf + sizeof(Header), h.len);
+                if (h.idx == CMD_LIST) handleList(h.frameId, payload);
+                else if (h.idx == CMD_OPEN) {
+                    std::string real;
+                    if (resolvePath(payload, real)) {
+                        std::lock_guard<std::mutex> lk(openMx_);
+                        openReq_ = real;
+                    }
+                } else if (h.idx == CMD_DESKTOP) cmdDesktop++;
+                else if (h.idx == CMD_TOGGLE_2D) cmdToggle2d++;
                 else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
                 else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;
             }
@@ -195,4 +208,154 @@ void UdpServer::sendAudio(const int16_t* samples, int frames, int channels, int 
     memcpy(pkt, &h, sizeof(h));
     memcpy(pkt + sizeof(h), samples, bytes);
     sendto(sock_, (const char*)pkt, (int)sizeof(h) + bytes, 0, (sockaddr*)&to, sizeof(to));
+}
+
+std::string UdpServer::takeOpenRequest() {
+    std::lock_guard<std::mutex> lk(openMx_);
+    std::string r;
+    r.swap(openReq_);
+    return r;
+}
+
+namespace fs = std::filesystem;
+
+static bool isMediaFile(const fs::path& p) {
+    std::string e = p.extension().u8string();
+    for (auto& ch : e) ch = (char)tolower((unsigned char)ch);
+    static const char* exts[] = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".webm",
+                                 ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp"};
+    for (const char* x : exts) if (e == x) return true;
+    return false;
+}
+
+// Caminho relativo vindo do Pico: "<indice da raiz>/pasta/sub/arquivo". Recusa "..".
+bool UdpServer::resolvePath(const std::string& rel, std::string& real) {
+    if (rel.empty()) return false;
+    std::vector<std::string> parts;
+    std::stringstream ss(rel);
+    std::string item;
+    while (std::getline(ss, item, '/')) {
+        if (item.empty() || item == "." || item == "..") return false;
+        parts.push_back(item);
+    }
+    char* end = nullptr;
+    long root = strtol(parts[0].c_str(), &end, 10);
+    if (*end || root < 0 || root >= (long)roots_.size()) return false;
+    fs::path p = fs::u8path(roots_[root]);
+    for (size_t i = 1; i < parts.size(); ++i) p /= fs::u8path(parts[i]);
+    real = p.u8string();
+    return true;
+}
+
+void UdpServer::sendChunks(uint8_t type, uint32_t id, const std::string& text) {
+    sockaddr_in to;
+    {
+        std::lock_guard<std::mutex> lk(clientMx_);
+        to = client_;
+    }
+    const int P = kPayload;
+    const int count = std::max(1, (int)((text.size() + P - 1) / P));
+    std::vector<uint8_t> pkt(sizeof(Header) + P);
+    for (int i = 0; i < count; ++i) {
+        size_t off = (size_t)i * P;
+        int len = (int)std::min<size_t>(P, text.size() > off ? text.size() - off : 0);
+        Header h{};
+        h.magic = kMagic;
+        h.type = type;
+        h.frameId = id;
+        h.frameBytes = (uint32_t)text.size();
+        h.idx = (uint16_t)i;
+        h.dataCount = (uint16_t)count;
+        h.len = (uint16_t)len;
+        memcpy(pkt.data(), &h, sizeof(h));
+        if (len) memcpy(pkt.data() + sizeof(h), text.data() + off, len);
+        sendto(sock_, (const char*)pkt.data(), (int)sizeof(h) + len, 0, (sockaddr*)&to, sizeof(to));
+        if ((i & 15) == 15) Sleep(1);
+    }
+}
+
+void UdpServer::handleList(uint32_t reqId, const std::string& path) {
+    std::string out;
+    if (path.empty()) {
+        out = "P|Midia\nA|Area de trabalho\n";
+        for (size_t i = 0; i < roots_.size(); ++i) {
+            fs::path p = fs::u8path(roots_[i]);
+            std::string name = p.filename().u8string();
+            if (name.empty()) name = roots_[i];
+            out += "D|" + name + "|" + std::to_string(i) + "\n";
+        }
+    } else {
+        std::string real;
+        if (!resolvePath(path, real)) { sendChunks(PKT_LIST, reqId, "E|Caminho invalido\n"); return; }
+        out = "P|" + path + "\n";
+        std::vector<std::string> dirs, files;
+        std::error_code ec;
+        for (fs::directory_iterator it(fs::u8path(real), fs::directory_options::skip_permission_denied, ec), endIt;
+             !ec && it != endIt; it.increment(ec)) {
+            std::error_code e2;
+            const fs::path& p = it->path();
+            std::string name = p.filename().u8string();
+            if (name.empty() || name[0] == '.' || name[0] == '$') continue;
+            if (it->is_directory(e2)) dirs.push_back("D|" + name + "|" + name);
+            else if (isMediaFile(p)) {
+                uintmax_t sz = it->file_size(e2);
+                files.push_back("F|" + name + "|" + std::to_string(e2 ? 0 : (unsigned long long)(sz >> 20)));
+            }
+        }
+        if (ec) { sendChunks(PKT_LIST, reqId, "E|Nao foi possivel abrir a pasta\n"); return; }
+        auto byName = [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) < 0; };
+        std::sort(dirs.begin(), dirs.end(), byName);
+        std::sort(files.begin(), files.end(), byName);
+        for (auto& d : dirs) out += d + "\n";
+        for (auto& f : files) out += f + "\n";
+    }
+    sendChunks(PKT_LIST, reqId, out);
+}
+
+void UdpServer::sendStatus(uint32_t posMs, uint32_t durMs, uint8_t flags, const std::string& name) {
+    if (!hasClient_) return;
+    sockaddr_in to;
+    {
+        std::lock_guard<std::mutex> lk(clientMx_);
+        to = client_;
+    }
+    uint8_t pkt[sizeof(Header) + 512];
+    const int len = (int)std::min<size_t>(name.size(), 512);
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_STATUS;
+    h.flags = flags;
+    h.frameId = posMs;
+    h.frameBytes = durMs;
+    h.len = (uint16_t)len;
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), name.data(), len);
+    sendto(sock_, (const char*)pkt, (int)sizeof(h) + len, 0, (sockaddr*)&to, sizeof(to));
+}
+
+void UdpServer::sendAmbient(const uint8_t* rgb, const uint16_t rect[4]) {
+    if (!hasClient_) return;
+    sockaddr_in to;
+    {
+        std::lock_guard<std::mutex> lk(clientMx_);
+        to = client_;
+    }
+    const int rowBytes = kAmbW * 3;
+    const int chunks = (kAmbH + kAmbRowsPerPkt - 1) / kAmbRowsPerPkt;
+    const uint32_t seq = ambSeq_++;
+    uint8_t pkt[sizeof(Header) + 8 + kAmbRowsPerPkt * kAmbW * 3];
+    for (int c = 0; c < chunks; ++c) {
+        const int r0 = c * kAmbRowsPerPkt, rows = std::min(kAmbRowsPerPkt, kAmbH - r0);
+        Header h{};
+        h.magic = kMagic;
+        h.type = PKT_AMBIENT;
+        h.frameId = seq;
+        h.idx = (uint16_t)c;
+        h.dataCount = (uint16_t)chunks;
+        h.len = (uint16_t)(8 + rows * rowBytes);
+        memcpy(pkt, &h, sizeof(h));
+        memcpy(pkt + sizeof(h), rect, 8);
+        memcpy(pkt + sizeof(h) + 8, rgb + (size_t)r0 * rowBytes, rows * rowBytes);
+        sendto(sock_, (const char*)pkt, (int)sizeof(h) + h.len, 0, (sockaddr*)&to, sizeof(to));
+    }
 }

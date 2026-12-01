@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -24,7 +25,15 @@ public:
     void sendAudio(const int16_t* samples, int frames, int channels, int rate);
 
     // Comandos vindos do Pico (lidos e zerados pelo laco principal).
-    std::atomic<int> cmdToggle2d{0}, cmdPlayPause{0}, cmdSeek{0};
+    std::atomic<int> cmdToggle2d{0}, cmdPlayPause{0}, cmdSeek{0}, cmdDesktop{0};
+    // Arquivo pedido pelo Pico (caminho real, UTF-8). Vazio = nenhum.
+    std::string takeOpenRequest();
+
+    // Pastas de midia que o Pico pode navegar (caminhos UTF-8, podem ser \\servidor\pasta).
+    void setMediaRoots(const std::vector<std::string>& roots) { roots_ = roots; }
+    void sendStatus(uint32_t posMs, uint32_t durMs, uint8_t flags, const std::string& name);
+    // Cores das bordas (kAmbW x kAmbH RGB) + retangulo do conteudo (0..65535).
+    void sendAmbient(const uint8_t* rgb, const uint16_t rect[4]);
     void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key);
 
 private:
@@ -32,6 +41,13 @@ private:
     void recvLoop();
     void sendLoop();
     void sendFrame(const Item& it);
+    void handleList(uint32_t reqId, const std::string& path);
+    bool resolvePath(const std::string& rel, std::string& real);
+    void sendChunks(uint8_t type, uint32_t id, const std::string& text);
+    std::vector<std::string> roots_;
+    std::mutex openMx_;
+    std::string openReq_;
+    std::atomic<uint32_t> ambSeq_{0};
 
     SOCKET sock_ = INVALID_SOCKET;
     sockaddr_in client_{};
