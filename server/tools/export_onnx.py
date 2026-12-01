@@ -31,5 +31,5 @@ model.eval()
 
 out = a.out or f"depth_anything_v2_{a.encoder}_{a.width}x{a.height}.onnx"
 dummy = torch.randn(1, 3, a.height, a.width)
-torch.onnx.export(model, dummy, out, input_names=["image"], output_names=["depth"], opset_version=17)
+torch.onnx.export(model, dummy, out, input_names=["image"], output_names=["depth"], opset_version=17, dynamo=False)
 print("Gerado:", out)

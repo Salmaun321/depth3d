@@ -49,7 +49,7 @@ jobs:
       - name: Exportar Depth Anything V2 Base para ONNX (1036x588)
         run: |
           pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet onnx huggingface_hub opencv-python-headless matplotlib
+          pip install --quiet onnx onnxscript huggingface_hub opencv-python-headless matplotlib
           git clone --depth 1 https://github.com/DepthAnything/Depth-Anything-V2 da
           cd da
           python -c "from huggingface_hub import hf_hub_download; hf_hub_download('depth-anything/Depth-Anything-V2-Base','depth_anything_v2_vitb.pth',local_dir='checkpoints')"
