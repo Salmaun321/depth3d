@@ -1,6 +1,6 @@
 #pragma once
 #include <cuda.h>
-#include <nvEncodeAPI.h>
+#include <ffnvcodec/nvEncodeAPI.h>
 #include <cstdint>
 #include <vector>
 

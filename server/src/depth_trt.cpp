@@ -1,4 +1,5 @@
 #include "depth_trt.h"
+#include <windows.h>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -19,7 +20,14 @@ bool DepthTRT::load(const std::string& path) {
     if (!f) { printf("Engine nao encontrada: %s\n", path.c_str()); return false; }
     std::vector<char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 
-    rt_ = createInferRuntime(gLogger);
+    // Carrega o TensorRT instalado no PC (nvinfer_10.dll precisa estar no PATH).
+    HMODULE trt = LoadLibraryA("nvinfer_10.dll");
+    if (!trt) { printf("nvinfer_10.dll nao encontrada. Coloque a pasta bin/lib do TensorRT no PATH.\n"); return false; }
+    using CreateFn = void* (*)(void*, int32_t);
+    auto create = (CreateFn)GetProcAddress(trt, "createInferRuntime_INTERNAL");
+    if (!create) { printf("createInferRuntime_INTERNAL nao encontrada no TensorRT.\n"); return false; }
+    rt_ = static_cast<IRuntime*>(create(&gLogger, NV_TENSORRT_VERSION));
+    if (!rt_) { printf("Falha ao criar o runtime do TensorRT.\n"); return false; }
     eng_ = rt_->deserializeCudaEngine(data.data(), data.size());
     if (!eng_) { printf("Falha ao desserializar a engine (versao do TensorRT diferente?)\n"); return false; }
     ctx_ = eng_->createExecutionContext();

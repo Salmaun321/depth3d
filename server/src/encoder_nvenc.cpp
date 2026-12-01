@@ -1,4 +1,5 @@
 #include "encoder_nvenc.h"
+#include <windows.h>
 #include <cstdio>
 #include <cstring>
 
@@ -14,7 +15,12 @@
 bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool tenBit,
                         CUdeviceptr input, size_t pitch) {
     w_ = w; h_ = h; pitch_ = pitch;
-    NV_CHECK(NvEncodeAPICreateInstance(&fn_));
+    HMODULE lib = LoadLibraryA("nvEncodeAPI64.dll");  // vem com o driver NVIDIA
+    if (!lib) { printf("nvEncodeAPI64.dll nao encontrada (driver NVIDIA).\n"); return false; }
+    using CreateFn = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
+    auto create = (CreateFn)GetProcAddress(lib, "NvEncodeAPICreateInstance");
+    if (!create) return false;
+    NV_CHECK(create(&fn_));
 
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS sp{NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER};
     sp.device = ctx;

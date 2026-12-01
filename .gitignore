@@ -4,3 +4,4 @@ build/
 local.properties
 *.engine
 *.onnx
+server/third_party/
