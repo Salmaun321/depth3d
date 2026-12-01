@@ -448,6 +448,11 @@ int main() {
             openPath = net.takeOpenRequest();
             if (!openPath.empty()) return Next::Open;
             if (!net.hasClient()) {
+                static auto lastMsg = clk::now() - std::chrono::seconds(10);
+                if (clk::now() - lastMsg > std::chrono::seconds(5)) {
+                    printf("Aguardando o Pico... abra o app Depth3D no headset (mesma rede Wi-Fi).\n");
+                    lastMsg = clk::now();
+                }
                 Sleep(50);
                 forceIdr = true;
                 if (started && !paused) { pausedPos = position(); paused = true; }

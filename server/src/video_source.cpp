@@ -59,6 +59,7 @@ static AVPixelFormat pickFormat(AVCodecContext*, const AVPixelFormat* fmts) {
 bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eyeH, const std::string& layoutOpt) {
     eyeW_ = eyeW;
     eyeH_ = eyeH;
+    av_log_set_level(AV_LOG_ERROR);  // sem avisos de legendas etc.
     if (avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr) < 0) {
         printf("Nao consegui abrir o video: %s\n", path.c_str());
         return false;
