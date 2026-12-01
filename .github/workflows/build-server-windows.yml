@@ -17,12 +17,15 @@ jobs:
           git clone --depth 1 -b v10.16 https://github.com/NVIDIA/TensorRT server/third_party/TensorRT
           git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers server/third_party/nv-codec-headers
 
-      - name: FFmpeg 7.1 (shared)
+      - name: FFmpeg (shared)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download latest -R BtbN/FFmpeg-Builds -p '*win64-gpl-shared-7.1*.zip' -O ff.zip
+          gh release view latest -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' | grep 'win64-gpl-shared' | grep -v master
+          NAME=$(gh release view latest -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' | grep 'win64-gpl-shared-[0-9]' | grep -v master | sort -V | tail -1)
+          echo "Usando $NAME"
+          gh release download latest -R BtbN/FFmpeg-Builds -p "$NAME" -O ff.zip
           7z x -y ff.zip -offtmp > /dev/null
           mv fftmp/* server/third_party/ffmpeg
           ls server/third_party/ffmpeg
