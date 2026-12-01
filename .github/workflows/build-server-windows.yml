@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           mkdir pkg
-          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat server/build_engine_large.bat server/run_large.bat pkg/
+          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat server/build_engine_large.bat server/run_large.bat server/run_sbs.bat pkg/
           cp server/third_party/ffmpeg/bin/*.dll pkg/
 
       - uses: actions/upload-artifact@v4

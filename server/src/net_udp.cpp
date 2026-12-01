@@ -115,6 +115,7 @@ void UdpServer::recvLoop() {
                 else if (h.idx == CMD_SUB_LIST) cmdSubList = (int64_t)h.frameId;
                 else if (h.idx == CMD_SUB_SET) cmdSubSet = (int32_t)h.frameId;
                 else if (h.idx == CMD_RESUME) cmdResume++;
+                else if (h.idx == CMD_INPUT_MODE) cmdInputMode = (int32_t)h.frameId;
                 else if (h.idx == CMD_TOGGLE_2D) cmdToggle2d++;
                 else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
                 else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;

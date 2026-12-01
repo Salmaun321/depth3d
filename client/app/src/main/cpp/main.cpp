@@ -908,6 +908,18 @@ static void renderSubtitle(App& s) {
 
 // ---------------------------------------------------------------- navegador de arquivos
 
+static int inputMode(App& s) {
+    if (!s.rx) return 0;
+    const auto st = s.rx->status();
+    return (st.flags & proto::ST_INPUT_SBS) ? 1 : (st.flags & proto::ST_INPUT_OU) ? 2 : 0;
+}
+
+static std::string inputLabel(App& s) {
+    static const char* names[3] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: já em 3D lado a lado (SBS)",
+                                   "Fonte: já em 3D em cima/embaixo"};
+    return names[inputMode(s)];
+}
+
 static void requestList(App& s, const std::string& path, int restoreSel) {
     auto& b = s.br;
     b.path = path;
@@ -951,6 +963,7 @@ static void pollBrowser(App& s) {
             if (s.lastPlayer) b.items.insert(b.items.begin() + std::min<size_t>(2, b.items.size()), {'L', "Legendas", "", 0});
             b.items.insert(b.items.begin() + std::min<size_t>(s.lastPlayer ? 3 : 2, b.items.size()),
                            {'H', s.set.hud ? "Estatísticas: ligadas" : "Estatísticas: desligadas", "", 0});
+            if (!s.lastPlayer) b.items.insert(b.items.begin() + std::min<size_t>(3, b.items.size()), {'I', inputLabel(s), "", 0});
         }
         b.loading = false;
         b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
@@ -1067,6 +1080,12 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         } else if (e.type == 'S') {
             b.pic = true;
             b.picSel = 0;
+        } else if (e.type == 'I') {
+            const int next = (inputMode(s) + 1) % 3;
+            s.rx->sendCommand(proto::CMD_INPUT_MODE, next);
+            static const char* names[3] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: já em 3D lado a lado (SBS)",
+                                           "Fonte: já em 3D em cima/embaixo"};
+            b.items[b.sel].label = names[next];  // o servidor confirma no proximo status
         } else if (e.type == 'H') {
             s.set.hud = !s.set.hud;
             s.lastHud = 0;
@@ -1160,6 +1179,9 @@ static void renderBrowser(App& s) {
         } else if (e.type == 'F') {
             ui.rect(44, y + 10, 34, 36, 0x4F8FE8FF);
             ui.tri(55, y + 18, 55, y + 38, 70, y + 28, 0xFFFFFFFF);
+        } else if (e.type == 'I') {
+            ui.rect(44, y + 14, 17, 30, 0x4FC3E8FF);
+            ui.rect(65, y + 14, 17, 30, 0xE85A9AFF);
         } else if (e.type == 'H') {
             ui.rect(44, y + 34, 8, 12, s.set.hud ? 0x55C27AFF : 0x5A5F6BFF);
             ui.rect(58, y + 24, 8, 22, s.set.hud ? 0x55C27AFF : 0x5A5F6BFF);

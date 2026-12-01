@@ -142,6 +142,14 @@ __global__ void kCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, 
     reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[xOff + x] = packBGRA(c);
 }
 
+__global__ void kCopyRegion(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* out, size_t pitch,
+                            int w, int h, int xOff) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float4 c = tex2D<float4>(src, u0 + (u1 - u0) * (x + 0.5f) / w, v0 + (v1 - v0) * (y + 0.5f) / h);
+    reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[xOff + x] = packBGRA(c);
+}
+
 __device__ __forceinline__ float sampleY(const uint8_t* y, size_t pitch, bool p010, int x, int yy) {
     if (p010) return reinterpret_cast<const unsigned short*>(y + (size_t)yy * pitch)[x] * (1.f / 65535.f);
     return y[(size_t)yy * pitch + x] * (1.f / 255.f);
@@ -374,4 +382,8 @@ void launchWarpFlow(const float* src, float* dst, int w, int h, const short2* fl
 }
 void launchMerge(const float* fresh, float* hist, int n, float alpha, float cut, bool reset, cudaStream_t s) {
     kMerge<<<(n + 255) / 256, 256, 0, s>>>(fresh, hist, n, alpha, cut, reset);
+}
+void launchCopyRegion(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* out, size_t pitch, int w,
+                      int h, int xOff, cudaStream_t s) {
+    kCopyRegion<<<grid2(w, h), kBlk, 0, s>>>(src, u0, v0, u1, v1, out, pitch, w, h, xOff);
 }

@@ -56,6 +56,7 @@ struct Config {
     int preset = 4;        // NVENC P1 (rapido) .. P7 (qualidade)
     int aiEvery = 1;       // intervalo minimo (em frames) entre execucoes da IA de profundidade
     bool flow = true;      // optical flow para levar a profundidade entre frames
+    int input = 0;         // area de trabalho: 0 = 2D (IA), 1 = ja em SBS (cheio ou meia largura), 2 = ja em cima/embaixo
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -86,6 +87,10 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--preset") c.preset = atoi(next());
         else if (a == "--ai-every") c.aiEvery = std::max(1, atoi(next()));
         else if (a == "--no-flow") c.flow = false;
+        else if (a == "--input") {
+            std::string m = next();
+            c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : 0;
+        }
         else if (a == "--res") {
             int w = 0, h = 0;
             if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
@@ -492,16 +497,18 @@ int main() {
     CU_CHECK(cudaMalloc(&ambDev, proto::kAmbW * proto::kAmbH * 3));
     CU_CHECK(cudaMallocHost(&ambHost, proto::kAmbW * proto::kAmbH * 3));
     auto lastAmb = clk::now();
-    auto sendAmbient = [&](cudaTextureObject_t tex, const float r[4]) {
+    // sample: area da textura de onde tirar as cores; content: area util da tela (para o Pico)
+    auto sendAmbientEx = [&](cudaTextureObject_t tex, const float sample[4], const float r[4]) {
         if (clk::now() - lastAmb < std::chrono::milliseconds(33)) return;
         lastAmb = clk::now();
-        launchAmbient(tex, r[0], r[1], r[2], r[3], ambDev, proto::kAmbW, proto::kAmbH, stream);
+        launchAmbient(tex, sample[0], sample[1], sample[2], sample[3], ambDev, proto::kAmbW, proto::kAmbH, stream);
         cudaMemcpyAsync(ambHost, ambDev, proto::kAmbW * proto::kAmbH * 3, cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
         uint16_t rr[4];
         for (int i = 0; i < 4; ++i) rr[i] = (uint16_t)lrintf(std::min(std::max(r[i], 0.f), 1.f) * 65535.f);
         net.sendAmbient(ambHost, rr);
     };
+    auto sendAmbient = [&](cudaTextureObject_t tex, const float r[4]) { sendAmbientEx(tex, r, r); };
 
     // Entrega o buffer preparado ao NVENC (em outra thread) e segue.
     auto encodeAndSend = [&](int buf, bool mono, int fps, double procMs, uint16_t capMs) -> bool {
@@ -552,7 +559,21 @@ int main() {
             openPath = net.takeOpenRequest();
             if (!openPath.empty()) return Next::Open;
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
-            if (clk::now() - lastStatus > std::chrono::seconds(1)) { net.sendStatus(0, 0, 0, ""); lastStatus = clk::now(); }
+            {
+                const int im = net.cmdInputMode.exchange(-1);
+                if (im >= 0 && im <= 2 && im != c.input) {
+                    c.input = im;
+                    pipe.reset = true;
+                    forceIdr = true;
+                    lastStatus = clk::now() - std::chrono::seconds(5);
+                    static const char* names[3] = {"2D (a IA converte para 3D)", "ja em SBS (lado a lado)", "ja em cima/embaixo"};
+                    printf("Fonte da area de trabalho: %s\n", names[im]);
+                }
+            }
+            if (clk::now() - lastStatus > std::chrono::seconds(1)) {
+                net.sendStatus(0, 0, c.input == 1 ? proto::ST_INPUT_SBS : c.input == 2 ? proto::ST_INPUT_OU : 0, "");
+                lastStatus = clk::now();
+            }
 
             const int buf = encTh.acquire();
             if (encTh.failed) return Next::Quit;
@@ -575,10 +596,22 @@ int main() {
                 cudaDestroySurfaceObject(surf);
             }
             cudaTextureObject_t tex = makeTexture(arr);
-            if (c.mode2d) launchCopyToOut(tex, pipe.out[buf], pipe.pitch, W, H, 0, stream);
-            else pipe.convert3D(tex, c, stream, buf);
             static const float full[4] = {0, 0, 1, 1};
-            sendAmbient(tex, full);
+            if (c.input == 1) {         // ja em SBS: metade esquerda -> olho esquerdo, direita -> direito
+                launchCopyRegion(tex, 0.f, 0.f, 0.5f, 1.f, pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                if (!c.mode2d) launchCopyRegion(tex, 0.5f, 0.f, 1.f, 1.f, pipe.out[buf], pipe.pitch, W, H, W, stream);
+                static const float left[4] = {0, 0, 0.5f, 1};
+                sendAmbientEx(tex, left, full);
+            } else if (c.input == 2) {  // ja em cima/embaixo
+                launchCopyRegion(tex, 0.f, 0.f, 1.f, 0.5f, pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                if (!c.mode2d) launchCopyRegion(tex, 0.f, 0.5f, 1.f, 1.f, pipe.out[buf], pipe.pitch, W, H, W, stream);
+                static const float top[4] = {0, 0, 1, 0.5f};
+                sendAmbientEx(tex, top, full);
+            } else {
+                if (c.mode2d) launchCopyToOut(tex, pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                else pipe.convert3D(tex, c, stream, buf);
+                sendAmbient(tex, full);
+            }
             cudaStreamSynchronize(stream);
             cudaDestroyTextureObject(tex);
             cudaGraphicsUnmapResources(1, &capRes, stream);
