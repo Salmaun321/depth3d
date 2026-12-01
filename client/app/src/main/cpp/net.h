@@ -18,7 +18,15 @@ public:
     ~Receiver() { stop(); }
     bool start();
     void stop();
-    bool pop(std::vector<uint8_t>& au, bool& key, int timeoutMs);
+    struct Frame { std::vector<uint8_t> au; bool key = false, recovery = false; uint16_t capMs = 0; };
+    bool pop(Frame& f, int timeoutMs);
+    // Medicoes vindas de outras threads (decodificador, Wi-Fi)
+    void reportDecoded(uint16_t capMs, float decodeMs);
+    void reportFreeze(uint32_t ms) { freezeMs_ += ms; }
+    void setWifi(int linkMbps, int rssi, int freqMHz) { wifiLink_ = linkMbps; wifiRssi_ = rssi; wifiFreq_ = freqMHz; }
+    // Ultimo resumo (para a sobreposicao de estatisticas no Pico)
+    proto::ClientStats lastStats();
+    std::string serverStats();
     void requestIdr();
     bool takeLoss() { return loss_.exchange(false); }
     bool mono() const { return mono_; }
@@ -41,6 +49,10 @@ private:
         int dataCount = 0;
         bool key = false;
         int got = 0;
+        bool recovery = false;
+        uint16_t capMs = 0;
+        int64_t firstUs = 0, lastUs = 0, nackUs = 0;
+        int nacks = 0;
         std::vector<uint8_t> data;
         std::vector<uint8_t> have;
         std::vector<std::vector<uint8_t>> parity;
@@ -48,6 +60,26 @@ private:
     void loop();
     void onPacket(const uint8_t* p, int n, const sockaddr_in& from);
     void tryRecover(Pending& f, int g);
+    void service();
+    void deliver(uint32_t id, Pending& f);
+    void declareLost(uint32_t id);
+    void sendNack(uint32_t id, Pending& f);
+    void sendPing();
+    void sendStats();
+    // estatisticas (thread de rede, exceto as atomicas)
+    uint32_t stRxPkts_ = 0, stRxBytes_ = 0, stLost_ = 0, stFec_ = 0, stNack_ = 0, stRetrans_ = 0, stOk_ = 0, stLostFrames_ = 0;
+    std::atomic<uint32_t> freezeMs_{0};
+    std::atomic<int> wifiLink_{0}, wifiRssi_{0}, wifiFreq_{0};
+    std::atomic<float> latencyMs_{0}, decodeMs_{0};
+    float rttMs_ = 0, jitterMs_ = 0;
+    double offsetMs_ = 0;  // relogio do servidor - relogio do Pico
+    bool offsetValid_ = false;
+    double bestRtt_ = 1e9;
+    int64_t lastPingUs_ = 0, lastStatsUs_ = 0, lastTransit_ = 0;
+    bool haveTransit_ = false;
+    proto::ClientStats last_{};
+    Assembler srvAsm_;
+    std::string srvText_;
 
     int sock_ = -1;
     std::thread th_;
@@ -59,7 +91,7 @@ private:
     uint32_t lastDelivered_ = 0;
     bool anyDelivered_ = false;
 
-    std::deque<std::pair<std::vector<uint8_t>, bool>> q_;
+    std::deque<Frame> q_;
     std::mutex qMx_;
     std::condition_variable qCv_;
     std::atomic<int64_t> lastIdrMs_{0};

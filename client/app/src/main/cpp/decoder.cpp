@@ -2,9 +2,15 @@
 #include "net.h"
 #include "protocol.h"
 #include <android/log.h>
+#include <chrono>
 #include <algorithm>
 #include <cstring>
 #include <vector>
+
+static int64_t usNow() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Depth3D", __VA_ARGS__)
 
@@ -93,21 +99,29 @@ void Decoder::drain() {
     AMediaCodecBufferInfo info;
     for (;;) {
         ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec_, &info, 0);
-        if (ob >= 0) AMediaCodec_releaseOutputBuffer(codec_, ob, true);  // renderiza na Surface
-        else if (ob == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || ob == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
+        if (ob >= 0) {
+            // latencia ponta a ponta: horario da captura no servidor -> saida do decodificador
+            for (auto& p : ptsRing_)
+                if (p.pts == info.presentationTimeUs && p.inUs) {
+                    rx_->reportDecoded(p.capMs, (usNow() - p.inUs) / 1000.f);
+                    p.inUs = 0;
+                    break;
+                }
+            AMediaCodec_releaseOutputBuffer(codec_, ob, true);  // renderiza na Surface
+        } else if (ob == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || ob == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
         else break;
     }
 }
 
 void Decoder::run() {
-    std::vector<uint8_t> au;
-    bool key = false;
-    int64_t pts = 0;
+    Receiver::Frame fr;
     while (run_) {
-        if (!rx_->pop(au, key, 20)) {
+        if (!rx_->pop(fr, 20)) {
             if (codec_) drain();
             continue;
         }
+        std::vector<uint8_t>& au = fr.au;
+        const bool key = fr.key;
         const int sw = rx_->streamW(), sh = rx_->streamH();
         const bool mono = rx_->mono();
         if (!codec_ || sw != w_ || sh != h_ || mono != mono_) {
@@ -117,11 +131,17 @@ void Decoder::run() {
             mono_ = mono;
             needKey_ = true;
         }
-        // Depois de uma perda, congela no ultimo frame bom ate chegar um IDR (evita blocos verdes).
-        if (rx_->takeLoss()) needKey_ = true;
+        // Depois de uma perda, congela no ultimo frame bom ate chegar um frame de recuperacao
+        // (que so referencia frames validos) ou um IDR.
+        if (rx_->takeLoss() && !needKey_) { needKey_ = true; freezeStartUs_ = usNow(); }
         if (needKey_) {
-            if (!key) { rx_->requestIdr(); drain(); continue; }
+            if (!key && !fr.recovery) {
+                if (freezeStartUs_ && usNow() - freezeStartUs_ > 400000) rx_->requestIdr();  // recuperacao nao veio
+                drain();
+                continue;
+            }
             needKey_ = false;
+            if (freezeStartUs_) { rx_->reportFreeze((uint32_t)((usNow() - freezeStartUs_) / 1000)); freezeStartUs_ = 0; }
         }
         ssize_t ib = AMediaCodec_dequeueInputBuffer(codec_, 20000);
         if (ib >= 0) {
@@ -130,10 +150,12 @@ void Decoder::run() {
             size_t n = std::min(cap, au.size());
             if (n < au.size()) LOG("Buffer de entrada pequeno (%zu < %zu)", cap, au.size());
             memcpy(p, au.data(), n);
-            AMediaCodec_queueInputBuffer(codec_, ib, 0, n, pts, 0);
-            pts += 16666;
+            pts_ += 16666;
+            ptsRing_[(pts_ / 16666) % 16] = {pts_, fr.capMs, usNow()};
+            AMediaCodec_queueInputBuffer(codec_, ib, 0, n, pts_, 0);
         } else {
             needKey_ = true;
+            freezeStartUs_ = usNow();
             rx_->requestIdr();
         }
         drain();

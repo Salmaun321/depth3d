@@ -7,9 +7,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cmath>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Depth3D", __VA_ARGS__)
 using namespace proto;
+
+static int64_t nowUs() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 static int64_t nowMs() {
     using namespace std::chrono;
@@ -23,7 +29,7 @@ bool Receiver::start() {
     setsockopt(sock_, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
     int rcvbuf = 16 * 1024 * 1024;
     setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    timeval tv{0, 100000};
+    timeval tv{0, 2000};  // 2 ms: o laco tambem cuida de reenvios e prazos
     setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     sockaddr_in local{};
     local.sin_family = AF_INET;
@@ -173,15 +179,79 @@ void Receiver::onList(const Header& h, const uint8_t* payload) {
     }
 }
 
-bool Receiver::pop(std::vector<uint8_t>& au, bool& key, int timeoutMs) {
+bool Receiver::pop(Frame& f, int timeoutMs) {
     std::unique_lock<std::mutex> lk(qMx_);
     if (!qCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return !q_.empty() || !run_; }))
         return false;
     if (q_.empty()) return false;
-    au = std::move(q_.front().first);
-    key = q_.front().second;
+    f = std::move(q_.front());
     q_.pop_front();
     return true;
+}
+
+void Receiver::reportDecoded(uint16_t capMs, float decodeMs) {
+    if (offsetValid_) {
+        // horario do servidor agora (ms) menos o horario da captura, com volta em 65536
+        const int64_t srvNow = (int64_t)(nowUs() / 1000.0 + offsetMs_);
+        const int diff = (int)((srvNow - capMs) & 0xFFFF);
+        if (diff < 5000) latencyMs_ = latencyMs_ * 0.9f + diff * 0.1f;
+    }
+    decodeMs_ = decodeMs_ * 0.9f + decodeMs * 0.1f;
+}
+
+proto::ClientStats Receiver::lastStats() {
+    std::lock_guard<std::mutex> lk(infoMx_);
+    return last_;
+}
+
+std::string Receiver::serverStats() {
+    std::lock_guard<std::mutex> lk(infoMx_);
+    return srvText_;
+}
+
+void Receiver::sendPing() {
+    uint8_t pkt[sizeof(Header) + 8];
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_PING;
+    h.len = 8;
+    const uint64_t t = (uint64_t)nowUs();
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), &t, 8);
+    sendto(sock_, pkt, sizeof(pkt), 0, (sockaddr*)&server_, sizeof(server_));
+}
+
+void Receiver::sendStats() {
+    ClientStats st{};
+    st.rxPackets = stRxPkts_;
+    st.rxBytes = stRxBytes_;
+    st.lostPackets = stLost_;
+    st.fecRecovered = stFec_;
+    st.nackSent = stNack_;
+    st.retransRecv = stRetrans_;
+    st.framesOk = stOk_;
+    st.framesLost = stLostFrames_;
+    st.freezeMs = freezeMs_.exchange(0);
+    st.rttMs = rttMs_;
+    st.jitterMs = jitterMs_;
+    st.latencyMs = latencyMs_;
+    st.decodeMs = decodeMs_;
+    st.linkMbps = (int16_t)wifiLink_;
+    st.rssi = (int16_t)wifiRssi_;
+    st.freqMHz = (int16_t)wifiFreq_;
+    stRxPkts_ = stRxBytes_ = stLost_ = stFec_ = stNack_ = stRetrans_ = stOk_ = stLostFrames_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(infoMx_);
+        last_ = st;
+    }
+    uint8_t pkt[sizeof(Header) + sizeof(ClientStats)];
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_STATS;
+    h.len = sizeof(ClientStats);
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), &st, sizeof(st));
+    sendto(sock_, pkt, sizeof(pkt), 0, (sockaddr*)&server_, sizeof(server_));
 }
 
 void Receiver::loop() {
@@ -208,6 +278,12 @@ void Receiver::loop() {
         socklen_t fl = sizeof(from);
         int n = recvfrom(sock_, buf.data(), buf.size(), 0, (sockaddr*)&from, &fl);
         if (n >= (int)sizeof(Header)) onPacket(buf.data(), n, from);
+        if (haveServer_) {
+            const int64_t u = nowUs();
+            if (u - lastPingUs_ > 500000) { lastPingUs_ = u; sendPing(); }
+            if (u - lastStatsUs_ > 500000) { lastStatsUs_ = u; sendStats(); }
+            service();
+        }
     }
 }
 
@@ -253,6 +329,29 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     if (h.type == PKT_LIST) { onList(h, p + sizeof(Header)); return; }
     if (h.type == PKT_SUB) { std::lock_guard<std::mutex> lk(infoMx_); subAsm_.add(h, p + sizeof(Header)); return; }
     if (h.type == PKT_SUBTRACKS) { std::lock_guard<std::mutex> lk(infoMx_); tracksAsm_.add(h, p + sizeof(Header)); return; }
+    if (h.type == PKT_PONG && h.len >= 16) {
+        uint64_t cli, srv;
+        memcpy(&cli, p + sizeof(Header), 8);
+        memcpy(&srv, p + sizeof(Header) + 8, 8);
+        const double now = (double)nowUs();
+        const double rtt = (now - (double)cli) / 1000.0;
+        if (rtt >= 0 && rtt < 1000) {
+            rttMs_ = rttMs_ == 0 ? (float)rtt : rttMs_ * 0.8f + (float)rtt * 0.2f;
+            // offset do relogio: usa a medicao com menor RTT recente (mais precisa)
+            bestRtt_ = std::min(bestRtt_ * 1.02 + 0.05, rtt);
+            if (rtt <= bestRtt_ + 0.5 || !offsetValid_) {
+                offsetMs_ = ((double)srv - (now - rtt * 500.0)) / 1000.0;
+                offsetValid_ = true;
+            }
+        }
+        return;
+    }
+    if (h.type == PKT_SRVSTATS) {
+        std::lock_guard<std::mutex> lk(infoMx_);
+        srvAsm_.add(h, p + sizeof(Header));
+        if (srvAsm_.ready) { srvText_ = srvAsm_.out; srvAsm_.ready = false; srvAsm_.id = 0xffffffff; srvAsm_.got = 0; }
+        return;
+    }
     if (h.type != PKT_VIDEO && h.type != PKT_PARITY) return;
     if (!haveServer_) {
         server_ = from;
@@ -263,9 +362,13 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         lastIdrMs_ = 0;
         requestIdr();
     }
-    if (anyDelivered_ && (int32_t)(h.frameId - lastDelivered_) <= 0) return;
     if (h.dataCount == 0 || h.len > kPayload || n < (int)sizeof(Header) + h.len) return;
+    ++stRxPkts_;
+    stRxBytes_ += n;
+    if (h.flags & FLAG_RETRANS) ++stRetrans_;
+    if (anyDelivered_ && (int32_t)(h.frameId - lastDelivered_) <= 0) return;  // ja entregue / desistido
 
+    const int64_t u = nowUs();
     Pending& f = pend_[h.frameId];
     if (f.data.empty()) {
         f.bytes = h.frameBytes;
@@ -273,8 +376,23 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         f.data.assign((size_t)f.dataCount * kPayload, 0);
         f.have.assign(f.dataCount, 0);
         f.parity.resize((f.dataCount + kFecGroup - 1) / kFecGroup);
+        f.firstUs = u;
+        f.capMs = h.reserved;
+        // jitter (RFC 3550): variacao do tempo de transito entre frames
+        if (offsetValid_) {
+            const int64_t transit = (int64_t)(u / 1000) - (int64_t)h.reserved;
+            if (haveTransit_) {
+                int d = (int)((transit - lastTransit_) & 0xFFFF);
+                if (d > 32768) d -= 65536;
+                jitterMs_ += (fabsf((float)d) - jitterMs_) / 16.f;
+            }
+            lastTransit_ = transit;
+            haveTransit_ = true;
+        }
     }
+    f.lastUs = u;
     if (h.flags & FLAG_KEYFRAME) f.key = true;
+    if (h.flags & FLAG_RECOVERY) f.recovery = true;
     if (h.streamW && h.streamH) { streamW_ = h.streamW; streamH_ = h.streamH; mono_ = (h.flags & FLAG_MONO) != 0; }
     const uint8_t* payload = p + sizeof(Header);
 
@@ -292,30 +410,109 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         if (g >= (int)f.parity.size()) return;
         if (f.parity[g].empty()) f.parity[g].assign(payload, payload + kPayload);
     }
-    if (f.got < f.dataCount) tryRecover(f, g);
     if (f.got < f.dataCount) {
-        // Descarta frames incompletos muito antigos.
-        while (!pend_.empty() && (int32_t)(h.frameId - pend_.begin()->first) > 3) pend_.erase(pend_.begin());
-        return;
+        const int before = f.got;
+        tryRecover(f, g);
+        stFec_ += f.got - before;
     }
+}
 
-    // Frame completo.
-    const uint32_t id = h.frameId;
-    if (anyDelivered_ && id != lastDelivered_ + 1) { loss_ = true; requestIdr(); }  // perda irrecuperavel
-    std::vector<uint8_t> au(f.data.begin(), f.data.begin() + std::min<size_t>(f.bytes, f.data.size()));
-    const bool key = f.key;
+// Entrega os frames completos em ordem; pede reenvio do que falta; desiste depois do prazo.
+void Receiver::service() {
+    const int64_t u = nowUs();
+    // primeiro frame: comeca pelo menor completo
+    if (!anyDelivered_) {
+        for (auto& kv : pend_)
+            if (kv.second.got == kv.second.dataCount) { lastDelivered_ = kv.first - 1; anyDelivered_ = true; break; }
+        if (!anyDelivered_) return;
+    }
+    for (;;) {
+        auto it = pend_.find(lastDelivered_ + 1);
+        if (it == pend_.end() || it->second.got < it->second.dataCount) break;
+        deliver(it->first, it->second);
+    }
+    // limpa o que ja passou
+    while (!pend_.empty() && (int32_t)(pend_.begin()->first - lastDelivered_) <= 0) pend_.erase(pend_.begin());
+    if (pend_.empty()) return;
+
+    const int64_t rttUs = (int64_t)(std::max(rttMs_, 2.f) * 1000.f);
+    const int64_t deadline = std::max<int64_t>(30000, 3 * rttUs + 10000);
+    const uint32_t newest = pend_.rbegin()->first;
+    for (auto& kv : pend_) {
+        Pending& f = kv.second;
+        if (f.got >= f.dataCount) continue;
+        // fim do frame: ja chegou pacote de um frame mais novo, ou silencio de 3 ms
+        const bool ended = kv.first != newest || u - f.lastUs > 3000;
+        if (ended && f.nacks < 3 && u - f.nackUs > std::max<int64_t>(4000, rttUs * 3 / 2)) sendNack(kv.first, f);
+    }
+    // o proximo esperado (talvez nem visto) estourou o prazo: desiste dele
+    const uint32_t expected = lastDelivered_ + 1;
+    auto it = pend_.find(expected);
+    const int64_t since = it != pend_.end() ? it->second.firstUs : pend_.begin()->second.firstUs;
+    if (u - since > deadline) declareLost(expected);
+}
+
+void Receiver::sendNack(uint32_t id, Pending& f) {
+    std::vector<uint16_t> miss;
+    const int groups = (int)f.parity.size();
+    for (int g = 0; g < groups; ++g) {
+        const int first = g * kFecGroup, last = std::min(first + kFecGroup, f.dataCount);
+        int missing = 0;
+        for (int i = first; i < last; ++i) missing += !f.have[i];
+        if (missing == 0) continue;
+        if (missing == 1 && !f.parity[g].empty()) continue;  // a paridade resolve (ja teria resolvido)
+        for (int i = first; i < last; ++i) if (!f.have[i]) miss.push_back((uint16_t)i);
+    }
+    if (miss.empty()) return;
+    stLost_ += f.nacks == 0 ? (uint32_t)miss.size() : 0;
+    const size_t maxPer = 600;
+    for (size_t off = 0; off < miss.size(); off += maxPer) {
+        const size_t cnt = std::min(maxPer, miss.size() - off);
+        uint8_t pkt[sizeof(Header) + maxPer * 2];
+        Header h{};
+        h.magic = kMagic;
+        h.type = PKT_NACK;
+        h.frameId = id;
+        h.len = (uint16_t)(cnt * 2);
+        memcpy(pkt, &h, sizeof(h));
+        memcpy(pkt + sizeof(h), miss.data() + off, cnt * 2);
+        sendto(sock_, pkt, sizeof(h) + cnt * 2, 0, (sockaddr*)&server_, sizeof(server_));
+    }
+    stNack_ += (uint32_t)miss.size();
+    f.nacks++;
+    f.nackUs = nowUs();
+}
+
+void Receiver::declareLost(uint32_t id) {
+    ++stLostFrames_;
     lastDelivered_ = id;
-    anyDelivered_ = true;
-    while (!pend_.empty() && (int32_t)(id - pend_.begin()->first) >= 0) pend_.erase(pend_.begin());
+    pend_.erase(id);
+    loss_ = true;
+    // avisa o servidor: ele deixa de usar esse frame como referencia (sem precisar de IDR)
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_LOSS;
+    h.frameId = id;
+    sendto(sock_, &h, sizeof(h), 0, (sockaddr*)&server_, sizeof(server_));
+}
 
+void Receiver::deliver(uint32_t id, Pending& f) {
+    Frame fr;
+    fr.au.assign(f.data.begin(), f.data.begin() + std::min<size_t>(f.bytes, f.data.size()));
+    fr.key = f.key;
+    fr.recovery = f.recovery;
+    fr.capMs = f.capMs;
+    lastDelivered_ = id;
+    ++stOk_;
     {
         std::lock_guard<std::mutex> lk(qMx_);
-        if (q_.size() >= 4) {  // decodificador atrasado: descarta e pede IDR
+        if (q_.size() >= 4) {  // decodificador atrasado: descarta e pede um quadro completo
             q_.clear();
             loss_ = true;
+            lastIdrMs_ = 0;
             requestIdr();
         }
-        q_.emplace_back(std::move(au), key);
+        q_.push_back(std::move(fr));
     }
     qCv_.notify_one();
 }

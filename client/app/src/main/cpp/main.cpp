@@ -52,6 +52,7 @@ struct Settings {
     float sat = 1.f;        // 0 .. 2
     float aa = 0.5f;        // anti-aliasing: 0 = desligado ... 1 = maximo
     float gamma = 1.f;      // 0.6 .. 1.6 (> 1 clareia os meios-tons)
+    int hud = 0;            // sobreposicao de estatisticas
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -112,7 +113,13 @@ struct App {
 
     // Swapchains auxiliares (ambiente, barra de andamento, navegador)
     struct Sc { XrSwapchain sc = XR_NULL_HANDLE; std::vector<GLuint> fbos; int w = 0, h = 0; };
-    Sc ambSc, barSc, uiSc, subSc;
+    Sc ambSc, barSc, uiSc, subSc, hudSc;
+    // Wi-Fi (Android, via JNI) e sobreposicao de estatisticas
+    JNIEnv* env = nullptr;
+    jobject wifiMgr = nullptr, wifiLock = nullptr;
+    bool lowLatencyWifi = false;
+    double lastWifiPoll = 0, lastHud = 0;
+    int wifiLink = 0, wifiRssi = 0, wifiFreq = 0;
     // Legenda atual
     struct SubRect { float x, y, w, h; GLuint tex; };
     std::vector<SubRect> subRects;
@@ -469,6 +476,7 @@ static bool initXr(App& s) {
     makeSc(s.barSc, 1600, 160);
     makeSc(s.uiSc, 1600, 1000);
     makeSc(s.subSc, 1920, 1080);
+    makeSc(s.hudSc, 1400, 300);
 
     // Acoes dos controles.
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -647,8 +655,9 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
-                   &t.sat, &t.aa, &t.gamma);
+    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
+                   &t.sat, &t.aa, &t.gamma, &t.hud);
+    if (n < 10) t.hud = 0;
     if (n == 8) t.aa = t.aa <= 0.f ? 0.f : (t.aa < 1.5f ? 0.5f : 1.f);  // formato antigo (0/1/2)
     if (n < 8) t.aa = 0.5f;
     if (n < 9) t.gamma = 1.f;
@@ -664,8 +673,8 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma);
+    fprintf(f, "%f %f %f %d %f %f %f %f %f %d\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud);
     fclose(f);
 }
 
@@ -690,6 +699,112 @@ static GLuint acquireSc(App::Sc& sc) {
 static void releaseSc(App::Sc& sc) {
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(sc.sc, &ri);
+}
+
+// ---------------------------------------------------------------- Wi-Fi (JNI)
+
+static bool jniOk(JNIEnv* env) {
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+    return true;
+}
+
+// Liga o modo de baixa latencia do Wi-Fi (Android 10+): o radio nao entra em economia de energia
+// entre pacotes, o que evita picos de atraso de 10-100 ms.
+static void wifiInit(App& s) {
+    JNIEnv* env = s.env;
+    jobject act = s.app->activity->clazz;
+    jclass actCls = env->GetObjectClass(act);
+    jmethodID gss = env->GetMethodID(actCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    jstring name = env->NewStringUTF("wifi");
+    jobject wm = env->CallObjectMethod(act, gss, name);
+    env->DeleteLocalRef(name);
+    if (!jniOk(env) || !wm) { LOG("Wi-Fi: WifiManager indisponivel"); return; }
+    s.wifiMgr = env->NewGlobalRef(wm);
+    jclass wmCls = env->GetObjectClass(wm);
+    jmethodID cwl = env->GetMethodID(wmCls, "createWifiLock", "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;");
+    jstring tag = env->NewStringUTF("Depth3D");
+    jobject lock = nullptr;
+    if (jniOk(env) && cwl) {
+        lock = env->CallObjectMethod(wm, cwl, 4 /* WIFI_MODE_FULL_LOW_LATENCY */, tag);
+        if (!jniOk(env) || !lock) lock = env->CallObjectMethod(wm, cwl, 3 /* WIFI_MODE_FULL_HIGH_PERF */, tag);
+        else s.lowLatencyWifi = true;
+        if (!jniOk(env)) lock = nullptr;
+    }
+    env->DeleteLocalRef(tag);
+    if (lock) {
+        jclass lc = env->GetObjectClass(lock);
+        jmethodID acq = env->GetMethodID(lc, "acquire", "()V");
+        env->CallVoidMethod(lock, acq);
+        if (jniOk(env)) s.wifiLock = env->NewGlobalRef(lock);
+        else s.lowLatencyWifi = false;
+    }
+    LOG("Wi-Fi: modo %s", s.wifiLock ? (s.lowLatencyWifi ? "baixa latencia" : "alto desempenho") : "normal");
+}
+
+static void wifiPoll(App& s) {
+    if (!s.wifiMgr) return;
+    JNIEnv* env = s.env;
+    jclass wmCls = env->GetObjectClass(s.wifiMgr);
+    jmethodID gci = env->GetMethodID(wmCls, "getConnectionInfo", "()Landroid/net/wifi/WifiInfo;");
+    jobject info = jniOk(env) && gci ? env->CallObjectMethod(s.wifiMgr, gci) : nullptr;
+    if (!jniOk(env) || !info) return;
+    jclass ic = env->GetObjectClass(info);
+    auto geti = [&](const char* m) {
+        jmethodID id = env->GetMethodID(ic, m, "()I");
+        int v = (jniOk(env) && id) ? env->CallIntMethod(info, id) : 0;
+        return jniOk(env) ? v : 0;
+    };
+    s.wifiLink = geti("getLinkSpeed");
+    s.wifiRssi = geti("getRssi");
+    s.wifiFreq = geti("getFrequency");
+    env->DeleteLocalRef(info);
+    if (s.rx) s.rx->setWifi(s.wifiLink, s.wifiRssi, s.wifiFreq);
+}
+
+static void wifiRelease(App& s) {
+    JNIEnv* env = s.env;
+    if (s.wifiLock) {
+        jclass lc = env->GetObjectClass(s.wifiLock);
+        jmethodID rel = env->GetMethodID(lc, "release", "()V");
+        env->CallVoidMethod(s.wifiLock, rel);
+        jniOk(env);
+        env->DeleteGlobalRef(s.wifiLock);
+        s.wifiLock = nullptr;
+    }
+    if (s.wifiMgr) { env->DeleteGlobalRef(s.wifiMgr); s.wifiMgr = nullptr; }
+}
+
+// ---------------------------------------------------------------- sobreposicao de estatisticas
+
+static void renderHud(App& s) {
+    if (!s.set.hud || !s.rx) return;
+    const double now = nowS();
+    if (now - s.lastHud < 1.0) return;
+    s.lastHud = now;
+    const proto::ClientStats st = s.rx->lastStats();
+    GLuint fbo = acquireSc(s.hudSc);
+    if (!fbo) return;
+    Ui& ui = s.ui;
+    const int W = s.hudSc.w, H = s.hudSc.h;
+    ui.begin(fbo, W, H, s.srgbSwapchain);
+    ui.rect(0, 0, W, H, 0x0B0D11C8);
+    const float mbps = st.rxBytes * 8.f / 0.5f / 1e6f;
+    const uint32_t total = st.rxPackets + st.lostPackets;
+    const float loss = total ? 100.f * st.lostPackets / total : 0.f;
+    char l[4][200];
+    snprintf(l[0], sizeof(l[0]), "Rede  %.0f Mbps  ·  perda %.2f%%  ·  FEC %u  ·  reenvios %u  ·  RTT %.1f ms  ·  jitter %.1f ms",
+             mbps, loss, st.fecRecovered, st.retransRecv, st.rttMs, st.jitterMs);
+    snprintf(l[1], sizeof(l[1]), "Latência %.0f ms (decodificação %.1f ms)  ·  frames perdidos %u  ·  congelado %u ms",
+             st.latencyMs, st.decodeMs, st.framesLost, st.freezeMs);
+    snprintf(l[2], sizeof(l[2]), "Wi-Fi %d Mbps  ·  %d dBm  ·  %.1f GHz  ·  modo %s", s.wifiLink, s.wifiRssi, s.wifiFreq / 1000.f,
+             s.wifiLock ? (s.lowLatencyWifi ? "baixa latência" : "alto desempenho") : "normal");
+    std::string srv = s.rx->serverStats();
+    snprintf(l[3], sizeof(l[3]), "PC  %s", srv.empty() ? "aguardando..." : srv.c_str());
+    const uint32_t colors[4] = {loss > 1.f ? 0xFF9A6AFFu : 0xFFFFFFFFu, st.framesLost ? 0xFF9A6AFFu : 0xFFFFFFFFu,
+                                (s.wifiRssi < -70 && s.wifiRssi != 0) ? 0xFF9A6AFFu : 0xFFFFFFFFu, 0xC8CCD6FFu};
+    for (int i = 0; i < 4; ++i) ui.text(28, 60 + i * 66, l[i], 34, colors[i], W - 56);
+    ui.end();
+    releaseSc(s.hudSc);
 }
 
 // ---------------------------------------------------------------- legendas
@@ -834,6 +949,8 @@ static void pollBrowser(App& s) {
         if (b.path.empty()) {
             b.items.insert(b.items.begin() + std::min<size_t>(1, b.items.size()), {'S', "Ajustes de imagem", "", 0});
             if (s.lastPlayer) b.items.insert(b.items.begin() + std::min<size_t>(2, b.items.size()), {'L', "Legendas", "", 0});
+            b.items.insert(b.items.begin() + std::min<size_t>(s.lastPlayer ? 3 : 2, b.items.size()),
+                           {'H', s.set.hud ? "Estatísticas: ligadas" : "Estatísticas: desligadas", "", 0});
         }
         b.loading = false;
         b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
@@ -950,6 +1067,11 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         } else if (e.type == 'S') {
             b.pic = true;
             b.picSel = 0;
+        } else if (e.type == 'H') {
+            s.set.hud = !s.set.hud;
+            s.lastHud = 0;
+            saveSettings(s);
+            b.items[b.sel].label = s.set.hud ? "Estatísticas: ligadas" : "Estatísticas: desligadas";
         } else if (e.type == 'L') {
             b.subs = true;
             b.items.clear();
@@ -1038,6 +1160,10 @@ static void renderBrowser(App& s) {
         } else if (e.type == 'F') {
             ui.rect(44, y + 10, 34, 36, 0x4F8FE8FF);
             ui.tri(55, y + 18, 55, y + 38, 70, y + 28, 0xFFFFFFFF);
+        } else if (e.type == 'H') {
+            ui.rect(44, y + 34, 8, 12, s.set.hud ? 0x55C27AFF : 0x5A5F6BFF);
+            ui.rect(58, y + 24, 8, 22, s.set.hud ? 0x55C27AFF : 0x5A5F6BFF);
+            ui.rect(72, y + 12, 8, 34, s.set.hud ? 0x55C27AFF : 0x5A5F6BFF);
         } else if (e.type == 'R') {
             ui.rect(44, y + 10, 38, 38, 0x55C27AFF);
             ui.tri(56, y + 18, 56, y + 40, 74, y + 29, 0xFFFFFFFF);
@@ -1237,7 +1363,7 @@ static void handleInput(App& s, float dt) {
     }
     if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
-        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg; d.aa = s.set.aa; d.gamma = s.set.gamma;
+        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg; d.aa = s.set.aa; d.gamma = s.set.gamma; d.hud = s.set.hud;
         s.set = d;
         s.settingsDirty = true;
     }
@@ -1287,6 +1413,8 @@ static void renderFrame(App& s) {
     s.picDirty = false;
     updateBar(s);
     pollSubtitle(s);
+    if (nowS() - s.lastWifiPoll > 2.0) { s.lastWifiPoll = nowS(); wifiPoll(s); }
+    renderHud(s);
     if (!s.lastPlayer && s.subVisible) { freeSubRects(s); s.subLines.clear(); s.subDirty = true; }
     renderSubtitle(s);
     if (s.br.open) renderBrowser(s);
@@ -1297,7 +1425,7 @@ static void renderFrame(App& s) {
     XrCompositionLayerCylinderKHR cyls[2];
     XrCompositionLayerQuad ambQ, barQ, uiQ, subQ;
     XrCompositionLayerCylinderKHR ambC;
-    const XrCompositionLayerBaseHeader* layers[10];
+    const XrCompositionLayerBaseHeader* layers[12];
     uint32_t layerCount = 0;
     if (fs.shouldRender) {
         // Fundo colorido (camada de projecao que cobre toda a visao).
@@ -1430,6 +1558,23 @@ static void renderFrame(App& s) {
             }
         }
 
+        // Estatisticas: canto superior esquerdo, a frente da tela.
+        XrCompositionLayerQuad hudQ;
+        if (s.set.hud && s.lastHud > 0) {
+            const float qw = std::max(1.0f, s.set.width * 0.45f), qh = qw * s.hudSc.h / s.hudSc.w;
+            const float sh = s.set.width * 9.f / 16.f;
+            hudQ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+            hudQ.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            hudQ.space = s.space;
+            hudQ.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            hudQ.subImage.swapchain = s.hudSc.sc;
+            hudQ.subImage.imageRect = {{0, 0}, {s.hudSc.w, s.hudSc.h}};
+            hudQ.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+            hudQ.pose.position = {-s.set.width * 0.5f + qw * 0.5f + 0.05f, sh * 0.5f - qh * 0.5f - 0.05f, -(s.set.distance - 0.06f)};
+            hudQ.size = {qw, qh};
+            layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&hudQ;
+        }
+
         // Navegador de arquivos: painel a frente de tudo.
         if (s.br.open) {
             const float z = std::max(0.6f, std::min(s.set.distance - 0.15f, 1.6f));
@@ -1473,6 +1618,7 @@ void android_main(android_app* app) {
     app->onAppCmd = onAppCmd;
     JNIEnv* env = nullptr;
     app->activity->vm->AttachCurrentThread(&env, nullptr);
+    s.env = env;
 
     s.settingsPath = std::string(app->activity->internalDataPath) + "/settings.txt";
     loadSettings(s);
@@ -1486,6 +1632,7 @@ void android_main(android_app* app) {
     Receiver rx;
     rx.start();
     s.rx = &rx;
+    wifiInit(s);
     Decoder dec;
     s.dec = &dec;
     dec.start(&rx);
@@ -1505,6 +1652,7 @@ void android_main(android_app* app) {
 
     dec.stop();
     rx.stop();
+    wifiRelease(s);
     if (s.curEglImage != EGL_NO_IMAGE_KHR) pDestroyImage(s.display, s.curEglImage);
     if (s.curImage) AImage_delete(s.curImage);
     if (s.settingsDirty) saveSettings(s);

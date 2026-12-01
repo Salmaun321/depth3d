@@ -32,4 +32,8 @@ private:
     std::thread th_;
     std::atomic<bool> run_{false};
     bool needKey_ = true;
+    int64_t freezeStartUs_ = 0;
+    int64_t pts_ = 0;
+    struct PtsInfo { int64_t pts; uint16_t capMs; int64_t inUs; };
+    PtsInfo ptsRing_[16] = {};
 };
