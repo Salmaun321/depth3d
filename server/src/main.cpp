@@ -26,6 +26,7 @@
 #include "protocol.h"
 #include "video_source.h"
 #include "optical_flow.h"
+#include "game_source.h"
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -56,7 +57,10 @@ struct Config {
     int preset = 4;        // NVENC P1 (rapido) .. P7 (qualidade)
     int aiEvery = 1;       // intervalo minimo (em frames) entre execucoes da IA de profundidade
     bool flow = true;      // optical flow para levar a profundidade entre frames
-    int input = 0;         // area de trabalho: 0 = 2D (IA), 1 = ja em SBS (cheio ou meia largura), 2 = ja em cima/embaixo
+    int input = 0;         // 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
+    int depthReversed = -1;  // jogo: -1 automatico, 0 normal, 1 invertido
+    bool depthFlip = false;  // jogo: depth de cabeca para baixo
+    float depthCurve = 0.5f; // jogo: < 1 realca o cenario distante (o mais perto costuma ser a arma/maos)
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -89,8 +93,11 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--no-flow") c.flow = false;
         else if (a == "--input") {
             std::string m = next();
-            c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : 0;
+            c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : (m == "game" || m == "jogo") ? 3 : 0;
         }
+        else if (a == "--depth-reversed") { std::string m = next(); c.depthReversed = m == "1" ? 1 : m == "0" ? 0 : -1; }
+        else if (a == "--depth-flip") c.depthFlip = true;
+        else if (a == "--depth-curve") c.depthCurve = std::min(2.f, std::max(0.1f, (float)atof(next())));
         else if (a == "--res") {
             int w = 0, h = 0;
             if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
@@ -123,6 +130,13 @@ static Commands handleKeys(Config& c, UdpServer& net) {
     else changed = false;
     if (changed) printf("3D: forca=%.0f px  convergencia=%.2f  olhos=%s\n", c.maxDisp, c.conv,
                         c.swapEyes ? "invertidos" : "normais");
+    if (keyPressed(VK_HOME)) { c.depthCurve = std::min(2.f, c.depthCurve + 0.05f); printf("Jogo: curva de profundidade %.2f\n", c.depthCurve); }
+    if (keyPressed(VK_END)) { c.depthCurve = std::max(0.1f, c.depthCurve - 0.05f); printf("Jogo: curva de profundidade %.2f\n", c.depthCurve); }
+    if (keyPressed('R')) {
+        c.depthReversed = c.depthReversed < 0 ? 1 : (c.depthReversed == 1 ? 0 : -1);
+        printf("Jogo: depth invertido = %s\n", c.depthReversed < 0 ? "automatico" : c.depthReversed ? "sim" : "nao");
+    }
+    if (keyPressed('F')) { c.depthFlip = !c.depthFlip; printf("Jogo: depth de cabeca para baixo = %s\n", c.depthFlip ? "sim" : "nao"); }
     if (keyPressed('Q')) cmd.quit = true;
     if (keyPressed('D')) cmd.toggle2d = true;
     if (keyPressed('P')) cmd.playPause = true;
@@ -221,6 +235,21 @@ struct Pipeline {
         launchMinMax(depth.output(), ln, mmDev, s);
         launchEma(mmDev, emaDev, resetEma, s);
         launchNormalize(depth.output(), emaDev, fresh[0], ln, s);
+    }
+
+    float* gameStats = nullptr;  // [0] media do depth bruto, [1] acumulador, [2] iniciado
+    // 3D a partir do depth real do jogo: sem IA.
+    void convertGame(cudaTextureObject_t color, cudaTextureObject_t depthTex, const Config& c, cudaStream_t st, int buf) {
+        ++frames3d;
+        if (!gameStats) { cudaMalloc(&gameStats, 4 * sizeof(float)); cudaMemsetAsync(gameStats, 0, 4 * sizeof(float), st); }
+        const bool rst = reset.exchange(false);
+        launchGameDisparity(depthTex, depthHi, W, H, c.depthReversed, c.depthFlip, gameStats, st);
+        launchMinMax(depthHi, W * H, mmDev, st);
+        launchEma(mmDev, emaDev, rst, st);
+        launchNormCurve(depthHi, emaDev, W * H, c.depthCurve, st);
+        cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
+        launchWarp(color, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
+        launchFill(zbuf, W, H, out[buf], pitch, (int)c.maxDisp + 4, st);
     }
 
     // Converte uma imagem 2D em SBS 3D (OW x H) em out[buf].
@@ -441,6 +470,9 @@ int main() {
     if (!pipe.init(c, cuCtx, stream)) return 1;
     const int W = pipe.W, H = pipe.H, OW = pipe.OW;
 
+    GameSource game;
+    const bool gameOk = game.init(cap.device(), cap.context());
+
     UdpServer net;
     net.setMediaRoots(c.media);
     if (!net.start(proto::kPort, (double)c.linkMbps)) return 1;
@@ -544,6 +576,8 @@ int main() {
         auto lastStatus = clk::now();
         net.cmdDesktop = 0;
         net.cmdResume = 0;
+        bool gameLive = false;
+        auto lastGameMsg = clk::now() - std::chrono::seconds(10);
         while (true) {
             bool newFrame = false;
             if (!cap.acquire(0, newFrame)) return Next::Quit;
@@ -561,18 +595,62 @@ int main() {
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
             {
                 const int im = net.cmdInputMode.exchange(-1);
-                if (im >= 0 && im <= 2 && im != c.input) {
+                if (im >= 0 && im <= 3 && im != c.input) {
                     c.input = im;
                     pipe.reset = true;
                     forceIdr = true;
                     lastStatus = clk::now() - std::chrono::seconds(5);
-                    static const char* names[3] = {"2D (a IA converte para 3D)", "ja em SBS (lado a lado)", "ja em cima/embaixo"};
+                    static const char* names[4] = {"2D (a IA converte para 3D)", "ja em SBS (lado a lado)", "ja em cima/embaixo",
+                                                   "jogo (depth do ReShade)"};
                     printf("Fonte da area de trabalho: %s\n", names[im]);
                 }
             }
             if (clk::now() - lastStatus > std::chrono::seconds(1)) {
-                net.sendStatus(0, 0, c.input == 1 ? proto::ST_INPUT_SBS : c.input == 2 ? proto::ST_INPUT_OU : 0, "");
+                uint8_t fl = c.input == 1 ? proto::ST_INPUT_SBS : c.input == 2 ? proto::ST_INPUT_OU : c.input == 3 ? proto::ST_INPUT_GAME : 0;
+                if (c.input == 3 && gameLive) fl |= proto::ST_GAME_LIVE;
+                net.sendStatus(0, 0, fl, "");
                 lastStatus = clk::now();
+            }
+
+            // ---- fonte "jogo": imagem + depth vindos do add-on do ReShade ----
+            if (c.input == 3) {
+                const bool live = gameOk && game.available();
+                if (live != gameLive) {
+                    gameLive = live;
+                    pipe.reset = true;
+                    forceIdr = true;
+                    lastStatus = clk::now() - std::chrono::seconds(5);
+                    if (!live) printf("Jogo: sem frames do add-on; usando a captura da area de trabalho (IA).\n");
+                }
+                if (!live && clk::now() - lastGameMsg > std::chrono::seconds(10)) {
+                    printf("Jogo: aguardando um jogo com o add-on Depth3D e o efeito Depth3D.fx ligado...\n");
+                    lastGameMsg = clk::now();
+                }
+                if (live) {
+                    const int buf = encTh.acquire();
+                    if (encTh.failed) return Next::Quit;
+                    auto t0 = clk::now();
+                    const uint16_t capMs = (uint16_t)((nowUs() / 1000) & 0xFFFF);
+                    cudaTextureObject_t ctex = 0, dtex = 0;
+                    if (game.acquire(stream, ctex, dtex)) {
+                        if (c.mode2d) launchCopyToOut(ctex, pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                        else pipe.convertGame(ctex, dtex, c, stream, buf);
+                        static const float fullG[4] = {0, 0, 1, 1};
+                        sendAmbient(ctex, fullG);
+                        cudaStreamSynchronize(stream);
+                        game.release(stream);
+                        const double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+                        if (!encodeAndSend(buf, c.mode2d, c.fps, procMs, capMs)) return Next::Quit;
+                    } else {
+                        encTh.release(buf);
+                    }
+                    stats.print(pipe, net, " | jogo");
+                    next += period;
+                    auto now2 = clk::now();
+                    if (next > now2) std::this_thread::sleep_until(next);
+                    else next = now2;
+                    continue;
+                }
             }
 
             const int buf = encTh.acquire();

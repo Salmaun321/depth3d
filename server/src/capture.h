@@ -15,6 +15,7 @@ public:
     bool acquire(int timeoutMs, bool& newFrame);
 
     ID3D11Device*    device()  const { return dev_.Get(); }
+    ID3D11DeviceContext* context() const { return ctx_.Get(); }
     IDXGIAdapter1*   adapter() const { return adapter_.Get(); }
     ID3D11Texture2D* texture() const { return copy_.Get(); }   // textura estavel, registrada no CUDA
     int width()  const { return w_; }

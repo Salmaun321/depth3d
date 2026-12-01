@@ -61,7 +61,7 @@ struct SubHeader { uint8_t type; uint8_t rects; uint16_t reserved; };
 constexpr int kAmbW = 64, kAmbH = 36, kAmbRowsPerPkt = 7;
 
 // Status
-enum : uint8_t { ST_PLAYER = 1, ST_PAUSED = 2, ST_INPUT_SBS = 4, ST_INPUT_OU = 8 };
+enum : uint8_t { ST_PLAYER = 1, ST_PAUSED = 2, ST_INPUT_SBS = 4, ST_INPUT_OU = 8, ST_INPUT_GAME = 16, ST_GAME_LIVE = 32 };
 
 enum : uint16_t {
     CMD_TOGGLE_2D  = 1,  // alterna 2D/3D
@@ -73,7 +73,7 @@ enum : uint16_t {
     CMD_SUB_LIST   = 7,  // pede a lista de faixas de legenda (frameId = id do pedido)
     CMD_SUB_SET    = 8,  // escolhe a faixa de legenda (frameId = indice; -1 = desligada)
     CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
-    CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA converte), 1 = ja em SBS, 2 = ja em cima/embaixo
+    CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
 };
 
 // MONO: mesma imagem nos dois olhos. RECOVERY: primeiro frame que referencia so frames validos apos uma perda.

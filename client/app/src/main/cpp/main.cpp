@@ -911,13 +911,17 @@ static void renderSubtitle(App& s) {
 static int inputMode(App& s) {
     if (!s.rx) return 0;
     const auto st = s.rx->status();
-    return (st.flags & proto::ST_INPUT_SBS) ? 1 : (st.flags & proto::ST_INPUT_OU) ? 2 : 0;
+    return (st.flags & proto::ST_INPUT_SBS) ? 1 : (st.flags & proto::ST_INPUT_OU) ? 2 : (st.flags & proto::ST_INPUT_GAME) ? 3 : 0;
 }
 
+static const char* kInputNames[4] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: já em 3D lado a lado (SBS)",
+                                     "Fonte: já em 3D em cima/embaixo", "Fonte: jogo (depth do ReShade)"};
+
 static std::string inputLabel(App& s) {
-    static const char* names[3] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: já em 3D lado a lado (SBS)",
-                                   "Fonte: já em 3D em cima/embaixo"};
-    return names[inputMode(s)];
+    const int m = inputMode(s);
+    std::string l = kInputNames[m];
+    if (m == 3) l += (s.rx && (s.rx->status().flags & proto::ST_GAME_LIVE)) ? "  ·  conectado" : "  ·  aguardando o jogo";
+    return l;
 }
 
 static void requestList(App& s, const std::string& path, int restoreSel) {
@@ -1081,11 +1085,9 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
             b.pic = true;
             b.picSel = 0;
         } else if (e.type == 'I') {
-            const int next = (inputMode(s) + 1) % 3;
+            const int next = (inputMode(s) + 1) % 4;
             s.rx->sendCommand(proto::CMD_INPUT_MODE, next);
-            static const char* names[3] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: já em 3D lado a lado (SBS)",
-                                           "Fonte: já em 3D em cima/embaixo"};
-            b.items[b.sel].label = names[next];  // o servidor confirma no proximo status
+            b.items[b.sel].label = kInputNames[next];  // o servidor confirma no proximo status
         } else if (e.type == 'H') {
             s.set.hud = !s.set.hud;
             s.lastHud = 0;

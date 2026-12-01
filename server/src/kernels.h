@@ -46,6 +46,14 @@ void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_
 void launchAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h,
                    cudaStream_t s);
 
+// ---- profundidade do jogo (add-on do ReShade) ----
+// Depth bruto do jogo -> disparidade (perto = maior) em out (w x h). reversed: -1 = automatico, 0 = nao, 1 = sim.
+// stats[0] guarda a media do depth bruto (para detectar Z invertido), atualizada aqui mesmo.
+void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, int reversed, bool flipY, float* stats,
+                         cudaStream_t s);
+// Normaliza para 0..1 com o min/max suavizado (ema) e aplica a curva (expoente < 1 realca o cenario distante).
+void launchNormCurve(float* d, const float* ema, int n, float curve, cudaStream_t s);
+
 // ---- profundidade com optical flow ----
 // Luminancia (8 bits) da textura em w x h para a entrada do optical flow.
 void launchLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, cudaStream_t s);

@@ -327,6 +327,36 @@ __global__ void kMerge(const float* fresh, float* hist, int n, float alpha, floa
     hist[i] = (reset || fabsf(d - p) > cut) ? d : p + alpha * (d - p);
 }
 
+__global__ void kGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, int reversed, bool flipY, float* stats) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float v = (y + 0.5f) / h;
+    if (flipY) v = 1.f - v;
+    const float raw = tex2D<float>(depth, (x + 0.5f) / w, v);
+    // Z normal: a maior parte da cena (longe) fica perto de 1; Z invertido: perto de 0.
+    const bool rev = reversed < 0 ? (stats[0] < 0.5f) : (reversed == 1);
+    // z_ndc ~ 1 - near/z (normal) ou near/z (invertido): ambos dao disparidade ~ 1/z
+    out[(size_t)y * w + x] = rev ? raw : 1.f - raw;
+    // media aproximada (amostra 1 pixel a cada 64x64) para a deteccao automatica
+    if ((x & 63) == 0 && (y & 63) == 0) {
+        const float n = (float)(((w + 63) / 64) * ((h + 63) / 64));
+        atomicAdd(&stats[1], raw / n);
+    }
+}
+
+__global__ void kGameStats(float* stats) {  // 1 thread: aplica a media do frame com suavizacao e zera o acumulador
+    stats[0] = stats[2] == 0.f ? stats[1] : stats[0] * 0.95f + stats[1] * 0.05f;
+    stats[2] = 1.f;
+    stats[1] = 0.f;
+}
+
+__global__ void kNormCurve(float* d, const float* ema, int n, float curve) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = (fmaxf(d[i], 0.f) - ema[0]) / fmaxf(ema[1] - ema[0], 1e-6f);
+    d[i] = __powf(fminf(fmaxf(v, 0.f), 1.f), curve);
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -386,4 +416,12 @@ void launchMerge(const float* fresh, float* hist, int n, float alpha, float cut,
 void launchCopyRegion(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* out, size_t pitch, int w,
                       int h, int xOff, cudaStream_t s) {
     kCopyRegion<<<grid2(w, h), kBlk, 0, s>>>(src, u0, v0, u1, v1, out, pitch, w, h, xOff);
+}
+void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, int reversed, bool flipY, float* stats,
+                         cudaStream_t s) {
+    kGameDisparity<<<grid2(w, h), kBlk, 0, s>>>(depth, out, w, h, reversed, flipY, stats);
+    kGameStats<<<1, 1, 0, s>>>(stats);
+}
+void launchNormCurve(float* d, const float* ema, int n, float curve, cudaStream_t s) {
+    kNormCurve<<<(n + 255) / 256, 256, 0, s>>>(d, ema, n, curve);
 }
