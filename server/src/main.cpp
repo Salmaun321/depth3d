@@ -345,6 +345,10 @@ int main() {
     unsigned int* cursorDev = nullptr;
     CU_CHECK(cudaMalloc(&cursorDev, 256 * 256 * sizeof(unsigned int)));
     std::string openPath = c.play;
+    // Video para continuar depois de ir para a area de trabalho
+    struct Resume { std::string file; double pos = 0; int sub = -2; } resume;
+    double startPos = 0;
+    int startSub = -2;
 
     // ================================================================= MODO DESKTOP
     auto runDesktop = [&]() -> Next {
@@ -355,9 +359,16 @@ int main() {
         auto next = clk::now();
         auto lastStatus = clk::now();
         net.cmdDesktop = 0;
+        net.cmdResume = 0;
         while (true) {
             bool newFrame = false;
             if (!cap.acquire(0, newFrame)) return Next::Quit;
+            if (net.cmdResume.exchange(0) && !resume.file.empty()) {
+                openPath = resume.file;
+                startPos = resume.pos;
+                startSub = resume.sub;
+                return Next::Open;
+            }
             Commands cmd = handleKeys(c, net);
             if (cmd.quit) return Next::Quit;
             if (cmd.toggle2d) toggle2d();
@@ -410,8 +421,14 @@ int main() {
     };
     auto runPlayer = [&](const std::string& file) -> Next {
         VideoSource vid;
+        const double seekTo = startPos;
+        const int subWanted = startSub;
+        startPos = 0;
+        startSub = -2;
         if (!vid.open(file, cuCtx, W, H, c.layout)) return Next::Desktop;
         const std::string name = baseName(file);
+        net.setResumeLabel("");
+        if (subWanted != -2) vid.setSubTrack(subWanted);
         printf("Tocando: %s\n", name.c_str());
         const int vfps = std::max(1, std::min(120, (int)lround(vid.fps())));
         const double delay = c.audioDelayMs / 1000.0;
@@ -425,6 +442,13 @@ int main() {
         net.cmdDesktop = 0;
 
         double basePts = 0, pausedPos = 0, lastPts = 0;
+        if (seekTo > 1.0) {
+            vid.seek(seekTo);
+            lastPts = seekTo;
+            char b[32];
+            fmtTime(seekTo, b);
+            printf("Continuando de %s\n", b);
+        }
         clk::time_point baseWall = clk::now();
         bool paused = false, started = false;
         auto position = [&] {
@@ -465,7 +489,16 @@ int main() {
             Commands cmd = handleKeys(c, net);
             if (cmd.quit) return Next::Quit;
             if (cmd.toggle2d) toggle2d();
-            if (net.cmdDesktop.exchange(0)) return Next::Desktop;
+            if (net.cmdDesktop.exchange(0)) {
+                resume.file = file;
+                resume.pos = std::max(0.0, position() - 2.0);  // volta 2 s para retomar o contexto
+                resume.sub = vid.subTrack();
+                char b[32];
+                fmtTime(resume.pos, b);
+                net.setResumeLabel(std::string("Continuar: ") + name + "  (" + b + ")");
+                printf("Area de trabalho. O Pico pode continuar o video de %s.\n", b);
+                return Next::Desktop;
+            }
             openPath = net.takeOpenRequest();
             if (!openPath.empty()) return Next::Open;
             if (!net.hasClient()) {

@@ -52,6 +52,7 @@ enum : uint16_t {
     CMD_DESKTOP    = 6,  // fecha o player e volta para a area de trabalho
     CMD_SUB_LIST   = 7,  // pede a lista de faixas de legenda (frameId = id do pedido)
     CMD_SUB_SET    = 8,  // escolhe a faixa de legenda (frameId = indice; -1 = desligada)
+    CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
 };
 
 enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };  // MONO: mesma imagem nos dois olhos

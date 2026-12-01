@@ -50,7 +50,8 @@ struct Settings {
     float bright = 0.f;     // -0.5 .. 0.5
     float contrast = 1.f;   // 0.5 .. 1.5
     float sat = 1.f;        // 0 .. 2
-    int aa = 1;             // anti-aliasing: 0 desligado, 1 suave, 2 maximo
+    float aa = 0.5f;        // anti-aliasing: 0 = desligado ... 1 = maximo
+    float gamma = 1.f;      // 0.6 .. 1.6 (> 1 clareia os meios-tons)
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -120,7 +121,7 @@ struct App {
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1;
-    GLint locVidUvMax = -1;
+    GLint locVidUvMax = -1, locVidGamma = -1;
     GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1;
     float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
     int outEyeW = 0, outH = 0;            // tamanho real renderizado (pre-filtrado) por olho
@@ -149,6 +150,7 @@ struct App {
         int repeatDir = 0, pendingSel = 0;
         bool pic = false;  // tela de ajustes de imagem
         bool subs = false; // tela de escolha de legenda
+        bool needRefresh = false;
         int subCurrent = -1;
         uint32_t subReq = 0;
         int picSel = 0, picRepeatDir = 0;
@@ -222,6 +224,7 @@ static bool initGl(App& s) {
         uniform bool uMono;
         uniform bool uAmbient;
         uniform vec3 uPic;    // brilho, contraste, saturacao
+        uniform float uGamma;
         uniform float uK;     // reducao (texels da fonte por pixel de saida); > 1 = pre-filtro anti-aliasing
         uniform vec2 uTexel;  // tamanho de 1 texel da fonte em coordenadas de textura
         uniform bool uSbs;
@@ -257,7 +260,7 @@ static bool initGl(App& s) {
             vec3 c = fetchAA(vUv, (uSbs && vEye.x >= 0.5) ? 1.0 : 0.0);
             c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
             c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
-            c = clamp(c, 0.0, 1.0);
+            c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / uGamma));
             oColor = vec4(uLinearize ? srgbToLinear(c) : c, 1.0);
         })";
     s.program = glCreateProgram();
@@ -272,6 +275,7 @@ static bool initGl(App& s) {
     s.locVidAmb = glGetUniformLocation(s.program, "uAmbient");
     s.locVidPic = glGetUniformLocation(s.program, "uPic");
     s.locVidK = glGetUniformLocation(s.program, "uK");
+    s.locVidGamma = glGetUniformLocation(s.program, "uGamma");
     s.locVidTexel = glGetUniformLocation(s.program, "uTexel");
     s.locVidEyeClamp = glGetUniformLocation(s.program, "uSbs");
     s.locVidUvMax = glGetUniformLocation(s.program, "uUvMax");
@@ -587,8 +591,8 @@ static void aaTarget(App& s, int& ow, int& oh) {
     const int eyeW = mono ? s.vidW : s.vidW / 2;
     ow = eyeW;
     oh = s.vidH;
-    if (s.set.aa == 0 || eyeW <= 0) return;
-    const float factor = s.set.aa == 1 ? 1.6f : 1.15f;
+    if (s.set.aa < 0.01f || eyeW <= 0) return;
+    const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
     const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
     int w = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f) * factor);
     w = std::min(eyeW, std::max(640, w)) & ~1;
@@ -622,6 +626,7 @@ static void renderToSwapchain(App& s) {
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
     glUniform1i(s.locVidAmb, (s.set.bg == kBgAmbient && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
+    glUniform1f(s.locVidGamma, s.set.gamma);
     glUniform1f(s.locVidK, (float)srcEyeW / std::max(1, ow));
     glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
     glUniform1i(s.locVidEyeClamp, monoNow ? 0 : 1);
@@ -637,13 +642,18 @@ static void renderToSwapchain(App& s) {
     s.hasContent = true;
 }
 
+static float clampf(float v, float a, float b);
 static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast, &t.sat,
-                   &t.aa);
-    if (n < 8 || t.aa < 0 || t.aa > 2) t.aa = 1;
+    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
+                   &t.sat, &t.aa, &t.gamma);
+    if (n == 8) t.aa = t.aa <= 0.f ? 0.f : (t.aa < 1.5f ? 0.5f : 1.f);  // formato antigo (0/1/2)
+    if (n < 8) t.aa = 0.5f;
+    if (n < 9) t.gamma = 1.f;
+    t.aa = clampf(t.aa, 0.f, 1.f);
+    t.gamma = clampf(t.gamma, 0.6f, 1.6f);
     if (n >= 4 && t.bg >= 0 && t.bg <= kBgAmbient) {
         if (n < 7) { t.bright = 0.f; t.contrast = 1.f; t.sat = 1.f; }
         s.set = t;
@@ -654,8 +664,8 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f %d\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat, s.set.aa);
+    fprintf(f, "%f %f %f %d %f %f %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma);
     fclose(f);
 }
 
@@ -816,6 +826,7 @@ static void pollBrowser(App& s) {
             }
             const char t = line[0];
             if (t == 'A') b.items.push_back({'A', f[0], "", 0});
+            else if (t == 'R') b.items.push_back({'R', f[0], "", 0});
             else if (t == 'D' && f.size() >= 2) b.items.push_back({'D', f[0], f[1], 0});
             else if (t == 'F' && f.size() >= 2) b.items.push_back({'F', f[0], f[0], strtoull(f[1].c_str(), nullptr, 10)});
             else if (t == 'E') b.error = f[0];
@@ -860,7 +871,13 @@ static void pollBrowser(App& s) {
 static void toggleBrowser(App& s) {
     s.br.open = !s.br.open;
     s.br.dirty = true;
-    if (s.br.open && s.br.items.empty() && !s.br.loading) requestList(s, s.br.path, 0);
+    s.br.pic = false;
+    s.br.subs = false;
+    // a raiz muda conforme o modo (Legendas / Continuar): recarrega ao abrir
+    if (s.br.open && (s.br.items.empty() || s.br.path.empty() || s.br.needRefresh) && !s.br.loading) {
+        requestList(s, s.br.path, s.br.sel);
+        s.br.needRefresh = false;
+    }
 }
 
 static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
@@ -872,7 +889,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         return m;
     };
     const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 4); b.dirty = true; }
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 5); b.dirty = true; }
     const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
     const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
     bool changed = false;
@@ -880,11 +897,14 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         if (b.picSel == 0) s.set.bright = clampf(s.set.bright + h * 0.02f, -0.5f, 0.5f);
         else if (b.picSel == 1) s.set.contrast = clampf(s.set.contrast + h * 0.02f, 0.5f, 1.5f);
         else if (b.picSel == 2) s.set.sat = clampf(s.set.sat + h * 0.04f, 0.f, 2.f);
-        else if (b.picSel == 3) s.set.aa = std::min(std::max(s.set.aa + h, 0), 2);
-        changed = b.picSel <= 3;
+        else if (b.picSel == 3) s.set.gamma = clampf(s.set.gamma + h * 0.02f, 0.6f, 1.6f);
+        else if (b.picSel == 4) s.set.aa = clampf(s.set.aa + h * 0.05f, 0.f, 1.f);
+        changed = b.picSel <= 4;
     }
-    if (aEdge && b.picSel == 3) { s.set.aa = (s.set.aa + 1) % 3; changed = true; }
-    if (aEdge && b.picSel == 4) { s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.aa = 1; changed = true; }
+    if (aEdge && b.picSel == 5) {
+        s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f;
+        changed = true;
+    }
     if (changed) { s.picDirty = true; b.dirty = true; saveSettings(s); }
     if (bEdge) { b.pic = false; b.dirty = true; }
 }
@@ -921,6 +941,11 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         const auto e = b.items[b.sel];
         if (e.type == 'A') {
             s.rx->sendCommand(proto::CMD_DESKTOP);
+            b.items.clear();  // a lista passa a ter "Continuar"
+            b.open = false;
+        } else if (e.type == 'R') {
+            s.rx->sendCommand(proto::CMD_RESUME);
+            b.items.clear();
             b.open = false;
         } else if (e.type == 'S') {
             b.pic = true;
@@ -939,6 +964,7 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         } else if (e.type == 'F') {
             s.rx->sendCommand(proto::CMD_OPEN, 0, b.path + "/" + e.key);
             b.open = false;
+            b.needRefresh = true;
         }
         b.dirty = true;
     }
@@ -965,35 +991,26 @@ static void renderBrowser(App& s) {
     ui.rect(0, 0, W, 90, 0x23262EFF);
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
-        const char* names[3] = {"Brilho", "Contraste", "Saturação"};
-        const float vals[3] = {(s.set.bright + 0.5f), (s.set.contrast - 0.5f), s.set.sat / 2.f};  // 0..1
-        const float defs[3] = {0.5f, 0.5f, 0.5f};
-        for (int i = 0; i < 5; ++i) {
-            const float y = 130 + i * 150;
-            if (i == b.picSel) ui.rect(20, y - 20, W - 40, i < 3 ? 130 : 90, 0x3D6DE0FF);
-            if (i == 4) { ui.text(60, y + 45, "Restaurar padrão (A)", 38, 0xFFFFFFFF); continue; }
-            if (i == 3) {
-                ui.text(60, y + 45, "Anti-aliasing", 38, 0xFFFFFFFF);
-                const char* opts[3] = {"Desligado", "Suave", "Máximo"};
-                float x = W - 60;
-                for (int k = 2; k >= 0; --k) {
-                    const float w = ui.textWidth(opts[k], 34);
-                    x -= w;
-                    if (k == s.set.aa) ui.rect(x - 14, y + 8, w + 28, 50, 0xFFFFFF30);
-                    ui.text(x, y + 45, opts[k], 34, k == s.set.aa ? 0xFFFFFFFF : 0xFFFFFF80);
-                    x -= 50;
-                }
-                continue;
-            }
-            ui.text(60, y + 40, names[i], 38, 0xFFFFFFFF);
-            char pct[16];
-            snprintf(pct, sizeof(pct), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
-            const float pw = ui.textWidth(pct, 36);
-            ui.text(W - 60 - pw, y + 40, pct, 36, 0xFFFFFFFF);
+        const char* names[5] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing"};
+        const float vals[5] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa};
+        const float defs[5] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f};
+        for (int i = 0; i < 6; ++i) {
+            const float y = 115 + i * 130;
+            if (i == b.picSel) ui.rect(20, y - 18, W - 40, i < 5 ? 116 : 80, 0x3D6DE0FF);
+            if (i == 5) { ui.text(60, y + 38, "Restaurar padrão (A)", 36, 0xFFFFFFFF); continue; }
+            ui.text(60, y + 34, names[i], 36, 0xFFFFFFFF);
+            char val[24];
+            if (i == 3) snprintf(val, sizeof(val), "%.2f", s.set.gamma);
+            else if (i == 4) {
+                if (s.set.aa < 0.01f) snprintf(val, sizeof(val), "Desligado");
+                else snprintf(val, sizeof(val), "%d%%", (int)lrintf(s.set.aa * 100.f));
+            } else snprintf(val, sizeof(val), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
+            const float pw = ui.textWidth(val, 34);
+            ui.text(W - 60 - pw, y + 34, val, 34, 0xFFFFFFFF);
             const float x0 = 60, tw = W - 120;
-            ui.rect(x0, y + 70, tw, 10, 0xFFFFFF40);
-            ui.rect(x0 + tw * defs[i] - 2, y + 62, 4, 26, 0xFFFFFF80);
-            ui.rect(x0 + tw * vals[i] - 9, y + 58, 18, 34, 0xFFFFFFFF);
+            ui.rect(x0, y + 62, tw, 10, 0xFFFFFF40);
+            ui.rect(x0 + tw * defs[i] - 2, y + 54, 4, 26, 0xFFFFFF80);
+            ui.rect(x0 + tw * vals[i] - 9, y + 50, 18, 34, 0xFFFFFFFF);
         }
         ui.rect(0, H - 70, W, 70, 0x23262EFF);
         ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  B volta", 28, 0xAEB4C0FF, W - 80);
@@ -1021,6 +1038,9 @@ static void renderBrowser(App& s) {
         } else if (e.type == 'F') {
             ui.rect(44, y + 10, 34, 36, 0x4F8FE8FF);
             ui.tri(55, y + 18, 55, y + 38, 70, y + 28, 0xFFFFFFFF);
+        } else if (e.type == 'R') {
+            ui.rect(44, y + 10, 38, 38, 0x55C27AFF);
+            ui.tri(56, y + 18, 56, y + 40, 74, y + 29, 0xFFFFFFFF);
         } else if (e.type == 'L' || e.type == 'T') {
             const bool on = e.type == 'T' && atoi(e.key.c_str()) == b.subCurrent;
             ui.rect(44, y + 12, 40, 32, e.type == 'L' ? 0xF0C04AFF : (on ? 0x55C27AFF : 0x5A5F6BFF));
@@ -1217,7 +1237,7 @@ static void handleInput(App& s, float dt) {
     }
     if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
-        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg; d.aa = s.set.aa;
+        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg; d.aa = s.set.aa; d.gamma = s.set.gamma;
         s.set = d;
         s.settingsDirty = true;
     }

@@ -28,6 +28,9 @@ public:
     std::atomic<int> cmdToggle2d{0}, cmdPlayPause{0}, cmdSeek{0}, cmdDesktop{0};
     std::atomic<int64_t> cmdSubList{-1};  // id do pedido de lista de legendas (-1 = nenhum)
     std::atomic<int> cmdSubSet{-2};       // faixa pedida (-2 = nenhum pedido, -1 = desligar)
+    std::atomic<int> cmdResume{0};
+    // Texto do item "Continuar" no navegador do Pico (vazio = sem video para continuar).
+    void setResumeLabel(const std::string& l) { std::lock_guard<std::mutex> lk(openMx_); resumeLabel_ = l; }
     void sendChunks(uint8_t type, uint32_t id, const std::string& data);
     // Arquivo pedido pelo Pico (caminho real, UTF-8). Vazio = nenhum.
     std::string takeOpenRequest();
@@ -49,6 +52,7 @@ private:
     std::vector<std::string> roots_;
     std::mutex openMx_;
     std::string openReq_;
+    std::string resumeLabel_;
     std::atomic<uint32_t> ambSeq_{0};
 
     SOCKET sock_ = INVALID_SOCKET;
