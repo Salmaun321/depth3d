@@ -91,6 +91,45 @@ bool Receiver::takeListing(uint32_t& id, std::string& text) {
     return true;
 }
 
+void Receiver::Assembler::add(const Header& h, const uint8_t* payload) {
+    if (h.dataCount == 0 || h.idx >= h.dataCount) return;
+    if (h.frameId == id && got == -1) return;  // ja completo (o servidor reenvia a cada 1 s)
+    if (h.frameId != id || (int)parts.size() != h.dataCount) {
+        id = h.frameId;
+        parts.assign(h.dataCount, std::string());
+        have.assign(h.dataCount, false);
+        got = 0;
+    }
+    if (have[h.idx]) return;
+    have[h.idx] = true;
+    parts[h.idx].assign((const char*)payload, h.len);
+    if (++got == h.dataCount) {
+        out.clear();
+        for (auto& p : parts) out += p;
+        ready = true;
+        readyId = id;
+        got = -1;  // completo; repeticoes com o mesmo id sao ignoradas
+    }
+}
+
+bool Receiver::takeSubtitle(uint32_t& id, std::string& blob) {
+    std::lock_guard<std::mutex> lk(infoMx_);
+    if (!subAsm_.ready) return false;
+    id = subAsm_.readyId;
+    blob.swap(subAsm_.out);
+    subAsm_.ready = false;
+    return true;
+}
+
+bool Receiver::takeSubTracks(uint32_t& id, std::string& text) {
+    std::lock_guard<std::mutex> lk(infoMx_);
+    if (!tracksAsm_.ready) return false;
+    id = tracksAsm_.readyId;
+    text.swap(tracksAsm_.out);
+    tracksAsm_.ready = false;
+    return true;
+}
+
 void Receiver::onAmbient(const Header& h, const uint8_t* payload) {
     const int chunks = (kAmbH + kAmbRowsPerPkt - 1) / kAmbRowsPerPkt;
     if (h.dataCount != chunks || h.idx >= chunks || h.len < 8) return;
@@ -212,6 +251,8 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     }
     if (h.type == PKT_AMBIENT) { onAmbient(h, p + sizeof(Header)); return; }
     if (h.type == PKT_LIST) { onList(h, p + sizeof(Header)); return; }
+    if (h.type == PKT_SUB) { std::lock_guard<std::mutex> lk(infoMx_); subAsm_.add(h, p + sizeof(Header)); return; }
+    if (h.type == PKT_SUBTRACKS) { std::lock_guard<std::mutex> lk(infoMx_); tracksAsm_.add(h, p + sizeof(Header)); return; }
     if (h.type != PKT_VIDEO && h.type != PKT_PARITY) return;
     if (!haveServer_) {
         server_ = from;

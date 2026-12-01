@@ -15,6 +15,8 @@ public:
     // Desenha texto com a linha de base em y; corta com "..." se passar de maxW (0 = sem limite). Retorna a largura.
     float text(float x, float y, const std::string& utf8, float size, uint32_t rgba, float maxW = 0);
     float textWidth(const std::string& utf8, float size);
+    // Imagem RGBA (textura GL) com transparencia.
+    void image(GLuint tex, float x, float y, float w, float h);
     void end();
     bool hasFont() const { return fontOk_; }
 
@@ -24,6 +26,8 @@ private:
     static std::vector<uint32_t> decode(const std::string& s);
     float measure(const std::vector<uint32_t>& cps, float size);
     float draw(const std::vector<uint32_t>& cps, float x, float y, float size, const float* col);
+    void flush(GLuint tex, bool rgba);
+    GLint locRgba_ = -1;
 
     GLuint prog_ = 0, vao_ = 0, vbo_ = 0, atlas_ = 0;
     GLint locSize_ = -1, locLin_ = -1;

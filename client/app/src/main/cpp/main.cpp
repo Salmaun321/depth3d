@@ -111,7 +111,12 @@ struct App {
 
     // Swapchains auxiliares (ambiente, barra de andamento, navegador)
     struct Sc { XrSwapchain sc = XR_NULL_HANDLE; std::vector<GLuint> fbos; int w = 0, h = 0; };
-    Sc ambSc, barSc, uiSc;
+    Sc ambSc, barSc, uiSc, subSc;
+    // Legenda atual
+    struct SubRect { float x, y, w, h; GLuint tex; };
+    std::vector<SubRect> subRects;
+    std::vector<std::string> subLines;
+    bool subVisible = false, subDirty = false;
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1;
@@ -143,6 +148,9 @@ struct App {
         float repeatT = 0;
         int repeatDir = 0, pendingSel = 0;
         bool pic = false;  // tela de ajustes de imagem
+        bool subs = false; // tela de escolha de legenda
+        int subCurrent = -1;
+        uint32_t subReq = 0;
         int picSel = 0, picRepeatDir = 0;
         float picRepeatT = 0;
         double reqT = 0;
@@ -456,6 +464,7 @@ static bool initXr(App& s) {
     makeSc(s.ambSc, 512, 288);
     makeSc(s.barSc, 1600, 160);
     makeSc(s.uiSc, 1600, 1000);
+    makeSc(s.subSc, 1920, 1080);
 
     // Acoes dos controles.
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -673,6 +682,105 @@ static void releaseSc(App::Sc& sc) {
     xrReleaseSwapchainImage(sc.sc, &ri);
 }
 
+// ---------------------------------------------------------------- legendas
+
+static void freeSubRects(App& s) {
+    for (auto& r : s.subRects) glDeleteTextures(1, &r.tex);
+    s.subRects.clear();
+}
+
+static void pollSubtitle(App& s) {
+    uint32_t id;
+    std::string blob;
+    if (!s.rx || !s.rx->takeSubtitle(id, blob) || blob.size() < sizeof(proto::SubHeader)) return;
+    proto::SubHeader h;
+    memcpy(&h, blob.data(), sizeof(h));
+    freeSubRects(s);
+    s.subLines.clear();
+    if (h.type == proto::SUB_TEXT) {
+        std::string t = blob.substr(sizeof(h));
+        size_t st = 0;
+        for (;;) {
+            size_t k = t.find('\n', st);
+            std::string line = t.substr(st, k == std::string::npos ? std::string::npos : k - st);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) s.subLines.push_back(line);
+            if (k == std::string::npos) break;
+            st = k + 1;
+        }
+    } else if (h.type == proto::SUB_BITMAP) {
+        size_t off = sizeof(h);
+        for (int r = 0; r < h.rects; ++r) {
+            if (off + 12 + 1024 > blob.size()) break;
+            uint16_t v[6];
+            memcpy(v, blob.data() + off, 12);
+            off += 12;
+            const uint8_t* pal = (const uint8_t*)blob.data() + off;
+            off += 1024;
+            const int pw = v[4], ph = v[5];
+            if (off + (size_t)pw * ph > blob.size()) break;
+            std::vector<uint8_t> rgba((size_t)pw * ph * 4);
+            const uint8_t* idx = (const uint8_t*)blob.data() + off;
+            for (size_t i = 0; i < (size_t)pw * ph; ++i) memcpy(&rgba[i * 4], pal + idx[i] * 4, 4);
+            off += (size_t)pw * ph;
+            GLuint tex;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            s.subRects.push_back({v[0] / 65535.f, v[1] / 65535.f, v[2] / 65535.f, v[3] / 65535.f, tex});
+        }
+    }
+    s.subDirty = true;
+}
+
+// Desenha a legenda em um quadro do tamanho da tela (1920x1080), alinhado a area util do video.
+static void renderSubtitle(App& s) {
+    if (!s.subDirty) return;
+    s.subDirty = false;
+    s.subVisible = !s.subRects.empty() || !s.subLines.empty();
+    if (!s.subVisible) return;
+    GLuint fbo = acquireSc(s.subSc);
+    if (!fbo) return;
+    Ui& ui = s.ui;
+    const float W = (float)s.subSc.w, H = (float)s.subSc.h;
+    ui.begin(fbo, (int)W, (int)H, s.srgbSwapchain);
+    const float cx0 = s.contentRect[0] * W, cy0 = s.contentRect[1] * H;
+    const float cw = (s.contentRect[2] - s.contentRect[0]) * W, ch = (s.contentRect[3] - s.contentRect[1]) * H;
+    for (auto& r : s.subRects) ui.image(r.tex, cx0 + r.x * cw, cy0 + r.y * ch, r.w * cw, r.h * ch);
+    if (!s.subLines.empty()) {
+        // quebra linhas longas e desenha com contorno preto
+        const float size = 54, maxW = W * 0.86f, lh = size * 1.25f;
+        std::vector<std::string> lines;
+        for (auto& l : s.subLines) {
+            if (ui.textWidth(l, size) <= maxW) { lines.push_back(l); continue; }
+            std::string cur, word;
+            std::stringstream ws(l);
+            while (ws >> word) {
+                std::string tryLine = cur.empty() ? word : cur + " " + word;
+                if (!cur.empty() && ui.textWidth(tryLine, size) > maxW) { lines.push_back(cur); cur = word; }
+                else cur = tryLine;
+            }
+            if (!cur.empty()) lines.push_back(cur);
+        }
+        const float bottom = std::min(cy0 + ch, H) - H * 0.07f;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const float y = bottom - (lines.size() - 1 - i) * lh;
+            const float x = (W - ui.textWidth(lines[i], size)) * 0.5f;
+            for (int dy = -3; dy <= 3; dy += 3)
+                for (int dx = -3; dx <= 3; dx += 3)
+                    if (dx || dy) ui.text(x + dx, y + dy, lines[i], size, 0x000000E0);
+            ui.text(x, y, lines[i], size, 0xFFFFFFFF);
+        }
+    }
+    ui.end();
+    releaseSc(s.subSc);
+}
+
 // ---------------------------------------------------------------- navegador de arquivos
 
 static void requestList(App& s, const std::string& path, int restoreSel) {
@@ -712,12 +820,38 @@ static void pollBrowser(App& s) {
             else if (t == 'F' && f.size() >= 2) b.items.push_back({'F', f[0], f[0], strtoull(f[1].c_str(), nullptr, 10)});
             else if (t == 'E') b.error = f[0];
         }
-        if (b.path.empty()) b.items.insert(b.items.begin() + std::min<size_t>(1, b.items.size()), {'S', "Ajustes de imagem", "", 0});
+        if (b.path.empty()) {
+            b.items.insert(b.items.begin() + std::min<size_t>(1, b.items.size()), {'S', "Ajustes de imagem", "", 0});
+            if (s.lastPlayer) b.items.insert(b.items.begin() + std::min<size_t>(2, b.items.size()), {'L', "Legendas", "", 0});
+        }
         b.loading = false;
         b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
         b.dirty = true;
     }
-    if (b.open && b.loading && nowS() - b.reqT > 1.5 && s.rx) {  // UDP perdido: pede de novo
+    // Lista de faixas de legenda
+    if (s.rx && b.subs && s.rx->takeSubTracks(id, text) && id == b.subReq) {
+        b.items.clear();
+        std::stringstream ss(text);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (line.rfind("C|", 0) == 0) b.subCurrent = atoi(line.c_str() + 2);
+            else if (line.rfind("T|", 0) == 0) {
+                size_t k = line.find('|', 2);
+                if (k == std::string::npos) continue;
+                b.items.push_back({'T', line.substr(k + 1), line.substr(2, k - 2), 0});
+            }
+        }
+        b.loading = false;
+        b.sel = 0;
+        for (size_t i = 0; i < b.items.size(); ++i)
+            if (atoi(b.items[i].key.c_str()) == b.subCurrent) b.sel = (int)i;
+        b.dirty = true;
+    }
+    if (b.open && b.subs && b.loading && nowS() - b.reqT > 1.5 && s.rx) {
+        b.reqT = nowS();
+        s.rx->sendCommand(proto::CMD_SUB_LIST, (int32_t)b.subReq);
+    }
+    if (b.open && !b.subs && b.loading && nowS() - b.reqT > 1.5 && s.rx) {  // UDP perdido: pede de novo
         b.reqT = nowS();
         s.rx->sendCommand(proto::CMD_LIST, (int32_t)b.reqId, b.path);
     }
@@ -758,6 +892,23 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
 static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
     auto& b = s.br;
     if (b.pic) { picInput(s, rx, ry, aEdge, bEdge, dt); return; }
+    if (b.subs) {
+        const int dir = ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0);
+        int move = 0;
+        if (dir != b.repeatDir) { move = dir; b.repeatT = 0.35f; b.repeatDir = dir; }
+        else if (dir != 0 && (b.repeatT -= dt) <= 0) { move = dir; b.repeatT = 0.08f; }
+        if (move && !b.items.empty()) { b.sel = std::min(std::max(b.sel + move, 0), (int)b.items.size() - 1); b.dirty = true; }
+        if (aEdge && !b.items.empty() && !b.loading) {
+            b.subCurrent = atoi(b.items[b.sel].key.c_str());
+            s.rx->sendCommand(proto::CMD_SUB_SET, b.subCurrent);
+            b.dirty = true;
+        }
+        if (bEdge) {  // volta para a lista de midia
+            b.subs = false;
+            requestList(s, "", 2);
+        }
+        return;
+    }
     const int dir = ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0);  // analogico para cima = item anterior
     int move = 0;
     if (dir != b.repeatDir) { move = dir; b.repeatT = 0.35f; b.repeatDir = dir; }
@@ -774,6 +925,13 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         } else if (e.type == 'S') {
             b.pic = true;
             b.picSel = 0;
+        } else if (e.type == 'L') {
+            b.subs = true;
+            b.items.clear();
+            b.loading = true;
+            b.subReq++;
+            b.reqT = nowS();
+            s.rx->sendCommand(proto::CMD_SUB_LIST, (int32_t)b.subReq);
         } else if (e.type == 'D') {
             b.titles.push_back(e.label);
             b.selStack.push_back(b.sel);
@@ -846,6 +1004,7 @@ static void renderBrowser(App& s) {
     }
     std::string title = "Mídia";
     for (auto& t : b.titles) title += "  /  " + t;
+    if (b.subs) title = "Legendas";
     ui.text(40, 60, title, 42, 0xFFFFFFFF, W - 80);
 
     const float top = 110, rowH = 62;
@@ -862,6 +1021,11 @@ static void renderBrowser(App& s) {
         } else if (e.type == 'F') {
             ui.rect(44, y + 10, 34, 36, 0x4F8FE8FF);
             ui.tri(55, y + 18, 55, y + 38, 70, y + 28, 0xFFFFFFFF);
+        } else if (e.type == 'L' || e.type == 'T') {
+            const bool on = e.type == 'T' && atoi(e.key.c_str()) == b.subCurrent;
+            ui.rect(44, y + 12, 40, 32, e.type == 'L' ? 0xF0C04AFF : (on ? 0x55C27AFF : 0x5A5F6BFF));
+            ui.rect(50, y + 30, 28, 5, 0x16181DFF);
+            ui.rect(50, y + 20, 18, 5, 0x16181DFF);
         } else if (e.type == 'S') {
             ui.rect(44, y + 14, 38, 6, 0xB98CF0FF);
             ui.rect(44, y + 26, 38, 6, 0xB98CF0FF);
@@ -885,7 +1049,7 @@ static void renderBrowser(App& s) {
     }
     if (b.loading) ui.text(60, top + 50, "Carregando...", 36, 0xC8CCD6FF);
     else if (!b.error.empty()) ui.text(60, top + 50, b.error, 36, 0xFF7A7AFF);
-    else if (n == 0) ui.text(60, top + 50, "Nenhum vídeo nesta pasta", 36, 0xC8CCD6FF);
+    else if (n == 0) ui.text(60, top + 50, b.subs ? "Sem legendas" : "Nenhum vídeo nesta pasta", 36, 0xC8CCD6FF);
     if (n > vis) {  // barra de rolagem
         const float trackH = vis * rowH, h = trackH * vis / n;
         ui.rect(W - 14, top, 6, trackH, 0xFFFFFF20);
@@ -1102,15 +1266,18 @@ static void renderFrame(App& s) {
     if (updateVideoTexture(s) || ((s.picDirty || sizeChanged) && s.curImage)) renderToSwapchain(s);
     s.picDirty = false;
     updateBar(s);
+    pollSubtitle(s);
+    if (!s.lastPlayer && s.subVisible) { freeSubRects(s); s.subLines.clear(); s.subDirty = true; }
+    renderSubtitle(s);
     if (s.br.open) renderBrowser(s);
 
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pviews[2];
     XrCompositionLayerQuad quads[2];
     XrCompositionLayerCylinderKHR cyls[2];
-    XrCompositionLayerQuad ambQ, barQ, uiQ;
+    XrCompositionLayerQuad ambQ, barQ, uiQ, subQ;
     XrCompositionLayerCylinderKHR ambC;
-    const XrCompositionLayerBaseHeader* layers[8];
+    const XrCompositionLayerBaseHeader* layers[10];
     uint32_t layerCount = 0;
     if (fs.shouldRender) {
         // Fundo colorido (camada de projecao que cobre toda a visao).
@@ -1210,6 +1377,21 @@ static void renderFrame(App& s) {
                     q.size = {s.set.width, height};
                     layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&q;
                 }
+            }
+
+            // Legenda: quadro do tamanho da tela, 15 cm a frente (fica a frente do 3D convertido).
+            if (s.subVisible && s.lastPlayer) {
+                const float z = std::max(0.5f, s.set.distance - 0.15f), k = z / s.set.distance;
+                subQ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+                subQ.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                subQ.space = s.space;
+                subQ.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                subQ.subImage.swapchain = s.subSc.sc;
+                subQ.subImage.imageRect = {{0, 0}, {s.subSc.w, s.subSc.h}};
+                subQ.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+                subQ.pose.position = {0.f, 0.f, -z};
+                subQ.size = {s.set.width * k, height * k};
+                layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&subQ;
             }
 
             // Barra de andamento: na parte de baixo da tela, um pouco a frente.

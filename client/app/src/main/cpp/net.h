@@ -30,6 +30,8 @@ public:
     bool takeAmbient(std::vector<uint8_t>& rgb, uint16_t rect[4]);
     // Listagem de pasta completa recebida?
     bool takeListing(uint32_t& id, std::string& text);
+    bool takeSubtitle(uint32_t& id, std::string& blob);
+    bool takeSubTracks(uint32_t& id, std::string& text);
     int streamW() const { return streamW_; }
     int streamH() const { return streamH_; }
 
@@ -79,4 +81,16 @@ private:
     bool listNew_ = false;
     uint32_t listReadyId_ = 0;
     std::string listReady_;
+    // Montagem generica de mensagens em fatias (legenda, faixas)
+    struct Assembler {
+        uint32_t id = 0xffffffff;
+        std::vector<std::string> parts;
+        std::vector<bool> have;
+        int got = 0;
+        bool ready = false;
+        uint32_t readyId = 0;
+        std::string out;
+        void add(const proto::Header& h, const uint8_t* payload);
+    };
+    Assembler subAsm_, tracksAsm_;
 };

@@ -43,10 +43,17 @@ bool Ui::init() {
         precision mediump float;
         uniform sampler2D uAtlas;
         uniform bool uLin;
+        uniform bool uRgba;
         in vec2 vUv;
         in vec4 vCol;
         out vec4 o;
         void main() {
+            if (uRgba) {
+                vec4 t = texture(uAtlas, vUv);
+                vec3 c = uLin ? pow(t.rgb, vec3(2.2)) : t.rgb;
+                o = vec4(c, t.a * vCol.a);
+                return;
+            }
             float a = vUv.x < 0.0 ? 1.0 : texture(uAtlas, vUv).r;
             vec3 c = uLin ? pow(vCol.rgb, vec3(2.2)) : vCol.rgb;
             o = vec4(c, vCol.a * a);
@@ -57,6 +64,7 @@ bool Ui::init() {
     glLinkProgram(prog_);
     locSize_ = glGetUniformLocation(prog_, "uSize");
     locLin_ = glGetUniformLocation(prog_, "uLin");
+    locRgba_ = glGetUniformLocation(prog_, "uRgba");
 
     glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
@@ -194,21 +202,34 @@ float Ui::text(float x, float y, const std::string& utf8, float size, uint32_t r
     return draw(cps, x, y, size, col);
 }
 
-void Ui::end() {
+void Ui::image(GLuint tex, float x, float y, float w, float h) {
+    flush(atlas_, false);
+    V a{x, y, 0, 0, 1, 1, 1, 1}, b{x + w, y, 1, 0, 1, 1, 1, 1}, c{x + w, y + h, 1, 1, 1, 1, 1, 1}, d{x, y + h, 0, 1, 1, 1, 1, 1};
+    verts_.insert(verts_.end(), {a, b, c, a, c, d});
+    flush(tex, true);
+}
+
+void Ui::flush(GLuint tex, bool rgba) {
     if (!verts_.empty()) {
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(prog_);
         glUniform2f(locSize_, (float)w_, (float)h_);
         glUniform1i(locLin_, srgb_ ? 1 : 0);
+        glUniform1i(locRgba_, rgba ? 1 : 0);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, atlas_);
+        glBindTexture(GL_TEXTURE_2D, tex);
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glBufferData(GL_ARRAY_BUFFER, verts_.size() * sizeof(V), verts_.data(), GL_STREAM_DRAW);
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts_.size());
         glBindVertexArray(0);
         glDisable(GL_BLEND);
+        verts_.clear();
     }
+}
+
+void Ui::end() {
+    flush(atlas_, false);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
