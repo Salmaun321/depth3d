@@ -48,7 +48,7 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     cfg.rcParams.vbvInitialDelay = cfg.rcParams.vbvBufferSize;
     cfg.rcParams.enableAQ = 1;                        // AQ espacial: menos blocos em areas lisas
     cfg.rcParams.aqStrength = 0;                      // automatico
-    cfg.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+    cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
 
     NV_ENC_CONFIG_HEVC& hc = cfg.encodeCodecConfig.hevcConfig;
     hc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -79,6 +79,7 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     ip.frameRateDen = 1;
     ip.enablePTD = 1;
     ip.encodeConfig = &cfg;
+    ip.splitEncodeMode = NV_ENC_SPLIT_TWO_FORCED_MODE;  // usa os 2 NVENC da 4090 no mesmo frame
     NV_CHECK(fn_.nvEncInitializeEncoder(enc_, &ip));
 
     NV_ENC_CREATE_BITSTREAM_BUFFER bb{NV_ENC_CREATE_BITSTREAM_BUFFER_VER};

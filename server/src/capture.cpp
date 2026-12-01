@@ -52,7 +52,14 @@ bool DesktopCapture::init(int outputIndex) {
 
 bool DesktopCapture::createDuplication() {
     dup_.Reset();
-    HRESULT hr = output_->DuplicateOutput(dev_.Get(), &dup_);
+    // DuplicateOutput1 pedindo so BGRA8: com HDR ligado, o Windows converte para SDR sozinho.
+    HRESULT hr = E_FAIL;
+    ComPtr<IDXGIOutput5> out5;
+    if (SUCCEEDED(output_.As(&out5))) {
+        const DXGI_FORMAT fmts[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+        hr = out5->DuplicateOutput1(dev_.Get(), 0, 1, fmts, &dup_);
+    }
+    if (FAILED(hr)) hr = output_->DuplicateOutput(dev_.Get(), &dup_);
     if (FAILED(hr)) {
         printf("DuplicateOutput falhou 0x%08lx\n", hr);
         return false;
@@ -60,8 +67,10 @@ bool DesktopCapture::createDuplication() {
     DXGI_OUTDUPL_DESC d;
     dup_->GetDesc(&d);
     if (d.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
-        printf("AVISO: formato do desktop = %d. Desative o HDR do Windows para este monitor.\n",
+        printf("AVISO: formato do desktop = %d (HDR sem conversao). Desative o HDR do Windows.\n",
                (int)d.ModeDesc.Format);
+    else
+        printf("Captura em BGRA 8 bits OK.\n");
     return true;
 }
 

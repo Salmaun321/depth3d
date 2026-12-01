@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
     auto next = clk::now();
     auto statT = clk::now();
     int statFrames = 0;
-    double statBytes = 0, statProcMs = 0;
+    double statBytes = 0, statProcMs = 0, statDepthMs = 0, stat3dMs = 0, statEncMs = 0;
 
     bool reset = true;
     float emaMin = 0.f, emaMax = 1.f;
@@ -178,6 +178,7 @@ int main(int argc, char** argv) {
         launchMinMax(depth.output(), ln, mmDev, stream);
         cudaMemcpyAsync(mmHost, mmDev, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
+        auto tDepth = clk::now();
         float mn, mx;
         memcpy(&mn, &mmHost[0], 4);
         memcpy(&mx, &mmHost[1], 4);
@@ -196,6 +197,7 @@ int main(int argc, char** argv) {
 
         cudaDestroyTextureObject(tex);
         cudaGraphicsUnmapResources(1, &capRes, stream);
+        auto t3d = clk::now();
 
         // 4) Codificar e enviar
         const bool forceIdr = net.takeIdrRequest() || reset;
@@ -203,15 +205,21 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> au;
         bool key = false;
         if (!enc.encode(forceIdr, au, key)) break;
+        auto tEnc = clk::now();
         statBytes += (double)au.size();
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        statDepthMs += ms(t0, tDepth);
+        stat3dMs += ms(tDepth, t3d);
+        statEncMs += ms(t3d, tEnc);
         net.submit(std::move(au), frameId++, key);
 
         statProcMs += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         ++statFrames;
         if (clk::now() - statT >= std::chrono::seconds(1)) {
-            printf("%d fps | processamento %.1f ms/frame | %.0f Mbps\n", statFrames,
-                   statProcMs / statFrames, statBytes * 8 / 1e6);
-            statFrames = 0; statBytes = 0; statProcMs = 0;
+            printf("%d fps | total %.1f ms (IA %.1f, 3D %.1f, NVENC %.1f) | %.0f Mbps\n", statFrames,
+                   statProcMs / statFrames, statDepthMs / statFrames, stat3dMs / statFrames,
+                   statEncMs / statFrames, statBytes * 8 / 1e6);
+            statFrames = 0; statBytes = 0; statProcMs = 0; statDepthMs = 0; stat3dMs = 0; statEncMs = 0;
             statT = clk::now();
         }
 
