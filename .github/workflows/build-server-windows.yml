@@ -22,7 +22,7 @@ jobs:
           git clone --depth 1 -b v10.16 https://github.com/NVIDIA/TensorRT server/third_party/TensorRT
           git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers server/third_party/nv-codec-headers
           git clone --depth 1 https://github.com/NVIDIA/NVIDIAOpticalFlowSDK server/third_party/nvof
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/crosire/reshade addon/third_party/reshade
+          git clone --depth 1 -b v6.3.0 --filter=blob:none --sparse https://github.com/crosire/reshade addon/third_party/reshade
           git -C addon/third_party/reshade sparse-checkout set include
 
       - name: FFmpeg (shared)
