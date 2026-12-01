@@ -68,6 +68,7 @@ private:
     SrcLayout layout_ = SrcLayout::Mono2D;
     int eyeW_ = 0, eyeH_ = 0;
     float rect_[4] = {0, 0, 1, 1};
+    int hdrLogged_ = 0;
     cudaArray_t canvas_[2] = {};
     cudaSurfaceObject_t surf_[2] = {};
     cudaTextureObject_t tex_[2] = {};

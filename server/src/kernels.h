@@ -36,7 +36,8 @@ void launchCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w,
 // (aspect = largura/altura de exibicao da regiao) com barras pretas. bt709=false usa BT.601.
 void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_t pitchUV, bool p010,
                        int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
-                       cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s);
+                       cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s,
+                       int hdr = 0, float peakNits = 1000.f);  // hdr: 0 = SDR, 1 = PQ (HDR10), 2 = HLG
 
 // Media das cores do conteudo (retangulo u0,v0-u1,v1 da textura) em uma imagem pequena RGB (extensao ambiente).
 void launchAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h,

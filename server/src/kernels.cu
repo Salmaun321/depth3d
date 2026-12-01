@@ -155,9 +155,59 @@ __device__ __forceinline__ float2 sampleUV(const uint8_t* uv, size_t pitch, bool
     return make_float2(r[2 * x] * (1.f / 255.f), r[2 * x + 1] * (1.f / 255.f));
 }
 
+// ---- HDR -> SDR ----
+__device__ __forceinline__ float pqToNits(float e) {  // SMPTE ST 2084 (EOTF)
+    const float m1 = 0.1593017578125f, m2 = 78.84375f, c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+    float p = __powf(fmaxf(e, 0.f), 1.f / m2);
+    return 10000.f * __powf(fmaxf(p - c1, 0.f) / (c2 - c3 * p), 1.f / m1);
+}
+__device__ __forceinline__ float hlgToLinear(float e) {  // ARIB STD-B67 (OETF inversa), 0..1
+    const float a = 0.17883277f, b = 0.28466892f, c = 0.55991073f;
+    return e <= 0.5f ? e * e / 3.f : (__expf((e - c) / a) + b) / 12.f;
+}
+__device__ __forceinline__ float srgbEncode(float v) {
+    v = __saturatef(v);
+    return v <= 0.0031308f ? 12.92f * v : 1.055f * __powf(v, 1.f / 2.4f) - 0.055f;
+}
+// R'G'B' (BT.2020, PQ/HLG) -> RGB SDR BT.709 ja codificado em sRGB.
+__device__ float3 hdrToSdr(float r, float g, float b, int hdr, float peakNits) {
+    const float refWhite = 203.f;  // branco de referencia HDR (ITU-R BT.2408) -> branco SDR
+    float R, G, B;
+    if (hdr == 1) {
+        R = pqToNits(r) / refWhite; G = pqToNits(g) / refWhite; B = pqToNits(b) / refWhite;
+    } else {
+        // HLG: sistema de referencia de 1000 nits com gama 1.2 aplicada na luminancia
+        R = hlgToLinear(r); G = hlgToLinear(g); B = hlgToLinear(b);
+        float Ys = 0.2627f * R + 0.6780f * G + 0.0593f * B;
+        float k = 1000.f * __powf(fmaxf(Ys, 1e-6f), 0.2f) / refWhite;
+        R *= k; G *= k; B *= k;
+        peakNits = 1000.f;
+    }
+    // Tone mapping na luminancia (Reinhard estendido): preserva a cor e comprime os brilhos
+    const float Lw = fmaxf(peakNits / refWhite, 1.f);
+    float Y = 0.2627f * R + 0.6780f * G + 0.0593f * B;
+    if (Y > 1e-6f) {
+        float Yd = Y * (1.f + Y / (Lw * Lw)) / (1.f + Y);
+        float s = Yd / Y;
+        R *= s; G *= s; B *= s;
+    }
+    // Gamut BT.2020 -> BT.709
+    float r7 = 1.6605f * R - 0.5876f * G - 0.0728f * B;
+    float g7 = -0.1246f * R + 1.1329f * G - 0.0083f * B;
+    float b7 = -0.0182f * R - 0.1006f * G + 1.1187f * B;
+    // fora do gamut: mistura com a luminancia em vez de cortar (evita cores "estouradas")
+    float mn = fminf(r7, fminf(g7, b7));
+    if (mn < 0.f) {
+        float Y7 = 0.2126f * r7 + 0.7152f * g7 + 0.0722f * b7;
+        float t = Y7 / fmaxf(Y7 - mn, 1e-6f);
+        r7 = Y7 + (r7 - Y7) * t; g7 = Y7 + (g7 - Y7) * t; b7 = Y7 + (b7 - Y7) * t;
+    }
+    return make_float3(srgbEncode(r7), srgbEncode(g7), srgbEncode(b7));
+}
+
 __global__ void kYuvToCanvas(const uint8_t* yp, size_t pitchY, const uint8_t* uvp, size_t pitchUV, bool p010,
                              int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
-                             cudaSurfaceObject_t canvas, int w, int h) {
+                             cudaSurfaceObject_t canvas, int w, int h, int hdr, float peakNits) {
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= w || y >= h) return;
     // retangulo de destino com a proporcao correta (letterbox / pillarbox)
@@ -181,8 +231,13 @@ __global__ void kYuvToCanvas(const uint8_t* yp, size_t pitchY, const uint8_t* uv
         float cb = (C.x - 128.f / 255.f) * (255.f / 224.f);
         float cr = (C.y - 128.f / 255.f) * (255.f / 224.f);
         float r, g, b;
-        if (bt709) { r = yl + 1.5748f * cr; g = yl - 0.1873f * cb - 0.4681f * cr; b = yl + 1.8556f * cb; }
-        else       { r = yl + 1.4020f * cr; g = yl - 0.3441f * cb - 0.7141f * cr; b = yl + 1.7720f * cb; }
+        if (hdr)        { r = yl + 1.4746f * cr; g = yl - 0.16455f * cb - 0.57135f * cr; b = yl + 1.8814f * cb; }  // BT.2020
+        else if (bt709) { r = yl + 1.5748f * cr; g = yl - 0.1873f * cb - 0.4681f * cr; b = yl + 1.8556f * cb; }
+        else            { r = yl + 1.4020f * cr; g = yl - 0.3441f * cb - 0.7141f * cr; b = yl + 1.7720f * cb; }
+        if (hdr) {
+            float3 o3 = hdrToSdr(__saturatef(r), __saturatef(g), __saturatef(b), hdr, peakNits);
+            r = o3.x; g = o3.y; b = o3.z;
+        }
         o = make_uchar4((unsigned char)__float2uint_rn(__saturatef(b) * 255.f),
                         (unsigned char)__float2uint_rn(__saturatef(g) * 255.f),
                         (unsigned char)__float2uint_rn(__saturatef(r) * 255.f), 255);
@@ -243,8 +298,9 @@ void launchCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w,
 }
 void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_t pitchUV, bool p010,
                        int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
-                       cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s) {
-    kYuvToCanvas<<<grid2(w, h), kBlk, 0, s>>>(y, pitchY, uv, pitchUV, p010, sx0, sy0, sw, sh, aspect, bt709, canvas, w, h);
+                       cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s, int hdr, float peakNits) {
+    kYuvToCanvas<<<grid2(w, h), kBlk, 0, s>>>(y, pitchY, uv, pitchUV, p010, sx0, sy0, sw, sh, aspect, bt709, canvas, w, h,
+                                              hdr, peakNits);
 }
 void launchAmbient(cudaTextureObject_t src, float u0, float v0, float u1, float v1, uint8_t* rgb, int w, int h,
                    cudaStream_t s) {

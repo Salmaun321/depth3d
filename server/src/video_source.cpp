@@ -7,6 +7,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -207,6 +208,26 @@ bool VideoSource::convertVideo(AVFrame* f, cudaStream_t s) {
                           ? (float)av_q2d(f->sample_aspect_ratio) : 1.f;
     const bool bt709 = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && h >= 720);
 
+    // HDR -> SDR automatico (HDR10/PQ e HLG). Pico mostra SDR.
+    int hdr = 0;
+    if (f->color_trc == AVCOL_TRC_SMPTE2084) hdr = 1;
+    else if (f->color_trc == AVCOL_TRC_ARIB_STD_B67) hdr = 2;
+    float peak = 1000.f;
+    if (hdr == 1) {
+        if (AVFrameSideData* sd = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+            auto* cll = (AVContentLightMetadata*)sd->data;
+            if (cll->MaxCLL > 0) peak = (float)cll->MaxCLL;
+        } else if (AVFrameSideData* md = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+            auto* m = (AVMasteringDisplayMetadata*)md->data;
+            if (m->has_luminance && m->max_luminance.den) peak = (float)av_q2d(m->max_luminance);
+        }
+        peak = std::min(std::max(peak, 400.f), 4000.f);
+    }
+    if (hdr != hdrLogged_) {
+        if (hdr) printf("Video HDR (%s, pico %.0f nits): convertendo para SDR.\n", hdr == 1 ? "HDR10/PQ" : "HLG", peak);
+        hdrLogged_ = hdr;
+    }
+
     auto region = [&](int i, int x0, int y0, int rw, int rh, float aspect) {
         float dw = (float)eyeW_, dh = (float)eyeH_;
         if (aspect > (float)eyeW_ / eyeH_) dh = eyeW_ / aspect; else dw = eyeH_ * aspect;
@@ -214,7 +235,7 @@ bool VideoSource::convertVideo(AVFrame* f, cudaStream_t s) {
         rect_[1] = (eyeH_ - dh) * 0.5f / eyeH_;
         rect_[2] = 1.f - rect_[0];
         rect_[3] = 1.f - rect_[1];
-        launchYuvToCanvas(y, py, uv, puv, p010, x0, y0, rw, rh, aspect, bt709, surf_[i], eyeW_, eyeH_, s);
+        launchYuvToCanvas(y, py, uv, puv, p010, x0, y0, rw, rh, aspect, bt709, surf_[i], eyeW_, eyeH_, s, hdr, peak);
     };
     switch (layout_) {
         case SrcLayout::Mono2D: region(0, 0, 0, w, h, sar * w / h); break;

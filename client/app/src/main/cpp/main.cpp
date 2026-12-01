@@ -47,6 +47,9 @@ struct Settings {
     float distance = 2.0f;  // distancia em metros
     float curve = 0.0f;     // 0 = plana, 1 = curvatura maxima (120 graus)
     int bg = 0;             // indice em kBgColors
+    float bright = 0.f;     // -0.5 .. 0.5
+    float contrast = 1.f;   // 0.5 .. 1.5
+    float sat = 1.f;        // 0 .. 2
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -111,6 +114,8 @@ struct App {
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1;
+    GLint locVidPic = -1;
+    bool picDirty = false;
     GLint locVidRect = -1, locVidMono = -1, locVidAmb = -1, locAmbScale = -1, locAmbFlip = -1;
     float contentRect[4] = {0, 0, 1, 1};
     bool ambValid = false, ambDirty = false, ambRendered = false;
@@ -133,6 +138,9 @@ struct App {
         uint32_t reqId = 0;
         float repeatT = 0;
         int repeatDir = 0, pendingSel = 0;
+        bool pic = false;  // tela de ajustes de imagem
+        int picSel = 0, picRepeatDir = 0;
+        float picRepeatT = 0;
         double reqT = 0;
     } br;
     std::string lastName;
@@ -201,6 +209,7 @@ static bool initGl(App& s) {
         uniform vec4 uRect;   // area util (sem barras pretas) no olho
         uniform bool uMono;
         uniform bool uAmbient;
+        uniform vec3 uPic;    // brilho, contraste, saturacao
         in vec2 vUv;
         in vec2 vEye;
         out vec4 oColor;
@@ -214,6 +223,9 @@ static bool initGl(App& s) {
                 return;
             }
             vec3 c = texture(uTex, vUv).rgb;
+            c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
+            c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
+            c = clamp(c, 0.0, 1.0);
             oColor = vec4(uLinearize ? srgbToLinear(c) : c, 1.0);
         })";
     s.program = glCreateProgram();
@@ -226,6 +238,7 @@ static bool initGl(App& s) {
     s.locVidRect = glGetUniformLocation(s.program, "uRect");
     s.locVidMono = glGetUniformLocation(s.program, "uMono");
     s.locVidAmb = glGetUniformLocation(s.program, "uAmbient");
+    s.locVidPic = glGetUniformLocation(s.program, "uPic");
 
     // Shader da extensao ambiente: estica e desfoca as cores das bordas para fora do conteudo.
     const char* afs = R"(#version 320 es
@@ -541,6 +554,7 @@ static void renderToSwapchain(App& s) {
     glUniform4f(s.locVidRect, s.contentRect[0], s.contentRect[1], s.contentRect[2], s.contentRect[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
     glUniform1i(s.locVidAmb, (s.set.bg == kBgAmbient && s.ambValid) ? 1 : 0);
+    glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     glBindVertexArray(s.vao);
@@ -556,14 +570,19 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    if (fscanf(f, "%f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg) == 4 && t.bg >= 0 && t.bg <= kBgAmbient) s.set = t;
+    int n = fscanf(f, "%f %f %f %d %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast, &t.sat);
+    if (n >= 4 && t.bg >= 0 && t.bg <= kBgAmbient) {
+        if (n < 7) { t.bright = 0.f; t.contrast = 1.f; t.sat = 1.f; }
+        s.set = t;
+    }
     fclose(f);
 }
 
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d\n", s.set.width, s.set.distance, s.set.curve, s.set.bg);
+    fprintf(f, "%f %f %f %d %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat);
     fclose(f);
 }
 
@@ -629,6 +648,7 @@ static void pollBrowser(App& s) {
             else if (t == 'F' && f.size() >= 2) b.items.push_back({'F', f[0], f[0], strtoull(f[1].c_str(), nullptr, 10)});
             else if (t == 'E') b.error = f[0];
         }
+        if (b.path.empty()) b.items.insert(b.items.begin() + std::min<size_t>(1, b.items.size()), {'S', "Ajustes de imagem", "", 0});
         b.loading = false;
         b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
         b.dirty = true;
@@ -645,8 +665,33 @@ static void toggleBrowser(App& s) {
     if (s.br.open && s.br.items.empty() && !s.br.loading) requestList(s, s.br.path, 0);
 }
 
-static void browserInput(App& s, float ry, bool aEdge, bool bEdge, float dt) {
+static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
     auto& b = s.br;
+    auto rep = [&](int dir, int& lastDir, float& t) {
+        int m = 0;
+        if (dir != lastDir) { m = dir; t = 0.35f; lastDir = dir; }
+        else if (dir != 0 && (t -= dt) <= 0) { m = dir; t = 0.07f; }
+        return m;
+    };
+    const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 3); b.dirty = true; }
+    const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
+    const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
+    bool changed = false;
+    if (h) {
+        if (b.picSel == 0) s.set.bright = clampf(s.set.bright + h * 0.02f, -0.5f, 0.5f);
+        else if (b.picSel == 1) s.set.contrast = clampf(s.set.contrast + h * 0.02f, 0.5f, 1.5f);
+        else if (b.picSel == 2) s.set.sat = clampf(s.set.sat + h * 0.04f, 0.f, 2.f);
+        changed = b.picSel <= 2;
+    }
+    if (aEdge && b.picSel == 3) { s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; changed = true; }
+    if (changed) { s.picDirty = true; b.dirty = true; saveSettings(s); }
+    if (bEdge) { b.pic = false; b.dirty = true; }
+}
+
+static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
+    auto& b = s.br;
+    if (b.pic) { picInput(s, rx, ry, aEdge, bEdge, dt); return; }
     const int dir = ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0);  // analogico para cima = item anterior
     int move = 0;
     if (dir != b.repeatDir) { move = dir; b.repeatT = 0.35f; b.repeatDir = dir; }
@@ -660,6 +705,9 @@ static void browserInput(App& s, float ry, bool aEdge, bool bEdge, float dt) {
         if (e.type == 'A') {
             s.rx->sendCommand(proto::CMD_DESKTOP);
             b.open = false;
+        } else if (e.type == 'S') {
+            b.pic = true;
+            b.picSel = 0;
         } else if (e.type == 'D') {
             b.titles.push_back(e.label);
             b.selStack.push_back(b.sel);
@@ -691,6 +739,32 @@ static void renderBrowser(App& s) {
     ui.begin(fbo, W, H, s.srgbSwapchain);
     ui.rect(0, 0, W, H, 0x16181DF2);
     ui.rect(0, 0, W, 90, 0x23262EFF);
+    if (b.pic) {
+        ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
+        const char* names[3] = {"Brilho", "Contraste", "Saturação"};
+        const float vals[3] = {(s.set.bright + 0.5f), (s.set.contrast - 0.5f), s.set.sat / 2.f};  // 0..1
+        const float defs[3] = {0.5f, 0.5f, 0.5f};
+        for (int i = 0; i < 4; ++i) {
+            const float y = 140 + i * 150;
+            if (i == b.picSel) ui.rect(20, y - 20, W - 40, i < 3 ? 130 : 90, 0x3D6DE0FF);
+            if (i == 3) { ui.text(60, y + 45, "Restaurar padrão (A)", 38, 0xFFFFFFFF); continue; }
+            ui.text(60, y + 40, names[i], 38, 0xFFFFFFFF);
+            char pct[16];
+            snprintf(pct, sizeof(pct), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
+            const float pw = ui.textWidth(pct, 36);
+            ui.text(W - 60 - pw, y + 40, pct, 36, 0xFFFFFFFF);
+            const float x0 = 60, tw = W - 120;
+            ui.rect(x0, y + 70, tw, 10, 0xFFFFFF40);
+            ui.rect(x0 + tw * defs[i] - 2, y + 62, 4, 26, 0xFFFFFF80);
+            ui.rect(x0 + tw * vals[i] - 9, y + 58, 18, 34, 0xFFFFFFFF);
+        }
+        ui.rect(0, H - 70, W, 70, 0x23262EFF);
+        ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  B volta", 28, 0xAEB4C0FF, W - 80);
+        ui.end();
+        releaseSc(s.uiSc);
+        b.dirty = false;
+        return;
+    }
     std::string title = "Mídia";
     for (auto& t : b.titles) title += "  /  " + t;
     ui.text(40, 60, title, 42, 0xFFFFFFFF, W - 80);
@@ -709,6 +783,12 @@ static void renderBrowser(App& s) {
         } else if (e.type == 'F') {
             ui.rect(44, y + 10, 34, 36, 0x4F8FE8FF);
             ui.tri(55, y + 18, 55, y + 38, 70, y + 28, 0xFFFFFFFF);
+        } else if (e.type == 'S') {
+            ui.rect(44, y + 14, 38, 6, 0xB98CF0FF);
+            ui.rect(44, y + 26, 38, 6, 0xB98CF0FF);
+            ui.rect(44, y + 38, 38, 6, 0xB98CF0FF);
+            ui.rect(52, y + 10, 8, 14, 0xFFFFFFFF);
+            ui.rect(68, y + 34, 8, 14, 0xFFFFFFFF);
         } else {
             ui.rect(44, y + 12, 38, 28, 0x55C27AFF);
             ui.rect(56, y + 40, 14, 6, 0x55C27AFF);
@@ -877,7 +957,7 @@ static void handleInput(App& s, float dt) {
     if (menu && !s.prevMenu) toggleBrowser(s);
     s.prevMenu = menu;
     if (s.br.open) {  // navegador aberto: analogico e A/B controlam a lista
-        browserInput(s, r.y, a && !s.prevA, b && !s.prevB, dt);
+        browserInput(s, r.x, r.y, a && !s.prevA, b && !s.prevB, dt);
         s.prevA = a;
         s.prevB = b;
         return;
@@ -892,7 +972,12 @@ static void handleInput(App& s, float dt) {
         s.ambRendered = false;
         LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : "cor");
     }
-    if (b && !s.prevB) { s.set = Settings{}; s.settingsDirty = true; }
+    if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
+        Settings d;
+        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg;
+        s.set = d;
+        s.settingsDirty = true;
+    }
     s.prevA = a;
     s.prevB = b;
     if (moving) s.settingsDirty = true;
@@ -932,7 +1017,8 @@ static void renderFrame(App& s) {
     renderBackground(s);
     const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
     updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);
-    if (updateVideoTexture(s)) renderToSwapchain(s);
+    if (updateVideoTexture(s) || (s.picDirty && s.curImage)) renderToSwapchain(s);
+    s.picDirty = false;
     updateBar(s);
     if (s.br.open) renderBrowser(s);
 
