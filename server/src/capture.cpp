@@ -45,6 +45,7 @@ bool DesktopCapture::init(int outputIndex) {
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(dev_->CreateTexture2D(&td, nullptr, &copy_))) return false;
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &clean_))) return false;
 
     printf("Capturando monitor %d: %dx%d\n", outputIndex, w_, h_);
     return createDuplication();
@@ -64,13 +65,7 @@ bool DesktopCapture::createDuplication() {
         printf("DuplicateOutput falhou 0x%08lx\n", hr);
         return false;
     }
-    DXGI_OUTDUPL_DESC d;
-    dup_->GetDesc(&d);
-    if (d.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
-        printf("AVISO: formato do desktop = %d (HDR sem conversao). Desative o HDR do Windows.\n",
-               (int)d.ModeDesc.Format);
-    else
-        printf("Captura em BGRA 8 bits OK.\n");
+    formatChecked_ = false;
     return true;
 }
 
@@ -85,12 +80,66 @@ bool DesktopCapture::acquire(int timeoutMs, bool& newFrame) {
     if (hr == DXGI_ERROR_ACCESS_LOST) { dup_.Reset(); return true; }  // troca de modo, UAC, etc.
     if (FAILED(hr)) { printf("AcquireNextFrame 0x%08lx\n", hr); return false; }
 
+    updateCursor(info);
     if (info.LastPresentTime.QuadPart != 0) {
         ComPtr<ID3D11Texture2D> tex;
         res.As(&tex);
-        ctx_->CopyResource(copy_.Get(), tex.Get());
+        if (!formatChecked_) {  // confere o formato real do frame entregue
+            D3D11_TEXTURE2D_DESC fd;
+            tex->GetDesc(&fd);
+            if (fd.Format == DXGI_FORMAT_B8G8R8A8_UNORM) printf("Captura em BGRA 8 bits OK.\n");
+            else printf("AVISO: frame capturado em formato %d; a imagem pode sair preta.\n", (int)fd.Format);
+            formatChecked_ = true;
+        }
+        ctx_->CopyResource(clean_.Get(), tex.Get());
         newFrame = true;
     }
     dup_->ReleaseFrame();
+    ctx_->CopyResource(copy_.Get(), clean_.Get());  // o cursor e desenhado por cima desta copia
     return true;
+}
+
+void DesktopCapture::updateCursor(const DXGI_OUTDUPL_FRAME_INFO& info) {
+    if (info.LastMouseUpdateTime.QuadPart != 0) {
+        curVisible_ = info.PointerPosition.Visible != FALSE;
+        curX_ = info.PointerPosition.Position.x;
+        curY_ = info.PointerPosition.Position.y;
+    }
+    if (info.PointerShapeBufferSize == 0) return;
+
+    shapeBuf_.resize(info.PointerShapeBufferSize);
+    UINT req = 0;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO si{};
+    if (FAILED(dup_->GetFramePointerShape((UINT)shapeBuf_.size(), shapeBuf_.data(), &req, &si))) return;
+
+    const bool mono = si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME;
+    const int w = (int)si.Width, h = mono ? (int)si.Height / 2 : (int)si.Height;
+    if (w <= 0 || h <= 0 || w > 256 || h > 256) return;
+    cur_.assign((size_t)w * h, 0);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint32_t out = 0;
+            if (mono) {
+                const uint8_t bit = 0x80 >> (x % 8);
+                const bool andM = (shapeBuf_[y * si.Pitch + x / 8] & bit) != 0;
+                const bool xorM = (shapeBuf_[(y + h) * si.Pitch + x / 8] & bit) != 0;
+                if (!andM) out = xorM ? 0xFFFFFFFFu : 0xFF000000u;  // branco / preto
+                else if (xorM) out = 0x01000000u;                    // inverter
+            } else {
+                const uint32_t p = *(const uint32_t*)&shapeBuf_[y * si.Pitch + x * 4];
+                if (si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+                    const uint32_t a = p >> 24;
+                    out = a < 2 ? (a ? (p & 0xFFFFFFu) | 0x02000000u : 0) : p;
+                } else {  // MASKED_COLOR: alpha 0 = cor opaca, 0xFF = XOR
+                    if ((p >> 24) == 0) out = (p & 0xFFFFFFu) | 0xFF000000u;
+                    else if (p & 0xFFFFFFu) out = 0x01000000u;
+                }
+            }
+            cur_[(size_t)y * w + x] = out;
+        }
+    }
+    curW_ = w;
+    curH_ = h;
+    curDirty_ = true;
 }

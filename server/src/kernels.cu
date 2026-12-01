@@ -113,6 +113,28 @@ __global__ void kFill(const unsigned long long* buf, int w, int h, uint8_t* out,
         k ? (unsigned int)(k & 0xffffffffull) : 0xff000000u;
 }
 
+__global__ void kCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch,
+                        int cx, int cy, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= cw || y >= ch) return;
+    int px = cx + x, py = cy + y;
+    if (px < 0 || py < 0 || px >= w || py >= h) return;
+    unsigned int c = cur[y * cw + x];
+    unsigned int a = c >> 24;
+    if (a == 0) return;
+    uchar4 d;
+    surf2Dread(&d, surf, px * 4, py);
+    if (a == 1) {
+        d.x = 255 - d.x; d.y = 255 - d.y; d.z = 255 - d.z;
+    } else {
+        unsigned int ia = 255 - a;
+        d.x = (unsigned char)(((c & 255) * a + d.x * ia) / 255);
+        d.y = (unsigned char)((((c >> 8) & 255) * a + d.y * ia) / 255);
+        d.z = (unsigned char)((((c >> 16) & 255) * a + d.z * ia) / 255);
+    }
+    surf2Dwrite(d, surf, px * 4, py);
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -137,4 +159,8 @@ void launchWarp(cudaTextureObject_t src, const float* depth, int w, int h,
 void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
                 int maxSearch, cudaStream_t s) {
     kFill<<<grid2(2 * w, h), kBlk, 0, s>>>(buf, w, h, out, pitch, maxSearch);
+}
+void launchCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch, int cx, int cy,
+                  int w, int h, cudaStream_t s) {
+    kCursor<<<grid2(cw, ch), kBlk, 0, s>>>(surf, cur, cw, ch, cx, cy, w, h);
 }

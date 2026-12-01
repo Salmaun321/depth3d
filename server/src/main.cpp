@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
     CU_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
     cudaGraphicsResource* capRes = nullptr;
-    CU_CHECK(cudaGraphicsD3D11RegisterResource(&capRes, cap.texture(), cudaGraphicsRegisterFlagsNone));
+    CU_CHECK(cudaGraphicsD3D11RegisterResource(&capRes, cap.texture(), cudaGraphicsRegisterFlagsSurfaceLoadStore));
 
     DepthTRT depth;
     if (!depth.load(c.engine)) return 1;
@@ -141,6 +141,8 @@ int main(int argc, char** argv) {
     CU_CHECK(cudaMallocPitch(&sbs, &pitch, (size_t)OW * 4, H));
     CU_CHECK(cudaMalloc(&mmDev, 2 * sizeof(unsigned int)));
     CU_CHECK(cudaMallocHost(&mmHost, 2 * sizeof(unsigned int)));
+    unsigned int* cursorDev = nullptr;
+    CU_CHECK(cudaMalloc(&cursorDev, 256 * 256 * sizeof(unsigned int)));
 
     NvencEncoder enc;
     if (!enc.init(cuCtx, OW, H, c.fps, c.mbps, c.tenBit, (CUdeviceptr)sbs, pitch)) return 1;
@@ -170,6 +172,19 @@ int main(int argc, char** argv) {
         CU_CHECK(cudaGraphicsMapResources(1, &capRes, stream));
         cudaArray_t arr;
         CU_CHECK(cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0));
+        if (cap.takeCursorShapeDirty())
+            cudaMemcpyAsync(cursorDev, cap.cursorPixels().data(), cap.cursorPixels().size() * 4,
+                            cudaMemcpyHostToDevice, stream);
+        if (cap.cursorVisible()) {
+            cudaResourceDesc srd{};
+            srd.resType = cudaResourceTypeArray;
+            srd.res.array.array = arr;
+            cudaSurfaceObject_t surf = 0;
+            cudaCreateSurfaceObject(&surf, &srd);
+            launchCursor(surf, cursorDev, cap.cursorW(), cap.cursorH(), cap.cursorX(), cap.cursorY(),
+                         cap.width(), cap.height(), stream);
+            cudaDestroySurfaceObject(surf);
+        }
         cudaTextureObject_t tex = makeTexture(arr);
 
         // 1) Profundidade

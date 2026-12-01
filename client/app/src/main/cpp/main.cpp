@@ -60,7 +60,8 @@ struct App {
     EGLContext context = EGL_NO_CONTEXT;
     EGLSurface surface = EGL_NO_SURFACE;
     GLuint program = 0, vao = 0, extTex = 0;
-    GLint locLinearize = -1, locFlip = -1;
+    GLint locLinearize = -1, locFlip = -1, locScale = -1;
+    float scaleU = 1.f, scaleV = 1.f;
 
     AImageReader* reader = nullptr;
     AImage* curImage = nullptr;
@@ -107,10 +108,11 @@ static GLuint compile(GLenum type, const char* src) {
 static bool initGl(App& s) {
     const char* vs = R"(#version 320 es
         uniform bool uFlip;
+        uniform vec2 uScale;  // recorte: o decodificador pode alocar linhas extras (ex. 2176)
         out vec2 vUv;
         void main() {
             vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-            vUv = vec2(p.x, uFlip ? p.y : 1.0 - p.y);
+            vUv = vec2(p.x, uFlip ? p.y : 1.0 - p.y) * uScale;
             gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
         })";
     const char* fs = R"(#version 320 es
@@ -133,6 +135,7 @@ static bool initGl(App& s) {
     glLinkProgram(s.program);
     s.locLinearize = glGetUniformLocation(s.program, "uLinearize");
     s.locFlip = glGetUniformLocation(s.program, "uFlip");
+    s.locScale = glGetUniformLocation(s.program, "uScale");
     glGenVertexArrays(1, &s.vao);
 
     glGenTextures(1, &s.extTex);
@@ -264,6 +267,17 @@ static bool updateVideoTexture(App& s) {
     if (AImageReader_acquireLatestImage(s.reader, &img) != AMEDIA_OK || !img) return false;
     AHardwareBuffer* hb = nullptr;
     AImage_getHardwareBuffer(img, &hb);
+    AHardwareBuffer_Desc desc{};
+    AHardwareBuffer_describe(hb, &desc);
+    AImageCropRect crop{0, 0, kW, kH};
+    AImage_getCropRect(img, &crop);
+    int cw = crop.right > 0 ? crop.right : kW, ch = crop.bottom > 0 ? crop.bottom : kH;
+    cw = cw < kW ? cw : kW;
+    ch = ch < kH ? ch : kH;
+    s.scaleU = desc.width > 0 ? (float)cw / desc.width : 1.f;
+    s.scaleV = desc.height > 0 ? (float)ch / desc.height : 1.f;
+    static bool logged = false;
+    if (!logged) { LOG("Buffer decodificado %ux%u, area util %dx%d", desc.width, desc.height, cw, ch); logged = true; }
     EGLClientBuffer cb = pGetNativeClientBuffer(hb);
     const EGLint attr[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     EGLImageKHR ei = pCreateImage(s.display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attr);
@@ -292,6 +306,7 @@ static void renderToSwapchain(App& s) {
     glUseProgram(s.program);
     glUniform1i(s.locLinearize, s.srgbSwapchain ? 1 : 0);
     glUniform1i(s.locFlip, kFlipVertical ? 1 : 0);
+    glUniform2f(s.locScale, s.scaleU, s.scaleV);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     glBindVertexArray(s.vao);
