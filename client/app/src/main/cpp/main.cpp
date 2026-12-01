@@ -55,7 +55,7 @@ static const float kBgColors[][3] = {
 constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
 
-constexpr int kW = proto::kStreamW, kH = proto::kStreamH, kEyeW = kW / 2;
+constexpr int kW = proto::kMaxW, kH = proto::kMaxH;  // tamanho maximo do swapchain
 
 static PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer;
 static PFNEGLCREATEIMAGEKHRPROC pCreateImage;
@@ -98,6 +98,8 @@ struct App {
     int bgRendered = -1;
 
     AImageReader* reader = nullptr;
+    Decoder* dec = nullptr;
+    int vidW = proto::kDefaultW, vidH = proto::kDefaultH;  // resolucao atual do stream
     AImage* curImage = nullptr;
     EGLImageKHR curEglImage = EGL_NO_IMAGE_KHR;
 };
@@ -358,17 +360,23 @@ static void pollXrEvents(App& s) {
 
 // Pega o frame decodificado mais recente e liga a textura externa (zero copia).
 static bool updateVideoTexture(App& s) {
+    s.reader = s.dec->reader();
+    if (!s.reader) return false;
     AImage* img = nullptr;
     if (AImageReader_acquireLatestImage(s.reader, &img) != AMEDIA_OK || !img) return false;
     AHardwareBuffer* hb = nullptr;
     AImage_getHardwareBuffer(img, &hb);
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(hb, &desc);
-    AImageCropRect crop{0, 0, kW, kH};
+    const int vw = s.dec->width(), vh = s.dec->height();
+    AImageCropRect crop{0, 0, vw, vh};
     AImage_getCropRect(img, &crop);
-    int cw = crop.right > 0 ? crop.right : kW, ch = crop.bottom > 0 ? crop.bottom : kH;
-    cw = cw < kW ? cw : kW;
-    ch = ch < kH ? ch : kH;
+    int cw = crop.right > 0 ? crop.right : vw, ch = crop.bottom > 0 ? crop.bottom : vh;
+    cw = cw < vw ? cw : vw;
+    ch = ch < vh ? ch : vh;
+    if (vw != s.vidW || vh != s.vidH) LOG("Stream agora em %dx%d", vw, vh);
+    s.vidW = vw;
+    s.vidH = vh;
     s.scaleU = desc.width > 0 ? (float)cw / desc.width : 1.f;
     s.scaleV = desc.height > 0 ? (float)ch / desc.height : 1.f;
     static bool logged = false;
@@ -395,7 +403,7 @@ static void renderToSwapchain(App& s) {
     xrWaitSwapchainImage(s.swapchain, &wi);
 
     glBindFramebuffer(GL_FRAMEBUFFER, s.fbos[idx]);
-    glViewport(0, 0, kW, kH);
+    glViewport(0, 0, s.vidW, s.vidH);  // usa so o canto do swapchain do tamanho do stream
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glUseProgram(s.program);
@@ -531,13 +539,14 @@ static void renderFrame(App& s) {
         }
 
         if (s.hasContent) {
-            const float height = s.set.width * kH / (float)kEyeW;
+            const int eyeW = s.vidW / 2;
+            const float height = s.set.width * s.vidH / (float)eyeW;
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
             for (int eye = 0; eye < 2; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
-                sub.imageRect.offset = {eye * kEyeW, 0};
-                sub.imageRect.extent = {kEyeW, kH};
+                sub.imageRect.offset = {eye * eyeW, 0};
+                sub.imageRect.extent = {eyeW, s.vidH};
                 const XrEyeVisibility vis = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 if (curved) {
                     // Arco de comprimento = largura; o ponto central fica na distancia escolhida.
@@ -605,14 +614,11 @@ void android_main(android_app* app) {
         return;
     }
 
-    AImageReader_newWithUsage(kW, kH, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &s.reader);
-    ANativeWindow* decoderWindow = nullptr;
-    AImageReader_getWindow(s.reader, &decoderWindow);
-
     Receiver rx;
     rx.start();
     Decoder dec;
-    dec.start(decoderWindow, &rx);
+    s.dec = &dec;
+    dec.start(&rx);
 
     while (!app->destroyRequested && !s.exitRequested) {
         int timeout = (s.resumed || s.sessionRunning) ? 0 : 100;
@@ -631,7 +637,6 @@ void android_main(android_app* app) {
     rx.stop();
     if (s.curEglImage != EGL_NO_IMAGE_KHR) pDestroyImage(s.display, s.curEglImage);
     if (s.curImage) AImage_delete(s.curImage);
-    AImageReader_delete(s.reader);
     if (s.settingsDirty) saveSettings(s);
     if (s.bgSwapchain) xrDestroySwapchain(s.bgSwapchain);
     if (s.swapchain) xrDestroySwapchain(s.swapchain);

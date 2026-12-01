@@ -133,6 +133,7 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         f.parity.resize((f.dataCount + kFecGroup - 1) / kFecGroup);
     }
     if (h.flags & FLAG_KEYFRAME) f.key = true;
+    if (h.streamW && h.streamH) { streamW_ = h.streamW; streamH_ = h.streamH; }
     const uint8_t* payload = p + sizeof(Header);
 
     int g;

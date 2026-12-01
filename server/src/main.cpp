@@ -21,6 +21,8 @@
 
 struct Config {
     int monitor = 0;
+    int streamW = proto::kDefaultW;  // largura total do SBS (2 olhos)
+    int streamH = proto::kDefaultH;
     int fps = 60;
     int mbps = 180;
     bool tenBit = true;
@@ -47,6 +49,10 @@ static Config parseArgs(int argc, char** argv) {
         else if (a == "--smooth") c.alpha = (float)atof(next());
         else if (a == "--swap") c.swapEyes = true;
         else if (a == "--link") c.linkMbps = atoi(next());
+        else if (a == "--res") {
+            int w = 0, h = 0;
+            if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
+        }
     }
     return c;
 }
@@ -108,6 +114,14 @@ int main(int argc, char** argv) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
+    c.streamW &= ~3;  // cada olho com largura par
+    c.streamH &= ~1;
+    if (c.streamW < 640 || c.streamH < 360 || c.streamW > proto::kMaxW || c.streamH > proto::kMaxH) {
+        printf("Resolucao invalida %dx%d (min 640x360, max %dx%d).\n", c.streamW, c.streamH, proto::kMaxW, proto::kMaxH);
+        return 1;
+    }
+    printf("Stream SBS: %dx%d (%dx%d por olho)\n", c.streamW, c.streamH, c.streamW / 2, c.streamH);
+
     DesktopCapture cap;
     if (!cap.init(c.monitor)) return 1;
 
@@ -127,7 +141,7 @@ int main(int argc, char** argv) {
     DepthTRT depth;
     if (!depth.load(c.engine)) return 1;
 
-    const int W = proto::kStreamW / 2, H = proto::kStreamH, OW = proto::kStreamW;
+    const int W = c.streamW / 2, H = c.streamH, OW = c.streamW;
     const int lw = depth.outW(), lh = depth.outH(), ln = lw * lh;
 
     float* hist = nullptr;
@@ -150,6 +164,7 @@ int main(int argc, char** argv) {
     if (!enc.init(cuCtx, OW, H, c.fps, c.mbps, c.tenBit, (CUdeviceptr)sbs, pitch)) return 1;
 
     UdpServer net;
+    net.setStreamSize(OW, H);
     if (!net.start(proto::kPort, (double)c.linkMbps)) return 1;
 
     using clk = std::chrono::steady_clock;

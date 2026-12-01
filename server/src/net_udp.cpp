@@ -154,6 +154,8 @@ void UdpServer::sendFrame(const Item& it) {
             h->idx = (uint16_t)i;
             h->dataCount = (uint16_t)dataCount;
             h->len = (uint16_t)len;
+            h->streamW = streamW_;
+            h->streamH = streamH_;
             h->reserved = 0;
             memcpy(pkt.data() + sizeof(Header), au.data() + off, len);
             for (int k = 0; k < len; ++k) parity[k] ^= au[off + k];

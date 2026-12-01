@@ -1,6 +1,7 @@
 #pragma once
 #include <android/native_window.h>
 #include <media/NdkMediaCodec.h>
+#include <media/NdkImageReader.h>
 #include <atomic>
 #include <thread>
 
@@ -10,15 +11,20 @@ class Receiver;
 class Decoder {
 public:
     ~Decoder() { stop(); }
-    bool start(ANativeWindow* window, Receiver* rx);
+    bool start(Receiver* rx);
+    // Leitor atual dos frames decodificados (troca quando a resolucao do stream muda).
+    AImageReader* reader() const { return reader_.load(); }
+    int width() const { return w_; }
+    int height() const { return h_; }
     void stop();
 
 private:
     void run();
-    bool configure(const uint8_t* csd, size_t n);
+    bool configure(const uint8_t* csd, size_t n, int w, int h);
     void drain();
 
-    ANativeWindow* win_ = nullptr;
+    std::atomic<AImageReader*> reader_{nullptr};
+    std::atomic<int> w_{0}, h_{0};
     Receiver* rx_ = nullptr;
     AMediaCodec* codec_ = nullptr;
     std::thread th_;

@@ -18,6 +18,7 @@ public:
     void stop();
     bool hasClient() const { return hasClient_; }
     bool takeIdrRequest() { return idrReq_.exchange(false); }
+    void setStreamSize(int w, int h) { streamW_ = (uint16_t)w; streamH_ = (uint16_t)h; }
     void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key);
 
 private:
@@ -37,4 +38,5 @@ private:
     std::condition_variable qCv_;
     std::thread recvTh_, sendTh_;
     double linkMbps_ = 450.0;
+    uint16_t streamW_ = 7680, streamH_ = 2160;
 };

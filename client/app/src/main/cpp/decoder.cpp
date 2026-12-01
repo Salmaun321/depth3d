@@ -29,8 +29,7 @@ static std::vector<uint8_t> extractParamSets(const std::vector<uint8_t>& d) {
     return csd;
 }
 
-bool Decoder::start(ANativeWindow* window, Receiver* rx) {
-    win_ = window;
+bool Decoder::start(Receiver* rx) {
     rx_ = rx;
     run_ = true;
     th_ = std::thread(&Decoder::run, this);
@@ -47,20 +46,34 @@ void Decoder::stop() {
     }
 }
 
-bool Decoder::configure(const uint8_t* csd, size_t n) {
+bool Decoder::configure(const uint8_t* csd, size_t n, int w, int h) {
+    if (codec_) {  // resolucao mudou: recria tudo
+        AMediaCodec_stop(codec_);
+        AMediaCodec_delete(codec_);
+        codec_ = nullptr;
+    }
+    // O leitor antigo nao e apagado para nao disputar com a thread de render (troca e rara).
+    AImageReader* reader = nullptr;
+    if (AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4,
+                                  &reader) != AMEDIA_OK) {
+        LOG("Falha ao criar AImageReader %dx%d", w, h);
+        return false;
+    }
+    ANativeWindow* win = nullptr;
+    AImageReader_getWindow(reader, &win);
     codec_ = AMediaCodec_createDecoderByType("video/hevc");
     if (!codec_) { LOG("Sem decodificador HEVC"); return false; }
     AMediaFormat* fmt = AMediaFormat_new();
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, proto::kStreamW);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, proto::kStreamH);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, w);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, h);
     AMediaFormat_setBuffer(fmt, "csd-0", csd, n);
     AMediaFormat_setInt32(fmt, "low-latency", 1);
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);  // Qualcomm (XR2)
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
     AMediaFormat_setInt32(fmt, "priority", 0);
     AMediaFormat_setInt32(fmt, "operating-rate", 120);
-    media_status_t st = AMediaCodec_configure(codec_, fmt, win_, nullptr, 0);
+    media_status_t st = AMediaCodec_configure(codec_, fmt, win, nullptr, 0);
     AMediaFormat_delete(fmt);
     if (st != AMEDIA_OK) {
         LOG("AMediaCodec_configure falhou: %d", st);
@@ -69,7 +82,10 @@ bool Decoder::configure(const uint8_t* csd, size_t n) {
         return false;
     }
     AMediaCodec_start(codec_);
-    LOG("Decodificador HEVC %dx%d iniciado", proto::kStreamW, proto::kStreamH);
+    w_ = w;
+    h_ = h;
+    reader_ = reader;
+    LOG("Decodificador HEVC %dx%d iniciado", w, h);
     return true;
 }
 
@@ -92,10 +108,12 @@ void Decoder::run() {
             if (codec_) drain();
             continue;
         }
-        if (!codec_) {
+        const int sw = rx_->streamW(), sh = rx_->streamH();
+        if (!codec_ || sw != w_ || sh != h_) {
             std::vector<uint8_t> csd = extractParamSets(au);
-            if (csd.empty() || !key) { rx_->requestIdr(); continue; }
-            if (!configure(csd.data(), csd.size())) continue;
+            if (csd.empty() || !key || sw <= 0 || sh <= 0) { rx_->requestIdr(); continue; }
+            if (!configure(csd.data(), csd.size(), sw, sh)) continue;
+            needKey_ = true;
         }
         // Depois de uma perda, congela no ultimo frame bom ate chegar um IDR (evita blocos verdes).
         if (rx_->takeLoss()) needKey_ = true;

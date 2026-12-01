@@ -10,8 +10,10 @@ constexpr uint16_t kPort     = 9944;   // porta UDP do servidor
 constexpr int      kPayload  = 1400;   // bytes de video por pacote (cabe no MTU 1500)
 constexpr int      kFecGroup = 10;     // 1 pacote de paridade XOR a cada 10 de dados
 
-constexpr int kStreamW = 7680;         // Full SBS: 3840x2160 por olho
-constexpr int kStreamH = 2160;
+constexpr int kDefaultW = 7680;        // Full SBS padrao: 3840x2160 por olho
+constexpr int kDefaultH = 2160;
+constexpr int kMaxW = 7680;            // limite do app no Pico
+constexpr int kMaxH = 2160;
 
 enum : uint8_t {
     PKT_VIDEO   = 1,   // servidor -> cliente: fatia de um frame HEVC
@@ -32,9 +34,11 @@ struct Header {
     uint16_t idx;         // VIDEO: indice do pacote; PARITY: indice do grupo
     uint16_t dataCount;   // numero de pacotes de dados do frame
     uint16_t len;         // bytes validos de payload neste pacote
+    uint16_t streamW;     // resolucao do stream SBS (o Pico se adapta sozinho)
+    uint16_t streamH;
     uint16_t reserved;
 };
 #pragma pack(pop)
-static_assert(sizeof(Header) == 20, "Header deve ter 20 bytes");
+static_assert(sizeof(Header) == 24, "Header deve ter 24 bytes");
 
 }  // namespace proto
