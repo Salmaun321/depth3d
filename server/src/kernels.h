@@ -28,3 +28,12 @@ void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_
 // Desenha o cursor do mouse direto na textura capturada (antes da IA, para ele ganhar profundidade).
 void launchCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch, int cx, int cy,
                   int w, int h, cudaStream_t s);
+
+// Copia a textura (redimensionada para w x h) para out a partir da coluna xOff (modo 2D / estereo nativo).
+void launchCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, int xOff, cudaStream_t s);
+
+// Converte uma regiao de um frame NV12/P010 para um "canvas" BGRA w x h, mantendo a proporcao
+// (aspect = largura/altura de exibicao da regiao) com barras pretas. bt709=false usa BT.601.
+void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_t pitchUV, bool p010,
+                       int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
+                       cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s);

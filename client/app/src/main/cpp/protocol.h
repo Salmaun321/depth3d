@@ -20,9 +20,17 @@ enum : uint8_t {
     PKT_PARITY  = 2,   // servidor -> cliente: paridade XOR de um grupo
     PKT_HELLO   = 10,  // cliente -> servidor: descoberta / keepalive (1x por segundo)
     PKT_IDR_REQ = 11,  // cliente -> servidor: pede um keyframe (IDR)
+    PKT_CMD     = 12,  // cliente -> servidor: comando (idx = CMD_*, frameId = argumento int32)
+    PKT_AUDIO   = 20,  // servidor -> cliente: PCM s16 intercalado (frameBytes = taxa, dataCount = canais)
 };
 
-enum : uint8_t { FLAG_KEYFRAME = 1 };
+enum : uint16_t {
+    CMD_TOGGLE_2D  = 1,  // alterna 2D/3D
+    CMD_PLAY_PAUSE = 2,  // player: play/pause
+    CMD_SEEK       = 3,  // player: pular N segundos (argumento com sinal)
+};
+
+enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };  // MONO: mesma imagem nos dois olhos
 
 #pragma pack(push, 1)
 struct Header {

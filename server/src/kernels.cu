@@ -135,6 +135,61 @@ __global__ void kCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int c
     surf2Dwrite(d, surf, px * 4, py);
 }
 
+__global__ void kCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, int xOff) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float4 c = tex2D<float4>(src, (x + 0.5f) / w, (y + 0.5f) / h);
+    reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[xOff + x] = packBGRA(c);
+}
+
+__device__ __forceinline__ float sampleY(const uint8_t* y, size_t pitch, bool p010, int x, int yy) {
+    if (p010) return reinterpret_cast<const unsigned short*>(y + (size_t)yy * pitch)[x] * (1.f / 65535.f);
+    return y[(size_t)yy * pitch + x] * (1.f / 255.f);
+}
+__device__ __forceinline__ float2 sampleUV(const uint8_t* uv, size_t pitch, bool p010, int x, int yy) {
+    if (p010) {
+        const unsigned short* r = reinterpret_cast<const unsigned short*>(uv + (size_t)yy * pitch);
+        return make_float2(r[2 * x] * (1.f / 65535.f), r[2 * x + 1] * (1.f / 65535.f));
+    }
+    const uint8_t* r = uv + (size_t)yy * pitch;
+    return make_float2(r[2 * x] * (1.f / 255.f), r[2 * x + 1] * (1.f / 255.f));
+}
+
+__global__ void kYuvToCanvas(const uint8_t* yp, size_t pitchY, const uint8_t* uvp, size_t pitchUV, bool p010,
+                             int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
+                             cudaSurfaceObject_t canvas, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    // retangulo de destino com a proporcao correta (letterbox / pillarbox)
+    float dw = (float)w, dh = (float)h;
+    if (aspect > (float)w / h) dh = w / aspect; else dw = h * aspect;
+    float ox = (w - dw) * 0.5f, oy = (h - dh) * 0.5f;
+    float u = (x + 0.5f - ox) / dw, v = (y + 0.5f - oy) / dh;
+    uchar4 o = make_uchar4(0, 0, 0, 255);
+    if (u >= 0.f && u < 1.f && v >= 0.f && v < 1.f) {
+        // bilinear no Y
+        float fx = sx0 + u * sw - 0.5f, fy = sy0 + v * sh - 0.5f;
+        int x0 = max((int)floorf(fx), sx0), y0 = max((int)floorf(fy), sy0);
+        int x1 = min(x0 + 1, sx0 + sw - 1), y1 = min(y0 + 1, sy0 + sh - 1);
+        float ax = fminf(fmaxf(fx - x0, 0.f), 1.f), ay = fminf(fmaxf(fy - y0, 0.f), 1.f);
+        float Y = (sampleY(yp, pitchY, p010, x0, y0) * (1 - ax) + sampleY(yp, pitchY, p010, x1, y0) * ax) * (1 - ay) +
+                  (sampleY(yp, pitchY, p010, x0, y1) * (1 - ax) + sampleY(yp, pitchY, p010, x1, y1) * ax) * ay;
+        float2 C = sampleUV(uvp, pitchUV, p010, min(max((int)(fx * 0.5f + 0.25f), 0), (sx0 + sw) / 2 - 1),
+                            min(max((int)(fy * 0.5f + 0.25f), 0), (sy0 + sh) / 2 - 1));
+        // faixa limitada (16-235 / 16-240)
+        float yl = (Y - 16.f / 255.f) * (255.f / 219.f);
+        float cb = (C.x - 128.f / 255.f) * (255.f / 224.f);
+        float cr = (C.y - 128.f / 255.f) * (255.f / 224.f);
+        float r, g, b;
+        if (bt709) { r = yl + 1.5748f * cr; g = yl - 0.1873f * cb - 0.4681f * cr; b = yl + 1.8556f * cb; }
+        else       { r = yl + 1.4020f * cr; g = yl - 0.3441f * cb - 0.7141f * cr; b = yl + 1.7720f * cb; }
+        o = make_uchar4((unsigned char)__float2uint_rn(__saturatef(b) * 255.f),
+                        (unsigned char)__float2uint_rn(__saturatef(g) * 255.f),
+                        (unsigned char)__float2uint_rn(__saturatef(r) * 255.f), 255);
+    }
+    surf2Dwrite(o, canvas, x * 4, y);
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -163,4 +218,12 @@ void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_
 void launchCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch, int cx, int cy,
                   int w, int h, cudaStream_t s) {
     kCursor<<<grid2(cw, ch), kBlk, 0, s>>>(surf, cur, cw, ch, cx, cy, w, h);
+}
+void launchCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, int xOff, cudaStream_t s) {
+    kCopyToOut<<<grid2(w, h), kBlk, 0, s>>>(src, out, pitch, w, h, xOff);
+}
+void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_t pitchUV, bool p010,
+                       int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
+                       cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s) {
+    kYuvToCanvas<<<grid2(w, h), kBlk, 0, s>>>(y, pitchY, uv, pitchUV, p010, sx0, sy0, sw, sh, aspect, bt709, canvas, w, h);
 }

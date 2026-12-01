@@ -75,6 +75,10 @@ void UdpServer::recvLoop() {
                 }
             } else if (h.type == PKT_IDR_REQ) {
                 idrReq_ = true;
+            } else if (h.type == PKT_CMD) {
+                if (h.idx == CMD_TOGGLE_2D) cmdToggle2d++;
+                else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
+                else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;
             }
         }
         if (hasClient_ && now - lastHelloMs_ > 3000) {
@@ -148,7 +152,7 @@ void UdpServer::sendFrame(const Item& it) {
             const int len = (int)std::min<size_t>(P, au.size() - off);
             h->magic = kMagic;
             h->type = PKT_VIDEO;
-            h->flags = it.key ? FLAG_KEYFRAME : 0;
+            h->flags = (it.key ? FLAG_KEYFRAME : 0) | (mono_ ? FLAG_MONO : 0);
             h->frameId = it.id;
             h->frameBytes = (uint32_t)au.size();
             h->idx = (uint16_t)i;
@@ -169,4 +173,26 @@ void UdpServer::sendFrame(const Item& it) {
         sendto(sock_, (const char*)pkt.data(), (int)pkt.size(), 0, (sockaddr*)&to, sizeof(to));
         pace();
     }
+}
+
+void UdpServer::sendAudio(const int16_t* samples, int frames, int channels, int rate) {
+    if (!hasClient_) return;
+    sockaddr_in to;
+    {
+        std::lock_guard<std::mutex> lk(clientMx_);
+        to = client_;
+    }
+    const int bytes = frames * channels * 2;
+    if (bytes <= 0 || bytes > kPayload) return;
+    uint8_t pkt[sizeof(Header) + kPayload];
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_AUDIO;
+    h.frameId = audioSeq_++;
+    h.frameBytes = (uint32_t)rate;
+    h.dataCount = (uint16_t)channels;
+    h.len = (uint16_t)bytes;
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), samples, bytes);
+    sendto(sock_, (const char*)pkt, (int)sizeof(h) + bytes, 0, (sockaddr*)&to, sizeof(to));
 }
