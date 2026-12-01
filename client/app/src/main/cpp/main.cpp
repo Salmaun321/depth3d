@@ -50,6 +50,7 @@ struct Settings {
     float bright = 0.f;     // -0.5 .. 0.5
     float contrast = 1.f;   // 0.5 .. 1.5
     float sat = 1.f;        // 0 .. 2
+    int aa = 1;             // anti-aliasing: 0 desligado, 1 suave, 2 maximo
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -114,7 +115,10 @@ struct App {
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1;
-    GLint locVidPic = -1;
+    GLint locVidUvMax = -1;
+    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1;
+    float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
+    int outEyeW = 0, outH = 0;            // tamanho real renderizado (pre-filtrado) por olho
     bool picDirty = false;
     GLint locVidRect = -1, locVidMono = -1, locVidAmb = -1, locAmbScale = -1, locAmbFlip = -1;
     float contentRect[4] = {0, 0, 1, 1};
@@ -210,6 +214,26 @@ static bool initGl(App& s) {
         uniform bool uMono;
         uniform bool uAmbient;
         uniform vec3 uPic;    // brilho, contraste, saturacao
+        uniform float uK;     // reducao (texels da fonte por pixel de saida); > 1 = pre-filtro anti-aliasing
+        uniform vec2 uTexel;  // tamanho de 1 texel da fonte em coordenadas de textura
+        uniform bool uSbs;
+        uniform vec2 uUvMax;  // area valida da textura (recorte)
+        vec3 fetchAA(vec2 uv, float eye) {
+            if (uK <= 1.01) return texture(uTex, uv).rgb;
+            // limita as amostras ao olho atual (nao mistura esquerdo/direito)
+            vec2 lo = vec2(uSbs ? eye * 0.5 * uUvMax.x : 0.0, 0.0) + uTexel * 0.5;
+            vec2 hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
+            vec3 acc = vec3(0.0);
+            float ws = 0.0;
+            for (int j = 0; j < 4; ++j)
+                for (int i = 0; i < 4; ++i) {
+                    vec2 o = (vec2(float(i), float(j)) - 1.5) * (uK * 0.25);
+                    float w = (2.0 - abs(float(i) - 1.5)) * (2.0 - abs(float(j) - 1.5));
+                    acc += texture(uTex, clamp(uv + o * uTexel, lo, hi)).rgb * w;
+                    ws += w;
+                }
+            return acc / ws;
+        }
         in vec2 vUv;
         in vec2 vEye;
         out vec4 oColor;
@@ -222,7 +246,7 @@ static bool initGl(App& s) {
                 oColor = vec4(0.0);  // barras pretas ficam transparentes: o ambiente aparece por tras
                 return;
             }
-            vec3 c = texture(uTex, vUv).rgb;
+            vec3 c = fetchAA(vUv, (uSbs && vEye.x >= 0.5) ? 1.0 : 0.0);
             c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
             c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
             c = clamp(c, 0.0, 1.0);
@@ -239,6 +263,10 @@ static bool initGl(App& s) {
     s.locVidMono = glGetUniformLocation(s.program, "uMono");
     s.locVidAmb = glGetUniformLocation(s.program, "uAmbient");
     s.locVidPic = glGetUniformLocation(s.program, "uPic");
+    s.locVidK = glGetUniformLocation(s.program, "uK");
+    s.locVidTexel = glGetUniformLocation(s.program, "uTexel");
+    s.locVidEyeClamp = glGetUniformLocation(s.program, "uSbs");
+    s.locVidUvMax = glGetUniformLocation(s.program, "uUvMax");
 
     // Shader da extensao ambiente: estica e desfoca as cores das bordas para fora do conteudo.
     const char* afs = R"(#version 320 es
@@ -332,6 +360,14 @@ static bool initXr(App& s) {
     XrSystemGetInfo sg{XR_TYPE_SYSTEM_GET_INFO};
     sg.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XR(xrGetSystem(s.instance, &sg, &s.system));
+    {
+        uint32_t nvc = 0;
+        xrEnumerateViewConfigurationViews(s.instance, s.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &nvc, nullptr);
+        std::vector<XrViewConfigurationView> vcv(nvc, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+        xrEnumerateViewConfigurationViews(s.instance, s.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, nvc, &nvc, vcv.data());
+        if (nvc > 0 && vcv[0].recommendedImageRectWidth > 0) s.recW = (float)vcv[0].recommendedImageRectWidth;
+        LOG("Display: %.0f px por olho (recomendado)", s.recW);
+    }
 
     PFN_xrGetOpenGLESGraphicsRequirementsKHR getReq = nullptr;
     XR(xrGetInstanceProcAddr(s.instance, "xrGetOpenGLESGraphicsRequirementsKHR", (PFN_xrVoidFunction*)&getReq));
@@ -535,6 +571,22 @@ static bool updateVideoTexture(App& s) {
     return true;
 }
 
+// Quantos pixels do display a tela ocupa; renderiza nesse tamanho (pre-filtrado) para o compositor
+// do Pico nao precisar reduzir muito a imagem (que e o que gera o serrilhado em textos e linhas).
+static void aaTarget(App& s, int& ow, int& oh) {
+    const bool mono = s.dec && s.dec->mono();
+    const int eyeW = mono ? s.vidW : s.vidW / 2;
+    ow = eyeW;
+    oh = s.vidH;
+    if (s.set.aa == 0 || eyeW <= 0) return;
+    const float factor = s.set.aa == 1 ? 1.6f : 1.15f;
+    const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
+    int w = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f) * factor);
+    w = std::min(eyeW, std::max(640, w)) & ~1;
+    ow = w;
+    oh = std::max(2, (int)lrintf((float)w * s.vidH / eyeW)) & ~1;
+}
+
 static void renderToSwapchain(App& s) {
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -544,7 +596,13 @@ static void renderToSwapchain(App& s) {
     xrWaitSwapchainImage(s.swapchain, &wi);
 
     glBindFramebuffer(GL_FRAMEBUFFER, s.fbos[idx]);
-    glViewport(0, 0, s.vidW, s.vidH);  // usa so o canto do swapchain do tamanho do stream
+    int ow, oh;
+    aaTarget(s, ow, oh);
+    const bool monoNow = s.dec->mono();
+    const int srcEyeW = monoNow ? s.vidW : s.vidW / 2;
+    s.outEyeW = ow;
+    s.outH = oh;
+    glViewport(0, 0, monoNow ? ow : ow * 2, oh);  // usa so o canto do swapchain do tamanho necessario
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glUseProgram(s.program);
@@ -555,6 +613,10 @@ static void renderToSwapchain(App& s) {
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
     glUniform1i(s.locVidAmb, (s.set.bg == kBgAmbient && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
+    glUniform1f(s.locVidK, (float)srcEyeW / std::max(1, ow));
+    glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
+    glUniform1i(s.locVidEyeClamp, monoNow ? 0 : 1);
+    glUniform2f(s.locVidUvMax, s.scaleU, s.scaleV);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     glBindVertexArray(s.vao);
@@ -570,7 +632,9 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast, &t.sat);
+    int n = fscanf(f, "%f %f %f %d %f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast, &t.sat,
+                   &t.aa);
+    if (n < 8 || t.aa < 0 || t.aa > 2) t.aa = 1;
     if (n >= 4 && t.bg >= 0 && t.bg <= kBgAmbient) {
         if (n < 7) { t.bright = 0.f; t.contrast = 1.f; t.sat = 1.f; }
         s.set = t;
@@ -581,8 +645,8 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat);
+    fprintf(f, "%f %f %f %d %f %f %f %d\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa);
     fclose(f);
 }
 
@@ -674,7 +738,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         return m;
     };
     const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 3); b.dirty = true; }
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 4); b.dirty = true; }
     const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
     const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
     bool changed = false;
@@ -682,9 +746,11 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         if (b.picSel == 0) s.set.bright = clampf(s.set.bright + h * 0.02f, -0.5f, 0.5f);
         else if (b.picSel == 1) s.set.contrast = clampf(s.set.contrast + h * 0.02f, 0.5f, 1.5f);
         else if (b.picSel == 2) s.set.sat = clampf(s.set.sat + h * 0.04f, 0.f, 2.f);
-        changed = b.picSel <= 2;
+        else if (b.picSel == 3) s.set.aa = std::min(std::max(s.set.aa + h, 0), 2);
+        changed = b.picSel <= 3;
     }
-    if (aEdge && b.picSel == 3) { s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; changed = true; }
+    if (aEdge && b.picSel == 3) { s.set.aa = (s.set.aa + 1) % 3; changed = true; }
+    if (aEdge && b.picSel == 4) { s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.aa = 1; changed = true; }
     if (changed) { s.picDirty = true; b.dirty = true; saveSettings(s); }
     if (bEdge) { b.pic = false; b.dirty = true; }
 }
@@ -744,10 +810,23 @@ static void renderBrowser(App& s) {
         const char* names[3] = {"Brilho", "Contraste", "Saturação"};
         const float vals[3] = {(s.set.bright + 0.5f), (s.set.contrast - 0.5f), s.set.sat / 2.f};  // 0..1
         const float defs[3] = {0.5f, 0.5f, 0.5f};
-        for (int i = 0; i < 4; ++i) {
-            const float y = 140 + i * 150;
+        for (int i = 0; i < 5; ++i) {
+            const float y = 130 + i * 150;
             if (i == b.picSel) ui.rect(20, y - 20, W - 40, i < 3 ? 130 : 90, 0x3D6DE0FF);
-            if (i == 3) { ui.text(60, y + 45, "Restaurar padrão (A)", 38, 0xFFFFFFFF); continue; }
+            if (i == 4) { ui.text(60, y + 45, "Restaurar padrão (A)", 38, 0xFFFFFFFF); continue; }
+            if (i == 3) {
+                ui.text(60, y + 45, "Anti-aliasing", 38, 0xFFFFFFFF);
+                const char* opts[3] = {"Desligado", "Suave", "Máximo"};
+                float x = W - 60;
+                for (int k = 2; k >= 0; --k) {
+                    const float w = ui.textWidth(opts[k], 34);
+                    x -= w;
+                    if (k == s.set.aa) ui.rect(x - 14, y + 8, w + 28, 50, 0xFFFFFF30);
+                    ui.text(x, y + 45, opts[k], 34, k == s.set.aa ? 0xFFFFFFFF : 0xFFFFFF80);
+                    x -= 50;
+                }
+                continue;
+            }
             ui.text(60, y + 40, names[i], 38, 0xFFFFFFFF);
             char pct[16];
             snprintf(pct, sizeof(pct), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
@@ -974,7 +1053,7 @@ static void handleInput(App& s, float dt) {
     }
     if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
-        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg;
+        d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg; d.aa = s.set.aa;
         s.set = d;
         s.settingsDirty = true;
     }
@@ -1017,7 +1096,10 @@ static void renderFrame(App& s) {
     renderBackground(s);
     const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
     updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);
-    if (updateVideoTexture(s) || (s.picDirty && s.curImage)) renderToSwapchain(s);
+    int needW = 0, needH = 0;
+    aaTarget(s, needW, needH);
+    const bool sizeChanged = needW != s.outEyeW || needH != s.outH;
+    if (updateVideoTexture(s) || ((s.picDirty || sizeChanged) && s.curImage)) renderToSwapchain(s);
     s.picDirty = false;
     updateBar(s);
     if (s.br.open) renderBrowser(s);
@@ -1044,6 +1126,7 @@ static void renderFrame(App& s) {
                 pviews[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 pviews[e].pose = views[e].pose;
                 pviews[e].fov = views[e].fov;
+                if (e == 0) s.tanSpan = tanf(views[0].fov.angleRight) - tanf(views[0].fov.angleLeft);
                 pviews[e].subImage.swapchain = s.bgSwapchain;
                 pviews[e].subImage.imageRect = {{e * 64, 0}, {64, 64}};
             }
@@ -1095,8 +1178,9 @@ static void renderFrame(App& s) {
             for (int eye = 0; eye < 2; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
-                sub.imageRect.offset = {mono ? 0 : eye * eyeW, 0};
-                sub.imageRect.extent = {eyeW, s.vidH};
+                const int rw = s.outEyeW > 0 ? s.outEyeW : eyeW, rh = s.outH > 0 ? s.outH : s.vidH;
+                sub.imageRect.offset = {mono ? 0 : eye * rw, 0};
+                sub.imageRect.extent = {rw, rh};
                 const XrEyeVisibility vis = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 if (curved) {
                     // Arco de comprimento = largura; o ponto central fica na distancia escolhida.
