@@ -26,6 +26,9 @@ public:
 
     // Comandos vindos do Pico (lidos e zerados pelo laco principal).
     std::atomic<int> cmdToggle2d{0}, cmdPlayPause{0}, cmdSeek{0}, cmdDesktop{0};
+    std::atomic<int64_t> cmdSubList{-1};  // id do pedido de lista de legendas (-1 = nenhum)
+    std::atomic<int> cmdSubSet{-2};       // faixa pedida (-2 = nenhum pedido, -1 = desligar)
+    void sendChunks(uint8_t type, uint32_t id, const std::string& data);
     // Arquivo pedido pelo Pico (caminho real, UTF-8). Vazio = nenhum.
     std::string takeOpenRequest();
 
@@ -43,7 +46,6 @@ private:
     void sendFrame(const Item& it);
     void handleList(uint32_t reqId, const std::string& path);
     bool resolvePath(const std::string& rel, std::string& real);
-    void sendChunks(uint8_t type, uint32_t id, const std::string& text);
     std::vector<std::string> roots_;
     std::mutex openMx_;
     std::string openReq_;

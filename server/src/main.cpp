@@ -404,6 +404,10 @@ int main() {
     };
 
     // ================================================================= MODO PLAYER
+    auto clearSubtitle = [&] {
+        proto::SubHeader none{proto::SUB_NONE, 0, 0};
+        net.sendChunks(proto::PKT_SUB, 0, std::string((const char*)&none, sizeof(none)));
+    };
     auto runPlayer = [&](const std::string& file) -> Next {
         VideoSource vid;
         if (!vid.open(file, cuCtx, W, H, c.layout)) return Next::Desktop;
@@ -433,6 +437,23 @@ int main() {
             lastStatus = clk::now();
             net.sendStatus((uint32_t)(std::max(0.0, position()) * 1000), durMs,
                            proto::ST_PLAYER | (paused ? proto::ST_PAUSED : 0), name);
+        };
+        // Legenda atual -> Pico (reenvia a cada 1 s, pois UDP pode perder pacotes)
+        uint32_t lastSubId = 0xffffffff;
+        auto lastSubSend = clk::now();
+        auto sendSubtitle = [&](bool force) {
+            uint32_t id;
+            std::string blob;
+            vid.subtitleAt(position(), id, blob);
+            const bool changed = id != lastSubId;
+            if (!changed && !force && clk::now() - lastSubSend < std::chrono::seconds(1)) return;
+            lastSubId = id;
+            lastSubSend = clk::now();
+            if (blob.empty()) {
+                proto::SubHeader none{proto::SUB_NONE, 0, 0};
+                blob.assign((const char*)&none, sizeof(none));
+            }
+            net.sendChunks(proto::PKT_SUB, id, blob);
         };
         auto pumpAudio = [&] {
             VideoSource::AudioChunk ch;
@@ -476,6 +497,28 @@ int main() {
                 forceIdr = true;
                 status(true);
             }
+            // Legendas: lista / troca de faixa pedidas pelo Pico
+            int64_t subReq = net.cmdSubList.exchange(-1);
+            if (subReq >= 0) {
+                std::string txt = "C|" + std::to_string(vid.subTrack()) + "\nT|-1|Desligada\n";
+                for (size_t i = 0; i < vid.subTracks().size(); ++i)
+                    txt += "T|" + std::to_string(i) + "|" + vid.subTracks()[i].label + "\n";
+                net.sendChunks(proto::PKT_SUBTRACKS, (uint32_t)subReq, txt);
+            }
+            int subSet = net.cmdSubSet.exchange(-2);
+            if (subSet != -2) {
+                vid.setSubTrack(subSet);
+                printf("Legenda: %s\n", subSet >= 0 && subSet < (int)vid.subTracks().size() ? vid.subTracks()[subSet].label.c_str() : "desligada");
+                if (started) {  // relê a partir daqui para pegar as falas da nova faixa embutida
+                    double here = position();
+                    vid.seek(here);
+                    lastPts = here;
+                    started = false;
+                    forceIdr = true;
+                }
+                lastSubId = 0xffffffff;
+            }
+            sendSubtitle(false);
             if (paused) { status(false); Sleep(20); continue; }
 
             double pts = 0;
@@ -495,6 +538,7 @@ int main() {
             while (position() < pts) {
                 pumpAudio();
                 status(false);
+                sendSubtitle(false);
                 if (net.cmdPlayPause.load() || net.cmdSeek.load() || net.cmdDesktop.load()) break;
                 Sleep(1);
             }
@@ -528,6 +572,7 @@ int main() {
         if (nx == Next::Open) {
             std::string f = openPath;
             nx = runPlayer(f);
+            clearSubtitle();
         } else {
             nx = runDesktop();
         }

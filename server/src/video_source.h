@@ -40,6 +40,14 @@ public:
     const float* contentRect() const { return rect_; }
     double duration() const { return duration_; }
 
+    // ---- Legendas ----
+    struct SubTrack { std::string label; int stream = -1; std::string extPath; };
+    const std::vector<SubTrack>& subTracks() const { return subTracks_; }
+    int subTrack() const { return subSel_; }
+    void setSubTrack(int i);  // -1 = desligada
+    // Legenda ativa no tempo t: id muda quando o conteudo muda; blob vazio = nenhuma.
+    void subtitleAt(double t, uint32_t& id, std::string& blob);
+
     struct AudioChunk { double pts; std::vector<int16_t> samples; };  // 240 frames estereo
     // Retira o proximo bloco de audio com pts <= maxPts.
     bool popAudio(double maxPts, AudioChunk& out);
@@ -79,6 +87,19 @@ private:
     size_t swPitch_ = 0;
     int swW_ = 0, swH_ = 0;
     std::vector<uint8_t> hostNv12_;
+
+    struct SubEvent { double start, end; std::string blob; uint32_t id; };
+    void findSubtitles(const std::string& path);
+    void openSubDecoder();
+    void decodeSubPacket(AVPacket* pkt, AVCodecContext* ctx, double tb, int canvasW, int canvasH);
+    void loadExternalSub(const std::string& path);
+    std::vector<SubTrack> subTracks_;
+    int subSel_ = -1;
+    AVCodecContext* sdec_ = nullptr;
+    double stb_ = 0;
+    std::vector<SubEvent> subs_;
+    uint32_t subIdNext_ = 1;
+    int vidW_ = 1920, vidH_ = 1080;
 
     std::deque<AudioChunk> audio_;
     std::vector<int16_t> aacc_;

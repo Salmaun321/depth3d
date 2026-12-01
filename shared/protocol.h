@@ -25,7 +25,17 @@ enum : uint8_t {
     PKT_AMBIENT = 21,  // servidor -> cliente: cores das bordas (64x36 RGB) em fatias; frameId = seq
     PKT_STATUS  = 22,  // servidor -> cliente: estado do player (frameId = posicao ms, frameBytes = duracao ms)
     PKT_LIST    = 23,  // servidor -> cliente: listagem de pasta (texto), frameId = id do pedido, em fatias
+    PKT_SUB     = 24,  // servidor -> cliente: legenda atual (frameId = id da legenda), em fatias
+    PKT_SUBTRACKS = 25,  // servidor -> cliente: lista de faixas de legenda (texto), em fatias
 };
+
+// Conteudo de PKT_SUB: SubHeader seguido de texto UTF-8 (SUB_TEXT) ou de retangulos (SUB_BITMAP):
+//   por retangulo: uint16 x, y, w, h normalizados (0..65535 do quadro do video), uint16 pw, ph (pixels),
+//   paleta 256 x RGBA, pw*ph indices (8 bits).
+enum : uint8_t { SUB_NONE = 0, SUB_TEXT = 1, SUB_BITMAP = 2 };
+#pragma pack(push, 1)
+struct SubHeader { uint8_t type; uint8_t rects; uint16_t reserved; };
+#pragma pack(pop)
 
 // Extensao ambiente: imagem pequena das bordas do conteudo.
 constexpr int kAmbW = 64, kAmbH = 36, kAmbRowsPerPkt = 7;
@@ -40,6 +50,8 @@ enum : uint16_t {
     CMD_LIST       = 4,  // pede a listagem de uma pasta (payload = caminho UTF-8, frameId = id do pedido)
     CMD_OPEN       = 5,  // abre um arquivo no player (payload = caminho UTF-8)
     CMD_DESKTOP    = 6,  // fecha o player e volta para a area de trabalho
+    CMD_SUB_LIST   = 7,  // pede a lista de faixas de legenda (frameId = id do pedido)
+    CMD_SUB_SET    = 8,  // escolhe a faixa de legenda (frameId = indice; -1 = desligada)
 };
 
 enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };  // MONO: mesma imagem nos dois olhos

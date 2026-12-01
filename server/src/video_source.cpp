@@ -1,5 +1,6 @@
 #include "video_source.h"
 #include "kernels.h"
+#include "protocol.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -10,7 +11,9 @@ extern "C" {
 #include <libavutil/mastering_display_metadata.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+#include <libavutil/dict.h>
 }
+#include <filesystem>
 
 #include <algorithm>
 #include <cctype>
@@ -132,6 +135,10 @@ bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eye
         cudaCreateTextureObject(&tex_[i], &rd, &td, nullptr);
     }
 
+    vidW_ = vdec_->width;
+    vidH_ = vdec_->height;
+    findSubtitles(path);
+
     frame_ = av_frame_alloc();
     aframe_ = av_frame_alloc();
     pkt_ = av_packet_alloc();
@@ -165,6 +172,8 @@ VideoSource::Result VideoSource::next(double& pts, cudaStream_t s) {
         }
         if (pkt_->stream_index == vidx_) avcodec_send_packet(vdec_, pkt_);
         else if (pkt_->stream_index == aidx_ && adec_) decodeAudio(pkt_);
+        else if (sdec_ && subSel_ >= 0 && pkt_->stream_index == subTracks_[subSel_].stream)
+            decodeSubPacket(pkt_, sdec_, stb_, sdec_->width > 0 ? sdec_->width : vidW_, sdec_->height > 0 ? sdec_->height : vidH_);
         av_packet_unref(pkt_);
     }
 }
@@ -305,6 +314,10 @@ void VideoSource::seek(double seconds) {
     audio_.clear();
     aacc_.clear();
     eofSent_ = false;
+    if (sdec_) {  // legendas embutidas: serao lidas de novo a partir do novo ponto
+        avcodec_flush_buffers(sdec_);
+        subs_.clear();
+    }
 }
 
 VideoSource::~VideoSource() {
@@ -320,8 +333,248 @@ VideoSource::~VideoSource() {
     av_packet_free(&pkt_);
     avcodec_free_context(&vdec_);
     avcodec_free_context(&adec_);
+    avcodec_free_context(&sdec_);
     swr_free(&swr_);
     sws_freeContext(sws_);
     av_buffer_unref(&hwdev_);
     avformat_close_input(&fmt_);
+}
+
+// ============================================================== legendas
+
+static std::string lower(std::string s) {
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+static std::string langName(const std::string& code) {
+    const std::string c = lower(code);
+    if (c == "por" || c == "pt" || c == "pob" || c == "pt-br" || c == "ptbr") return "Português";
+    if (c == "eng" || c == "en") return "Inglês";
+    if (c == "spa" || c == "es") return "Espanhol";
+    if (c == "fre" || c == "fra" || c == "fr") return "Francês";
+    if (c == "ger" || c == "deu" || c == "de") return "Alemão";
+    if (c == "ita" || c == "it") return "Italiano";
+    if (c == "jpn" || c == "ja") return "Japonês";
+    return code;
+}
+
+static bool isPortuguese(const std::string& label) {
+    std::string l = lower(label);
+    return l.find("portugu") != std::string::npos || l.find("pt-br") != std::string::npos ||
+           l.find(".por") != std::string::npos || l.find("pob") != std::string::npos;
+}
+
+void VideoSource::findSubtitles(const std::string& path) {
+    namespace fs = std::filesystem;
+    // Embutidas
+    for (unsigned i = 0; i < fmt_->nb_streams; ++i) {
+        AVStream* st = fmt_->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) continue;
+        const AVCodecDescriptor* d = avcodec_descriptor_get(st->codecpar->codec_id);
+        AVDictionaryEntry* lang = av_dict_get(st->metadata, "language", nullptr, 0);
+        AVDictionaryEntry* title = av_dict_get(st->metadata, "title", nullptr, 0);
+        std::string label = lang ? langName(lang->value) : "Faixa " + std::to_string(subTracks_.size() + 1);
+        if (title && *title->value) label += " - " + std::string(title->value);
+        if (d) label += std::string(" (") + (st->codecpar->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE ? "PGS" : d->name) + ")";
+        if (st->disposition & AV_DISPOSITION_FORCED) label += " [forçada]";
+        SubTrack t;
+        t.label = label;
+        t.stream = (int)i;
+        subTracks_.push_back(t);
+    }
+    // Externas: mesmo nome do video, ex. filme.srt, filme.pt-BR.srt, filme.por.srt
+    std::error_code ec;
+    fs::path vp = fs::u8path(path);
+    const std::string stem = lower(vp.stem().u8string());
+    for (fs::directory_iterator it(vp.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path p = it->path();
+        const std::string ext = lower(p.extension().u8string());
+        if (ext != ".srt" && ext != ".ass" && ext != ".ssa" && ext != ".vtt") continue;
+        const std::string fn = lower(p.stem().u8string());
+        if (fn.compare(0, stem.size(), stem) != 0) continue;
+        std::string tag = p.stem().u8string().substr(std::min(stem.size(), p.stem().u8string().size()));
+        while (!tag.empty() && (tag[0] == '.' || tag[0] == '_' || tag[0] == '-' || tag[0] == ' ')) tag.erase(0, 1);
+        SubTrack t;
+        t.label = "Arquivo " + (tag.empty() ? std::string("externo") : langName(tag)) + " (" + ext.substr(1) + ")";
+        t.extPath = p.u8string();
+        subTracks_.push_back(t);
+    }
+    // Padrao: primeira faixa em portugues (nao forcada), senao desligada
+    int pick = -1;
+    for (size_t i = 0; i < subTracks_.size() && pick < 0; ++i)
+        if (isPortuguese(subTracks_[i].label + " " + subTracks_[i].extPath) &&
+            subTracks_[i].label.find("forçada") == std::string::npos)
+            pick = (int)i;
+    printf("Legendas: %zu faixa(s)%s\n", subTracks_.size(), pick >= 0 ? ", portugues ativada" : "");
+    for (size_t i = 0; i < subTracks_.size(); ++i) printf("  [%zu] %s\n", i, subTracks_[i].label.c_str());
+    setSubTrack(pick);
+}
+
+void VideoSource::setSubTrack(int i) {
+    avcodec_free_context(&sdec_);
+    subs_.clear();
+    subSel_ = (i >= 0 && i < (int)subTracks_.size()) ? i : -1;
+    if (subSel_ < 0) return;
+    const SubTrack& t = subTracks_[subSel_];
+    if (!t.extPath.empty()) { loadExternalSub(t.extPath); return; }
+    AVStream* st = fmt_->streams[t.stream];
+    const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!c) return;
+    sdec_ = avcodec_alloc_context3(c);
+    avcodec_parameters_to_context(sdec_, st->codecpar);
+    sdec_->pkt_timebase = st->time_base;
+    if (avcodec_open2(sdec_, c, nullptr) < 0) { avcodec_free_context(&sdec_); return; }
+    stb_ = av_q2d(st->time_base);
+}
+
+static bool isUtf8File(const std::string& path) {
+    FILE* f = _wfopen(std::filesystem::u8path(path).wstring().c_str(), L"rb");
+    if (!f) return true;
+    std::vector<unsigned char> d(1 << 20);
+    size_t n = fread(d.data(), 1, d.size(), f);
+    fclose(f);
+    for (size_t i = 0; i < n;) {
+        unsigned char c = d[i];
+        int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (!len) return false;
+        if (i + len > n) break;
+        for (int k = 1; k < len; ++k) if ((d[i + k] & 0xC0) != 0x80) return false;
+        i += len;
+    }
+    return true;
+}
+
+void VideoSource::loadExternalSub(const std::string& path) {
+    AVFormatContext* f = nullptr;
+    if (avformat_open_input(&f, path.c_str(), nullptr, nullptr) < 0) { printf("Legenda externa ilegivel: %s\n", path.c_str()); return; }
+    avformat_find_stream_info(f, nullptr);
+    int si = av_find_best_stream(f, AVMEDIA_TYPE_SUBTITLE, -1, -1, nullptr, 0);
+    if (si >= 0) {
+        AVStream* st = f->streams[si];
+        const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
+        AVCodecContext* ctx = c ? avcodec_alloc_context3(c) : nullptr;
+        if (ctx) {
+            avcodec_parameters_to_context(ctx, st->codecpar);
+            ctx->pkt_timebase = st->time_base;
+            // legendas .srt antigas costumam ser Windows-1252
+            AVDictionary* opts = nullptr;
+            if (!isUtf8File(path)) av_dict_set(&opts, "sub_charenc", "CP1252", 0);
+            if (avcodec_open2(ctx, c, &opts) == 0) {
+                AVPacket* p = av_packet_alloc();
+                while (av_read_frame(f, p) >= 0) {
+                    if (p->stream_index == si) decodeSubPacket(p, ctx, av_q2d(st->time_base), vidW_, vidH_);
+                    av_packet_unref(p);
+                }
+                av_packet_free(&p);
+            }
+            av_dict_free(&opts);
+            avcodec_free_context(&ctx);
+        }
+    }
+    avformat_close_input(&f);
+    printf("Legenda externa carregada: %zu falas\n", subs_.size());
+}
+
+// Remove os codigos de estilo do ASS ({\i1}, \N etc.) e pega so o texto.
+static std::string assToText(const char* ass) {
+    std::string a = ass;
+    int commas = 0;
+    size_t i = 0;
+    for (; i < a.size() && commas < 8; ++i) if (a[i] == ',') ++commas;  // ReadOrder,Layer,Style,Name,MarL,MarR,MarV,Effect,Text
+    std::string t = commas == 8 ? a.substr(i) : a;
+    std::string out;
+    bool tag = false;
+    for (size_t k = 0; k < t.size(); ++k) {
+        char c = t[k];
+        if (c == '{') { tag = true; continue; }
+        if (c == '}') { tag = false; continue; }
+        if (tag) continue;
+        if (c == '\\' && k + 1 < t.size() && (t[k + 1] == 'N' || t[k + 1] == 'n')) { out += '\n'; ++k; continue; }
+        if (c == '\\' && k + 1 < t.size() && t[k + 1] == 'h') { out += ' '; ++k; continue; }
+        if (c == '\r') continue;
+        out += c;
+    }
+    // tira tags HTML simples (<i>, </b>...)
+    std::string clean;
+    bool html = false;
+    for (char c : out) {
+        if (c == '<') { html = true; continue; }
+        if (c == '>' && html) { html = false; continue; }
+        if (!html) clean += c;
+    }
+    return clean;
+}
+
+void VideoSource::decodeSubPacket(AVPacket* pkt, AVCodecContext* ctx, double tb, int canvasW, int canvasH) {
+    AVSubtitle sub;
+    int got = 0;
+    if (avcodec_decode_subtitle2(ctx, &sub, &got, pkt) < 0 || !got) return;
+    double base = sub.pts != AV_NOPTS_VALUE ? sub.pts / (double)AV_TIME_BASE
+                                            : (pkt->pts != AV_NOPTS_VALUE ? pkt->pts * tb : 0.0);
+    double start = base + sub.start_display_time / 1000.0;
+    double end = -1;
+    if (sub.end_display_time > 0 && sub.end_display_time != UINT32_MAX) end = base + sub.end_display_time / 1000.0;
+    else if (pkt->duration > 0) end = start + pkt->duration * tb;
+    if (ctx->width > 0 && ctx->height > 0) { canvasW = ctx->width; canvasH = ctx->height; }
+
+    std::string blob;
+    proto::SubHeader h{proto::SUB_NONE, 0, 0};
+    std::string text;
+    std::string rects;
+    int nb = 0;
+    for (unsigned r = 0; r < sub.num_rects; ++r) {
+        AVSubtitleRect* rc = sub.rects[r];
+        if (rc->type == SUBTITLE_ASS && rc->ass) { if (!text.empty()) text += '\n'; text += assToText(rc->ass); }
+        else if (rc->type == SUBTITLE_TEXT && rc->text) { if (!text.empty()) text += '\n'; text += rc->text; }
+        else if (rc->type == SUBTITLE_BITMAP && rc->w > 0 && rc->h > 0 && nb < 8) {
+            auto u16 = [&](int v) { uint16_t x = (uint16_t)std::min(std::max(v, 0), 65535); rects.append((const char*)&x, 2); };
+            u16((int)(65535.0 * rc->x / canvasW));
+            u16((int)(65535.0 * rc->y / canvasH));
+            u16((int)(65535.0 * rc->w / canvasW));
+            u16((int)(65535.0 * rc->h / canvasH));
+            u16(rc->w);
+            u16(rc->h);
+            uint8_t pal[256 * 4] = {};
+            const uint32_t* src = (const uint32_t*)rc->data[1];  // ARGB
+            for (int k = 0; k < std::min(rc->nb_colors, 256); ++k) {
+                uint32_t c = src[k];
+                pal[k * 4 + 0] = (c >> 16) & 255;
+                pal[k * 4 + 1] = (c >> 8) & 255;
+                pal[k * 4 + 2] = c & 255;
+                pal[k * 4 + 3] = (c >> 24) & 255;
+            }
+            rects.append((const char*)pal, sizeof(pal));
+            for (int y = 0; y < rc->h; ++y) rects.append((const char*)rc->data[0] + (size_t)y * rc->linesize[0], rc->w);
+            ++nb;
+        }
+    }
+    if (nb > 0) { h.type = proto::SUB_BITMAP; h.rects = (uint8_t)nb; blob.assign((const char*)&h, sizeof(h)); blob += rects; }
+    else if (!text.empty()) { h.type = proto::SUB_TEXT; blob.assign((const char*)&h, sizeof(h)); blob += text; }
+    avsubtitle_free(&sub);
+
+    SubEvent e{start, end, blob, subIdNext_++};
+    // mantem ordenado pelo inicio
+    auto it = std::upper_bound(subs_.begin(), subs_.end(), start, [](double t, const SubEvent& x) { return t < x.start; });
+    subs_.insert(it, std::move(e));
+}
+
+void VideoSource::subtitleAt(double t, uint32_t& id, std::string& blob) {
+    id = 0;
+    blob.clear();
+    if (subSel_ < 0 || subs_.empty()) return;
+    // ultimo evento que ja comecou
+    auto it = std::upper_bound(subs_.begin(), subs_.end(), t, [](double v, const SubEvent& x) { return v < x.start; });
+    if (it == subs_.begin()) return;
+    auto cur = std::prev(it);
+    double end = cur->end;
+    if (end < 0) end = (it != subs_.end()) ? it->start : t + 1.0;  // PGS: vale ate o proximo evento
+    if (t > end || cur->blob.empty()) return;
+    id = cur->id;
+    blob = cur->blob;
+    // libera memoria de falas antigas (legendas embutidas)
+    if (subTracks_[subSel_].extPath.empty()) {
+        auto old = std::upper_bound(subs_.begin(), subs_.end(), t - 30.0, [](double v, const SubEvent& x) { return v < x.start; });
+        if (old - subs_.begin() > 4) subs_.erase(subs_.begin(), old - 2);
+    }
 }
