@@ -158,7 +158,7 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
 
     // Frame completo.
     const uint32_t id = h.frameId;
-    if (anyDelivered_ && id != lastDelivered_ + 1) requestIdr();  // houve perda irrecuperavel
+    if (anyDelivered_ && id != lastDelivered_ + 1) { loss_ = true; requestIdr(); }  // perda irrecuperavel
     std::vector<uint8_t> au(f.data.begin(), f.data.begin() + std::min<size_t>(f.bytes, f.data.size()));
     const bool key = f.key;
     lastDelivered_ = id;
@@ -169,6 +169,7 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         std::lock_guard<std::mutex> lk(qMx_);
         if (q_.size() >= 4) {  // decodificador atrasado: descarta e pede IDR
             q_.clear();
+            loss_ = true;
             requestIdr();
         }
         q_.emplace_back(std::move(au), key);

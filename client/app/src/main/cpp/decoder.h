@@ -23,4 +23,5 @@ private:
     AMediaCodec* codec_ = nullptr;
     std::thread th_;
     std::atomic<bool> run_{false};
+    bool needKey_ = true;
 };

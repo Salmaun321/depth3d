@@ -97,6 +97,12 @@ void Decoder::run() {
             if (csd.empty() || !key) { rx_->requestIdr(); continue; }
             if (!configure(csd.data(), csd.size())) continue;
         }
+        // Depois de uma perda, congela no ultimo frame bom ate chegar um IDR (evita blocos verdes).
+        if (rx_->takeLoss()) needKey_ = true;
+        if (needKey_) {
+            if (!key) { rx_->requestIdr(); drain(); continue; }
+            needKey_ = false;
+        }
         ssize_t ib = AMediaCodec_dequeueInputBuffer(codec_, 20000);
         if (ib >= 0) {
             size_t cap = 0;
@@ -107,6 +113,7 @@ void Decoder::run() {
             AMediaCodec_queueInputBuffer(codec_, ib, 0, n, pts, 0);
             pts += 16666;
         } else {
+            needKey_ = true;
             rx_->requestIdr();
         }
         drain();

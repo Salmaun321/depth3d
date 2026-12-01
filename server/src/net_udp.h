@@ -14,7 +14,7 @@
 class UdpServer {
 public:
     ~UdpServer() { stop(); }
-    bool start(uint16_t port, double paceMs);
+    bool start(uint16_t port, double linkMbps);
     void stop();
     bool hasClient() const { return hasClient_; }
     bool takeIdrRequest() { return idrReq_.exchange(false); }
@@ -36,5 +36,5 @@ private:
     std::mutex qMx_;
     std::condition_variable qCv_;
     std::thread recvTh_, sendTh_;
-    double paceMs_ = 6.0;
+    double linkMbps_ = 450.0;
 };

@@ -25,6 +25,7 @@ struct Config {
     int mbps = 180;
     bool tenBit = true;
     std::string engine = "depth.engine";
+    int linkMbps = 450;    // ritmo de envio dos pacotes (abaixo da capacidade real do Wi-Fi)
     float maxDisp = 60.f;  // paralaxe maxima em pixels (por olho de 3840 px)
     float conv = 0.35f;    // profundidade que fica "no plano da tela" (0 = longe, 1 = perto)
     float alpha = 0.35f;   // suavizacao temporal (menor = mais estavel, maior = mais responsivo)
@@ -45,6 +46,7 @@ static Config parseArgs(int argc, char** argv) {
         else if (a == "--conv") c.conv = (float)atof(next());
         else if (a == "--smooth") c.alpha = (float)atof(next());
         else if (a == "--swap") c.swapEyes = true;
+        else if (a == "--link") c.linkMbps = atoi(next());
     }
     return c;
 }
@@ -148,7 +150,7 @@ int main(int argc, char** argv) {
     if (!enc.init(cuCtx, OW, H, c.fps, c.mbps, c.tenBit, (CUdeviceptr)sbs, pitch)) return 1;
 
     UdpServer net;
-    if (!net.start(proto::kPort, 1000.0 / c.fps * 0.6)) return 1;
+    if (!net.start(proto::kPort, (double)c.linkMbps)) return 1;
 
     using clk = std::chrono::steady_clock;
     const auto period = std::chrono::nanoseconds(1000000000LL / c.fps);

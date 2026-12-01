@@ -17,6 +17,7 @@ public:
     void stop();
     bool pop(std::vector<uint8_t>& au, bool& key, int timeoutMs);
     void requestIdr();
+    bool takeLoss() { return loss_.exchange(false); }
 
 private:
     struct Pending {
@@ -46,4 +47,5 @@ private:
     std::mutex qMx_;
     std::condition_variable qCv_;
     std::atomic<int64_t> lastIdrMs_{0};
+    std::atomic<bool> loss_{false};
 };

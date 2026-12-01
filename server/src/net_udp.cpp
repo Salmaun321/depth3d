@@ -11,8 +11,8 @@
 
 using namespace proto;
 
-bool UdpServer::start(uint16_t port, double paceMs) {
-    paceMs_ = paceMs;
+bool UdpServer::start(uint16_t port, double linkMbps) {
+    linkMbps_ = linkMbps;
     sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock_ == INVALID_SOCKET) return false;
 
@@ -126,7 +126,9 @@ void UdpServer::sendFrame(const Item& it) {
     LARGE_INTEGER freq, t0, t;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
-    const double perPktMs = paceMs_ / total;
+    // ritmo constante: cada pacote leva o tempo que ele ocupa num link de linkMbps_
+    const double perPktMs = (sizeof(Header) + P) * 8.0 / (linkMbps_ * 1000.0);
+    (void)total;
     int sent = 0;
     auto pace = [&] {
         ++sent;
