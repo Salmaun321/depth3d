@@ -1,6 +1,9 @@
 #include "net_udp.h"
 #include "protocol.h"
 #include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #include <immintrin.h>
 #include <algorithm>
 #include <cstdio>

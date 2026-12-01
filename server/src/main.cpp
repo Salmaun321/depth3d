@@ -1,6 +1,7 @@
 // Depth3D Server: captura a tela, converte 2D->3D com IA e envia Full SBS 7680x2160 ao Pico 4.
 #include <winsock2.h>
 #include <windows.h>
+#include <timeapi.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_d3d11_interop.h>
