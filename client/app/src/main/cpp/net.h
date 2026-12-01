@@ -65,8 +65,8 @@ private:
     std::atomic<int> streamW_{0}, streamH_{0};
     std::atomic<bool> mono_{false};
     AudioPlayer audio_;
-    void onAmbient(const Header& h, const uint8_t* payload);
-    void onList(const Header& h, const uint8_t* payload);
+    void onAmbient(const proto::Header& h, const uint8_t* payload);
+    void onList(const proto::Header& h, const uint8_t* payload);
     std::mutex infoMx_;
     Status status_;
     uint32_t ambSeq_ = 0, ambMask_ = 0;
