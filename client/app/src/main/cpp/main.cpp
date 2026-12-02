@@ -54,6 +54,7 @@ struct Settings {
     float gamma = 1.f;      // 0.6 .. 1.6 (> 1 clareia os meios-tons)
     int hud = 0;            // sobreposicao de estatisticas
     float boost = 0.5f;     // intensidade da "luz de contraste" (fundo modo contraste): 0 .. 1
+    float cmpColor = 0.5f;  // intensidade da cor oposta na luz de contraste: 0 .. 1
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -116,7 +117,7 @@ struct App {
     std::vector<XrSwapchainImageOpenGLESKHR> bgImages;
     GLuint bgFbo = 0;
     int bgRendered = -1;
-    float cmpTarget[3] = {0, 0, 0}, cmpCur[3] = {0, 0, 0}, cmpShown[3] = {-1, -1, -1};
+    float cmpDark = 0.f, cmpChroma[3] = {0, 0, 0}, cmpCur[3] = {0, 0, 0}, cmpShown[3] = {-1, -1, -1};
     double cmpTime = 0;
 
     // Swapchains auxiliares (ambiente, barra de andamento, navegador)
@@ -672,11 +673,13 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
-                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost);
+    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
+                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor);
     if (n < 10) t.hud = 0;
     if (n < 11) t.boost = 0.5f;
+    if (n < 12) t.cmpColor = 0.5f;
     t.boost = clampf(t.boost, 0.f, 1.f);
+    t.cmpColor = clampf(t.cmpColor, 0.f, 1.f);
     if (n == 8) t.aa = t.aa <= 0.f ? 0.f : (t.aa < 1.5f ? 0.5f : 1.f);  // formato antigo (0/1/2)
     if (n < 8) t.aa = 0.5f;
     if (n < 9) t.gamma = 1.f;
@@ -692,8 +695,8 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost);
+    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor);
     fclose(f);
 }
 
@@ -1042,7 +1045,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         return m;
     };
     const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 6); b.dirty = true; }
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 7); b.dirty = true; }
     const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
     const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
     bool changed = false;
@@ -1053,10 +1056,11 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         else if (b.picSel == 3) s.set.gamma = clampf(s.set.gamma + h * 0.02f, 0.6f, 1.6f);
         else if (b.picSel == 4) s.set.aa = clampf(s.set.aa + h * 0.05f, 0.f, 1.f);
         else if (b.picSel == 5) s.set.boost = clampf(s.set.boost + h * 0.05f, 0.f, 1.f);
-        changed = b.picSel <= 5;
+        else if (b.picSel == 6) s.set.cmpColor = clampf(s.set.cmpColor + h * 0.05f, 0.f, 1.f);
+        changed = b.picSel <= 6;
     }
-    if (aEdge && b.picSel == 6) {
-        s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f; s.set.boost = 0.5f;
+    if (aEdge && b.picSel == 7) {
+        s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f; s.set.boost = 0.5f; s.set.cmpColor = 0.5f;
         changed = true;
     }
     if (changed) { s.picDirty = true; b.dirty = true; saveSettings(s); }
@@ -1154,28 +1158,32 @@ static void renderBrowser(App& s) {
     ui.rect(0, 0, W, 90, 0x23262EFF);
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
-        const char* names[6] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
-                                bgContrast(s.set.bg) ? "Luz de contraste" : "Luz de contraste (fundo: botão A)"};
-        const float vals[6] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa, s.set.boost};
-        const float defs[6] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f};
-        for (int i = 0; i < 7; ++i) {
-            const float y = 112 + i * 116;
-            if (i == b.picSel) ui.rect(20, y - 16, W - 40, i < 6 ? 106 : 80, 0x3D6DE0FF);
-            if (i == 6) { ui.text(60, y + 38, "Restaurar padrão (A)", 36, 0xFFFFFFFF); continue; }
-            ui.text(60, y + 34, names[i], 36, 0xFFFFFFFF);
+        const bool cmpOn = bgContrast(s.set.bg);
+        const char* names[7] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
+                                cmpOn ? "Luz de contraste" : "Luz de contraste (fundo: botão A)",
+                                cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)"};
+        const float vals[7] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa,
+                               s.set.boost, s.set.cmpColor};
+        const float defs[7] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.5f};
+        for (int i = 0; i < 8; ++i) {
+            float y = 112 + i * 100;
+            if (i == b.picSel) ui.rect(20, y - 14, W - 40, i < 7 ? 92 : 76, 0x3D6DE0FF);
+            if (i == 7) { ui.text(60, y + 36, "Restaurar padrão (A)", 34, 0xFFFFFFFF); continue; }
+            y -= 6;
+            ui.text(60, y + 34, names[i], 34, 0xFFFFFFFF);
             char val[24];
             if (i == 3) snprintf(val, sizeof(val), "%.2f", s.set.gamma);
-            else if (i == 5) snprintf(val, sizeof(val), "%d%%", (int)lrintf(s.set.boost * 100.f));
+            else if (i == 5 || i == 6) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
             else if (i == 4) {
                 if (s.set.aa < 0.01f) snprintf(val, sizeof(val), "Desligado");
                 else snprintf(val, sizeof(val), "%d%%", (int)lrintf(s.set.aa * 100.f));
             } else snprintf(val, sizeof(val), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
             const float pw = ui.textWidth(val, 34);
-            ui.text(W - 60 - pw, y + 34, val, 34, 0xFFFFFFFF);
+            ui.text(W - 60 - pw, y + 34, val, 32, 0xFFFFFFFF);
             const float x0 = 60, tw = W - 120;
-            ui.rect(x0, y + 62, tw, 10, 0xFFFFFF40);
-            ui.rect(x0 + tw * defs[i] - 2, y + 54, 4, 26, 0xFFFFFF80);
-            ui.rect(x0 + tw * vals[i] - 9, y + 50, 18, 34, 0xFFFFFFFF);
+            ui.rect(x0, y + 58, tw, 8, 0xFFFFFF40);
+            ui.rect(x0 + tw * defs[i] - 2, y + 51, 4, 22, 0xFFFFFF80);
+            ui.rect(x0 + tw * vals[i] - 8, y + 48, 16, 28, 0xFFFFFFFF);
         }
         ui.rect(0, H - 70, W, 70, 0x23262EFF);
         ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  B volta", 28, 0xAEB4C0FF, W - 80);
@@ -1341,11 +1349,20 @@ static void contrastTarget(App& s, const std::vector<uint8_t>& rgb) {
     // 1 com preto real na imagem, 0 quando o ponto mais escuro ja e cinza claro
     float t = clampf(minY / 0.35f, 0.f, 1.f);
     const float dark = 1.f - t * t * (3.f - 2.f * t);
-    const float level = 0.30f * dark;  // brilho maximo da luz (antes da intensidade do usuario)
+    s.cmpDark = dark;
+    for (int i = 0; i < 3; ++i) s.cmpChroma[i] = avg[i] - yAvg;  // cor propria da imagem (sem o brilho)
+}
+
+// Cor final da luz de contraste com os sliders: Luz (brilho) e Cor (forca da cor oposta).
+static void contrastColor(const App& s, float out[3]) {
+    auto lum = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+    // curvas quadraticas: 50% fica igual a versao anterior, 100% vai bem alem
+    const float level = 0.65f * s.set.boost * s.set.boost * s.cmpDark;  // 100%: cinza ~0,65 (antes 0,30)
+    const float gain = 12.f * s.set.cmpColor * s.set.cmpColor;          // 100%: 12x a cor da imagem invertida (antes 3x)
     float comp[3];
-    for (int i = 0; i < 3; ++i) comp[i] = clampf(1.f - (avg[i] - yAvg) * 3.f, 0.2f, 1.8f);  // cor oposta
-    const float cy = std::max(0.05f, lum(comp[0], comp[1], comp[2]));
-    for (int i = 0; i < 3; ++i) s.cmpTarget[i] = clampf(comp[i] / cy * level, 0.f, 1.f);
+    for (int i = 0; i < 3; ++i) comp[i] = clampf(1.f - s.cmpChroma[i] * gain, 0.f, 3.f);
+    const float cy = std::max(0.05f, lum(comp));
+    for (int i = 0; i < 3; ++i) out[i] = clampf(comp[i] / cy * level, 0.f, 1.f);
 }
 
 static void updateAmbient(App& s, float angle) {
@@ -1382,7 +1399,7 @@ static void updateAmbient(App& s, float angle) {
     glUniform1i(s.locAmbLin, s.srgbSwapchain ? 1 : 0);
     for (int i = 0; i < 3; ++i) s.cmpAmbShown[i] = withCmp ? s.cmpCur[i] : 0.f;
     glUniform3f(s.locAmbCmp, s.cmpAmbShown[0], s.cmpAmbShown[1], s.cmpAmbShown[2]);
-    glUniform1f(s.locAmbDesat, withCmp ? 0.6f * s.set.boost : 0.f);
+    glUniform1f(s.locAmbDesat, withCmp ? std::min(1.f, 1.2f * s.set.cmpColor * s.set.cmpColor) : 0.f);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glBindVertexArray(s.vao);
@@ -1468,9 +1485,10 @@ static void renderBackground(App& s) {
         const float dt = s.cmpTime > 0 ? (float)std::min(0.2, now - s.cmpTime) : 1.f;
         s.cmpTime = now;
         const float a = 1.f - expf(-dt / 0.4f);
-        float diff = 0.f;
+        float diff = 0.f, tg[3] = {0, 0, 0};
+        if (s.ambValid) contrastColor(s, tg);
         for (int i = 0; i < 3; ++i) {
-            const float tgt = s.ambValid ? s.cmpTarget[i] * s.set.boost : 0.f;
+            const float tgt = tg[i];
             s.cmpCur[i] += (tgt - s.cmpCur[i]) * a;
             cmp[i] = s.cmpCur[i];
             diff = std::max(diff, fabsf(cmp[i] - s.cmpShown[i]));
