@@ -1122,7 +1122,8 @@ static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
     const int h = rep(rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0), b.picRepeatDir, b.picRepeatT);
     auto& c = s.cfg;
     bool changed = false;
-    const bool flip = aEdge || h != 0;
+    // chaves: A ou um toque para o lado (segurar o analogico nao fica alternando)
+    const bool flip = aEdge || (h != 0 && b.picRepeatT > 0.3f);
     switch (b.s3dSel) {
         case 0: if (h) { c.disp = clampf(c.disp + h * 5.f, 0.f, 150.f); changed = true; } break;
         case 1: if (h) { c.conv = clampf(c.conv + h * 0.02f, 0.f, 1.f); changed = true; } break;
