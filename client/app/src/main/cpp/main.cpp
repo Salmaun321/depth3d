@@ -67,7 +67,10 @@ static const float kBgColors[][3] = {
 constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
 constexpr int kBgAmbient = kNumBg;       // botao A: extensao ambiente das bordas
 constexpr int kBgContrast = kNumBg + 1;  // botao A: luz de contraste (compensa o preto do display)
-constexpr int kNumBgStates = kNumBg + 2;
+constexpr int kBgAmbCmp = kNumBg + 2;    // botao A: extensao ambiente + luz de contraste
+constexpr int kNumBgStates = kNumBg + 3;
+static inline bool bgAmbient(int bg) { return bg == kBgAmbient || bg == kBgAmbCmp; }
+static inline bool bgContrast(int bg) { return bg == kBgContrast || bg == kBgAmbCmp; }
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
 
 constexpr int kW = proto::kMaxW, kH = proto::kMaxH;  // tamanho maximo do swapchain
@@ -132,7 +135,8 @@ struct App {
     bool subVisible = false, subDirty = false;
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
-    GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1;
+    GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1, locAmbCmp = -1, locAmbDesat = -1;
+    float cmpAmbShown[3] = {-1, -1, -1};
     GLint locVidUvMax = -1, locVidGamma = -1;
     GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1;
     float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
@@ -300,6 +304,8 @@ static bool initGl(App& s) {
         uniform vec2 uE;        // tamanho da camada ambiente em "telas"
         uniform float uAspect;  // largura/altura da tela
         uniform bool uLin;
+        uniform vec3 uCmp;      // luz de contraste (sRGB), 0 = desligada
+        uniform float uDesat;   // quanto tirar da cor propria da imagem na extensao
         in vec2 vUv;
         out vec4 o;
         void main() {
@@ -313,6 +319,10 @@ static bool initGl(App& s) {
                 for (int i = -2; i <= 2; ++i)
                     c += texture(uAmb, clamp(q + vec2(float(i), float(j)) * r * 0.5, 0.0, 1.0)).rgb;
             c /= 25.0;
+            // Ambiente + contraste: mantem as formas/variacoes da borda, mas tira parte da cor
+            // da propria imagem e soma a luz de cor oposta (mais forte quanto mais escura a cena).
+            float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            c = clamp(mix(c, vec3(y), uDesat) + uCmp, 0.0, 1.0);
             if (uLin) c = pow(c, vec3(2.2));
             float a = exp(-d * 1.4) * 0.85;                    // some aos poucos na periferia
             o = vec4(c * a, a);
@@ -327,6 +337,8 @@ static bool initGl(App& s) {
     s.locAmbLin = glGetUniformLocation(s.ambProg, "uLin");
     s.locAmbScale = glGetUniformLocation(s.ambProg, "uScale");
     s.locAmbFlip = glGetUniformLocation(s.ambProg, "uFlip");
+    s.locAmbCmp = glGetUniformLocation(s.ambProg, "uCmp");
+    s.locAmbDesat = glGetUniformLocation(s.ambProg, "uDesat");
     glGenTextures(1, &s.ambTex);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -637,7 +649,7 @@ static void renderToSwapchain(App& s) {
     glUniform2f(s.locScale, s.scaleU, s.scaleV);
     glUniform4f(s.locVidRect, s.contentRect[0], s.contentRect[1], s.contentRect[2], s.contentRect[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
-    glUniform1i(s.locVidAmb, (s.set.bg == kBgAmbient && s.ambValid) ? 1 : 0);
+    glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
     glUniform1f(s.locVidGamma, s.set.gamma);
     glUniform1f(s.locVidK, (float)srcEyeW / std::max(1, ow));
@@ -1143,7 +1155,7 @@ static void renderBrowser(App& s) {
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
         const char* names[6] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
-                                s.set.bg == kBgContrast ? "Luz de contraste" : "Luz de contraste (fundo: botão A)"};
+                                bgContrast(s.set.bg) ? "Luz de contraste" : "Luz de contraste (fundo: botão A)"};
         const float vals[6] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa, s.set.boost};
         const float defs[6] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f};
         for (int i = 0; i < 7; ++i) {
@@ -1350,7 +1362,11 @@ static void updateAmbient(App& s, float angle) {
     }
     const float ex = angle > 0.01f ? std::min(3.f, 6.0f / angle) : 3.f;  // cilindro: no maximo ~340 graus
     if (ex != s.ambEx) { s.ambEx = ex; s.ambDirty = true; }
-    if (s.set.bg != kBgAmbient || !s.ambValid || (!s.ambDirty && s.ambRendered)) return;
+    if (!bgAmbient(s.set.bg) || !s.ambValid) return;
+    const bool withCmp = s.set.bg == kBgAmbCmp;
+    float cmpDiff = 0.f;
+    for (int i = 0; i < 3; ++i) cmpDiff = std::max(cmpDiff, fabsf((withCmp ? s.cmpCur[i] : 0.f) - s.cmpAmbShown[i]));
+    if (!s.ambDirty && s.ambRendered && cmpDiff < 0.002f) return;
     GLuint fbo = acquireSc(s.ambSc);
     if (!fbo) return;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -1364,6 +1380,9 @@ static void updateAmbient(App& s, float angle) {
     const int eyeW = s.dec->mono() ? s.vidW : s.vidW / 2;
     glUniform1f(s.locAmbAspect, eyeW / (float)std::max(1, s.vidH));
     glUniform1i(s.locAmbLin, s.srgbSwapchain ? 1 : 0);
+    for (int i = 0; i < 3; ++i) s.cmpAmbShown[i] = withCmp ? s.cmpCur[i] : 0.f;
+    glUniform3f(s.locAmbCmp, s.cmpAmbShown[0], s.cmpAmbShown[1], s.cmpAmbShown[2]);
+    glUniform1f(s.locAmbDesat, withCmp ? 0.6f * s.set.boost : 0.f);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glBindVertexArray(s.vao);
@@ -1426,7 +1445,8 @@ static void handleInput(App& s, float dt) {
         s.settingsDirty = true;
         s.ambRendered = false;
         s.br.dirty = true;
-        LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : (s.set.bg == kBgContrast ? "luz de contraste" : "cor"));
+        LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : s.set.bg == kBgContrast ? "luz de contraste"
+                         : s.set.bg == kBgAmbCmp ? "ambiente + contraste" : "cor");
     }
     if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
@@ -1442,7 +1462,7 @@ static void handleInput(App& s, float dt) {
 
 static void renderBackground(App& s) {
     float cmp[3] = {0, 0, 0};
-    if (s.set.bg == kBgContrast) {
+    if (bgContrast(s.set.bg)) {
         // transicao suave (~0,4 s) para cortes de cena nao piscarem o fundo
         const double now = nowS();
         const float dt = s.cmpTime > 0 ? (float)std::min(0.2, now - s.cmpTime) : 1.f;
@@ -1470,7 +1490,7 @@ static void renderBackground(App& s) {
     glBindFramebuffer(GL_FRAMEBUFFER, s.bgFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.bgImages[idx].image, 0);
     glViewport(0, 0, 128, 64);
-    const float* c = s.set.bg == kBgContrast ? cmp : kBgColors[s.set.bg >= kNumBg ? 0 : s.set.bg];
+    const float* c = bgContrast(s.set.bg) ? cmp : kBgColors[s.set.bg >= kNumBg ? 0 : s.set.bg];
     auto lin = [&](float v) { return s.srgbSwapchain ? powf(v, 2.2f) : v; };
     glClearColor(lin(c[0]), lin(c[1]), lin(c[2]), 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -1544,7 +1564,7 @@ static void renderFrame(App& s) {
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
 
             // Extensao ambiente: camada grande atras da tela, 0,4 m mais longe.
-            if (s.set.bg == kBgAmbient && s.ambValid && s.ambRendered) {
+            if (bgAmbient(s.set.bg) && s.ambValid && s.ambRendered) {
                 XrSwapchainSubImage asub{};
                 asub.swapchain = s.ambSc.sc;
                 asub.imageRect = {{0, 0}, {s.ambSc.w, s.ambSc.h}};
