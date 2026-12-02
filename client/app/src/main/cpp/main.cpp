@@ -973,6 +973,8 @@ static void loadSettings(App& s) {
     if (n < 9) t.gamma = 1.f;
     t.aa = clampf(t.aa, 0.f, 1.f);
     t.gamma = clampf(t.gamma, 0.6f, 1.6f);
+    if (n >= 4 && t.bg == 10) t.bg = kBgGlobe;     // valores salvos pela versao anterior (7 cores fixas)
+    if (n >= 4 && t.bg == 11) t.bg = kBgGlobeCmp;
     if (n >= 4 && !bgAllowed(t.bg)) t.bg = 0;
     if (n >= 4) {
         if (n < 7) { t.bright = 0.f; t.contrast = 1.f; t.sat = 1.f; }
