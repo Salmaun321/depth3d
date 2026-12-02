@@ -186,6 +186,7 @@ struct App {
     AImage* curImage = nullptr;
     EGLImageKHR curEglImage = EGL_NO_IMAGE_KHR;
 };
+static void effRect(const App& s, float r[4]);
 
 // ---------------------------------------------------------------- EGL / GL
 
@@ -685,7 +686,6 @@ static void renderToSwapchain(App& s) {
 }
 
 static float clampf(float v, float a, float b);
-static void effRect(const App& s, float r[4]);
 static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
