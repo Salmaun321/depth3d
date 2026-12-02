@@ -18,6 +18,8 @@ public:
     // Converte o frame mais recente e entrega texturas CUDA. Chame release() depois de usar.
     bool acquire(cudaStream_t s, cudaTextureObject_t& color, cudaTextureObject_t& depth);
     void release(cudaStream_t s);
+    // Texto explicando por que nao ha jogo conectado (para o console).
+    const char* reason();
     int width() const { return w_; }
     int height() const { return h_; }
 

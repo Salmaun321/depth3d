@@ -81,25 +81,40 @@ static bool ensureCopies(effect_runtime* rt, device* dev, const resource_desc& c
     return true;
 }
 
+// Registra no ReShade.log o motivo de nao enviar frames (uma vez por motivo).
+static void why(int code, const char* msg) {
+    static int last = -1;
+    if (code == last) return;
+    last = code;
+    reshade::log::message(code == 0 ? reshade::log::level::info : reshade::log::level::warning, msg);
+    if (g_sh) g_sh->reserved[0] = (uint32_t)code;  // o servidor tambem mostra
+}
+
 static void onFinishEffects(effect_runtime* rt, command_list* cmd, resource_view, resource_view) {
-    if (!g_sh) return;
+    if (!g_sh) { why(1, "Depth3D: memoria compartilhada indisponivel."); return; }
     device* dev = rt->get_device();
     const resource bb = rt->get_current_back_buffer();
     const resource_desc cd = dev->get_resource_desc(bb);
-    if (cd.texture.samples > 1) return;
+    if (cd.texture.samples > 1) { why(2, "Depth3D: back buffer com MSAA nao suportado."); return; }
 
     // depth do jogo ja copiado pelo efeito Depth3D.fx para uma textura R32F (formato que pode ser compartilhado
     // entre DirectX 12 e 11, ao contrario dos formatos de depth/stencil dos jogos)
     const effect_texture_variable var = rt->find_texture_variable("Depth3D.fx", "Depth3D_Out");
-    if (!var.handle) return;
+    if (!var.handle) {
+        why(3, "Depth3D: textura Depth3D_Out nao encontrada. Use o Depth3D.fx novo (pasta reshade do pacote) e "
+               "ligue a tecnica Depth3D. Se 'Carregar apenas efeitos ligados' estiver ativo, a tecnica precisa estar ligada.");
+        g_sh->reserved[1] = g_sh->reserved[1] + 1;
+        return;
+    }
     resource_view srv{};
     rt->get_texture_binding(var, &srv, nullptr);
-    if (!srv.handle) return;
+    if (!srv.handle) { why(4, "Depth3D: Depth3D_Out ainda sem dados (tecnica Depth3D desligada?)."); return; }
     const resource depth = dev->get_resource_from_view(srv);
-    if (!depth.handle) return;
+    if (!depth.handle) { why(5, "Depth3D: recurso de Depth3D_Out invalido."); return; }
     const resource_desc dd = dev->get_resource_desc(depth);
-    if (dd.texture.samples > 1) return;
-    if (!ensureCopies(rt, dev, cd, dd)) return;
+    if (dd.texture.samples > 1) { why(2, "Depth3D: textura com MSAA nao suportada."); return; }
+    if (!ensureCopies(rt, dev, cd, dd)) { why(6, "Depth3D: falha ao criar as texturas compartilhadas."); return; }
+    why(0, "Depth3D: enviando imagem e depth ao streamer.");
 
     const uint32_t slot = (g.frame + 1) % gameshare::kSlots;
     cmd->barrier(g.color[slot], resource_usage::general, resource_usage::copy_dest);
@@ -130,7 +145,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
                                        DEPTH3D_SHARE_NAME);
             if (g_map) {
                 g_sh = (gameshare::Header*)MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(gameshare::Header));
-                if (g_sh) memset(g_sh, 0, sizeof(*g_sh));
+                if (g_sh) {
+                    memset(g_sh, 0, sizeof(*g_sh));
+                    g_sh->version = gameshare::kVersion;
+                    g_sh->pid = GetCurrentProcessId();
+                    g_sh->reserved[0] = 100;  // carregado, aguardando o primeiro frame
+                }
             }
             reshade::register_event<reshade::addon_event::reshade_finish_effects>(onFinishEffects);
             reshade::register_event<reshade::addon_event::destroy_effect_runtime>(onDestroyRuntime);

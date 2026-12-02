@@ -141,6 +141,19 @@ bool GameSource::openTextures() {
     return true;
 }
 
+const char* GameSource::reason() {
+    if (!sh_) return "o add-on Depth3D nao esta carregado em nenhum jogo (confira a aba Add-ons do ReShade).";
+    switch (sh_->reserved[0]) {
+        case 100: return "add-on carregado, aguardando o primeiro frame do ReShade.";
+        case 3: return "o add-on nao encontra a textura Depth3D_Out: copie o Depth3D.fx novo e ligue a tecnica Depth3D.";
+        case 4: return "a tecnica Depth3D parece desligada no ReShade.";
+        case 2: return "o jogo usa MSAA no back buffer/depth (nao suportado).";
+        case 6: return "o add-on nao conseguiu criar as texturas compartilhadas (veja o ReShade.log).";
+        case 0: return sh_->frame < 3 ? "iniciando..." : "o jogo parou de enviar frames (pausado/minimizado?).";
+        default: return "estado desconhecido (veja o ReShade.log).";
+    }
+}
+
 bool GameSource::available() {
     if (!sh_) {
         map_ = OpenFileMappingA(FILE_MAP_READ, FALSE, DEPTH3D_SHARE_NAME);
@@ -148,7 +161,8 @@ bool GameSource::available() {
         sh_ = (const gameshare::Header*)MapViewOfFile(map_, FILE_MAP_READ, 0, 0, sizeof(gameshare::Header));
         if (!sh_) { CloseHandle(map_); map_ = nullptr; return false; }
     }
-    if (sh_->magic != gameshare::kMagic || sh_->version != gameshare::kVersion || sh_->frame < 3) {
+    if (sh_->version != gameshare::kVersion) return false;
+    if (sh_->magic != gameshare::kMagic || sh_->frame < 3) {
         if (open_) closeTextures();
         return false;
     }

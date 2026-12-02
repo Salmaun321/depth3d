@@ -623,7 +623,7 @@ int main() {
                     if (!live) printf("Jogo: sem frames do add-on; usando a captura da area de trabalho (IA).\n");
                 }
                 if (!live && clk::now() - lastGameMsg > std::chrono::seconds(10)) {
-                    printf("Jogo: aguardando um jogo com o add-on Depth3D e o efeito Depth3D.fx ligado...\n");
+                    printf("Jogo: sem conexao - %s\n", gameOk ? game.reason() : "falha ao iniciar o modo jogo.");
                     lastGameMsg = clk::now();
                 }
                 if (live) {
