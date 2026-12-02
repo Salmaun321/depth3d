@@ -747,7 +747,8 @@ static void aaTarget(App& s, int& ow, int& oh) {
     const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
     const int need = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f));  // pixels do display que a tela ocupa
     int w = eyeW;
-    if (s.set.sharp > 0.01f && need > eyeW + eyeW / 10) {
+    // so para streams abaixo de 5120x1440 (olho com menos de 1440 linhas): em 5120x1440 e acima nao vale o custo
+    if (s.set.sharp > 0.01f && g.dh < 1440.f && need > eyeW + eyeW / 10) {
         // Upscaling (so com a Nitidez ligada): o stream tem bem menos pixels que o display mostra -> amplia aqui
         // com bicubico (Catmull-Rom), mais nitido que o bilinear do compositor, e a nitidez atua no tamanho final.
         // Limitado a 1,5x para nao pesar na GPU do Pico.
