@@ -56,6 +56,7 @@ struct Settings {
     float boost = 0.5f;     // intensidade da "luz de contraste" (fundo modo contraste): 0 .. 1
     float cmpColor = 0.5f;  // intensidade da cor oposta na luz de contraste: 0 .. 1
     float barCrop = 0.f;    // barras pretas gravadas na imagem: fracao da altura cortada em cima e embaixo (0 .. 0.25)
+    float sharp = 0.25f;    // nitidez (sharpening adaptativo): 0 = desligado .. 1 = maximo
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -148,6 +149,9 @@ struct App {
     std::vector<uint8_t> ambRgb;
     GLint locVidUvMax = -1, locVidGamma = -1;
     GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1;
+    GLuint sharpProg = 0, midTex = 0, midFbo = 0;
+    int midW = 0, midH = 0;
+    GLint locShSharp = -1, locShEyeW = -1, locShMono = -1, locShLin = -1, locShSize = -1;
     float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
     int outEyeW = 0, outH = 0;            // tamanho real renderizado (pre-filtrado) por olho
     bool picDirty = false;
@@ -260,8 +264,33 @@ static bool initGl(App& s) {
         uniform bool uFlip;
         uniform vec2 uScale;
         uniform vec2 uUvMax;  // area valida da textura (recorte)
+        // Catmull-Rom com 9 leituras bilineares (ampliacao mais nitida que o bilinear)
+        vec3 bicubic(vec2 uv, vec2 lo, vec2 hi) {
+            vec2 sp = uv / uTexel;
+            vec2 t1 = floor(sp - 0.5) + 0.5;
+            vec2 f = sp - t1;
+            vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+            vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+            vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+            vec2 w3 = f * f * (-0.5 + 0.5 * f);
+            vec2 w12 = w1 + w2;
+            vec2 p0 = clamp((t1 - 1.0) * uTexel, lo, hi);
+            vec2 p3 = clamp((t1 + 2.0) * uTexel, lo, hi);
+            vec2 p12 = clamp((t1 + w2 / w12) * uTexel, lo, hi);
+            vec3 r = vec3(0.0);
+            r += texture(uTex, vec2(p0.x, p0.y)).rgb * w0.x * w0.y;
+            r += texture(uTex, vec2(p12.x, p0.y)).rgb * w12.x * w0.y;
+            r += texture(uTex, vec2(p3.x, p0.y)).rgb * w3.x * w0.y;
+            r += texture(uTex, vec2(p0.x, p12.y)).rgb * w0.x * w12.y;
+            r += texture(uTex, vec2(p12.x, p12.y)).rgb * w12.x * w12.y;
+            r += texture(uTex, vec2(p3.x, p12.y)).rgb * w3.x * w12.y;
+            r += texture(uTex, vec2(p0.x, p3.y)).rgb * w0.x * w3.y;
+            r += texture(uTex, vec2(p12.x, p3.y)).rgb * w12.x * w3.y;
+            r += texture(uTex, vec2(p3.x, p3.y)).rgb * w3.x * w3.y;
+            return max(r, vec3(0.0));
+        }
         vec3 fetchAA(vec2 uv, float eye) {
-            if (uK <= 1.01) return texture(uTex, uv).rgb;
+            if (uK > 0.99 && uK <= 1.01) return texture(uTex, uv).rgb;
             // limita as amostras ao olho atual (nao mistura esquerdo/direito)
             vec2 lo, hi;
             if (uOu) {
@@ -272,6 +301,7 @@ static bool initGl(App& s) {
                 lo = vec2(uSbs ? eye * 0.5 * uUvMax.x : 0.0, 0.0) + uTexel * 0.5;
                 hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
             }
+            if (uK < 0.99) return bicubic(uv, lo, hi);
             vec3 acc = vec3(0.0);
             float ws = 0.0;
             for (int j = 0; j < 4; ++j)
@@ -327,6 +357,47 @@ static bool initGl(App& s) {
     s.locVidTexel = glGetUniformLocation(s.program, "uTexel");
     s.locVidEyeClamp = glGetUniformLocation(s.program, "uSbs");
     s.locVidOu = glGetUniformLocation(s.program, "uOu");
+
+    // Nitidez adaptativa (no estilo do AMD CAS): realca detalhes de baixo contraste e quase nao mexe
+    // em bordas que ja sao fortes (sem halos). Segunda passada, no tamanho final, por olho.
+    const char* sfs = R"(#version 320 es
+        precision highp float;
+        uniform sampler2D uMid;
+        uniform float uSharp;
+        uniform int uEyeW;
+        uniform bool uMono;
+        uniform bool uLin;
+        uniform ivec2 uSize;
+        out vec4 o;
+        vec3 srgbToLinear(vec3 c) {
+            return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+        }
+        void main() {
+            ivec2 p = ivec2(gl_FragCoord.xy);
+            int x0 = (uMono || p.x < uEyeW) ? 0 : uEyeW;
+            int x1 = (uMono || p.x >= uEyeW) ? uSize.x - 1 : uEyeW - 1;
+            vec4 ce = texelFetch(uMid, p, 0);
+            vec3 e = ce.rgb;
+            vec3 b = texelFetch(uMid, ivec2(p.x, min(p.y + 1, uSize.y - 1)), 0).rgb;
+            vec3 h = texelFetch(uMid, ivec2(p.x, max(p.y - 1, 0)), 0).rgb;
+            vec3 d = texelFetch(uMid, ivec2(max(p.x - 1, x0), p.y), 0).rgb;
+            vec3 f = texelFetch(uMid, ivec2(min(p.x + 1, x1), p.y), 0).rgb;
+            vec3 mn = min(min(min(d, e), min(f, b)), h);
+            vec3 mx = max(max(max(d, e), max(f, b)), h);
+            vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+            vec3 w = amp * (-1.0 / mix(8.0, 4.0, uSharp));
+            vec3 c = clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+            o = vec4(uLin ? srgbToLinear(c) : c, ce.a);
+        })";
+    s.sharpProg = glCreateProgram();
+    glAttachShader(s.sharpProg, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(s.sharpProg, compile(GL_FRAGMENT_SHADER, sfs));
+    glLinkProgram(s.sharpProg);
+    s.locShSharp = glGetUniformLocation(s.sharpProg, "uSharp");
+    s.locShEyeW = glGetUniformLocation(s.sharpProg, "uEyeW");
+    s.locShMono = glGetUniformLocation(s.sharpProg, "uMono");
+    s.locShLin = glGetUniformLocation(s.sharpProg, "uLin");
+    s.locShSize = glGetUniformLocation(s.sharpProg, "uSize");
     s.locVidUvMax = glGetUniformLocation(s.program, "uUvMax");
 
     // Shader da extensao ambiente: estica e desfoca as cores das bordas para fora do conteudo.
@@ -672,11 +743,19 @@ static void aaTarget(App& s, int& ow, int& oh) {
     const int eyeW = std::min(maxW, (int)g.dw) & ~1;
     ow = eyeW;
     oh = std::min(kH, (int)lrintf(eyeW / g.aspect())) & ~1;
-    if (s.set.aa < 0.01f || eyeW <= 0) return;
-    const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
+    if (eyeW <= 0) return;
     const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
-    int w = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f) * factor);
-    w = std::min(eyeW, std::max(640, w)) & ~1;
+    const int need = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f));  // pixels do display que a tela ocupa
+    int w = eyeW;
+    if (need > eyeW) {
+        // Upscaling: o stream tem menos pixels que o display mostra -> amplia aqui com bicubico (Catmull-Rom),
+        // mais nitido que o bilinear do compositor, e a nitidez atua ja no tamanho final.
+        w = std::min(maxW, need);
+    } else if (s.set.aa >= 0.01f) {
+        const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
+        w = std::min(eyeW, std::max(640, (int)(need * factor)));
+    }
+    w &= ~1;
     ow = w;
     oh = std::min(kH, std::max(2, (int)lrintf((float)w / g.aspect()))) & ~1;
 }
@@ -689,18 +768,32 @@ static void renderToSwapchain(App& s) {
     wi.timeout = XR_INFINITE_DURATION;
     xrWaitSwapchainImage(s.swapchain, &wi);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, s.fbos[idx]);
     int ow, oh;
     aaTarget(s, ow, oh);
     const bool monoNow = s.dec->mono();
     const EyeGeo g = eyeGeo(s);
     s.outEyeW = ow;
     s.outH = oh;
-    glViewport(0, 0, monoNow ? ow : ow * 2, oh);  // usa so o canto do swapchain do tamanho necessario
+    const int fullW = monoNow ? ow : ow * 2;
+    // Com nitidez: 1a passada numa textura intermediaria, 2a passada (nitidez) no swapchain.
+    const bool sharpOn = s.set.sharp > 0.01f && s.sharpProg;
+    if (sharpOn && (fullW > s.midW || oh > s.midH)) {
+        if (!s.midTex) { glGenTextures(1, &s.midTex); glGenFramebuffers(1, &s.midFbo); }
+        s.midW = std::max(s.midW, fullW);
+        s.midH = std::max(s.midH, oh);
+        glBindTexture(GL_TEXTURE_2D, s.midTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, s.midW, s.midH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, s.midFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.midTex, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, sharpOn ? s.midFbo : s.fbos[idx]);
+    glViewport(0, 0, fullW, oh);  // usa so o canto do swapchain do tamanho necessario
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glUseProgram(s.program);
-    glUniform1i(s.locLinearize, s.srgbSwapchain ? 1 : 0);
+    glUniform1i(s.locLinearize, (s.srgbSwapchain && !sharpOn) ? 1 : 0);
     glUniform1i(s.locFlip, kFlipVertical ? 1 : 0);
     glUniform2f(s.locScale, s.scaleU, s.scaleV);
     float er[4];
@@ -719,6 +812,19 @@ static void renderToSwapchain(App& s) {
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     glBindVertexArray(s.vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (sharpOn) {
+        glBindFramebuffer(GL_FRAMEBUFFER, s.fbos[idx]);
+        glViewport(0, 0, fullW, oh);
+        glUseProgram(s.sharpProg);
+        glUniform1f(s.locShSharp, s.set.sharp);
+        glUniform1i(s.locShEyeW, ow);
+        glUniform1i(s.locShMono, monoNow ? 1 : 0);
+        glUniform1i(s.locShLin, s.srgbSwapchain ? 1 : 0);
+        glUniform2i(s.locShSize, fullW, oh);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s.midTex);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -731,12 +837,14 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
-                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor, &t.barCrop);
+    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
+                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor, &t.barCrop, &t.sharp);
     if (n < 10) t.hud = 0;
     if (n < 11) t.boost = 0.5f;
     if (n < 12) t.cmpColor = 0.5f;
     if (n < 13) t.barCrop = 0.f;
+    if (n < 14) t.sharp = 0.25f;
+    t.sharp = clampf(t.sharp, 0.f, 1.f);
     t.barCrop = clampf(t.barCrop, 0.f, 0.25f);
     t.boost = clampf(t.boost, 0.f, 1.f);
     t.cmpColor = clampf(t.cmpColor, 0.f, 1.f);
@@ -755,8 +863,8 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor, s.set.barCrop);
+    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor, s.set.barCrop, s.set.sharp);
     fclose(f);
 }
 
@@ -1215,7 +1323,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         return m;
     };
     const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 8); b.dirty = true; }
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 9); b.dirty = true; }
     const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
     const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
     bool changed = false;
@@ -1225,13 +1333,15 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         else if (b.picSel == 2) s.set.sat = clampf(s.set.sat + h * 0.04f, 0.f, 2.f);
         else if (b.picSel == 3) s.set.gamma = clampf(s.set.gamma + h * 0.02f, 0.6f, 1.6f);
         else if (b.picSel == 4) s.set.aa = clampf(s.set.aa + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 5) s.set.boost = clampf(s.set.boost + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 6) s.set.cmpColor = clampf(s.set.cmpColor + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 7) s.set.barCrop = clampf(s.set.barCrop + h * 0.005f, 0.f, 0.25f);
-        changed = b.picSel <= 7;
+        else if (b.picSel == 5) s.set.sharp = clampf(s.set.sharp + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 6) s.set.boost = clampf(s.set.boost + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 7) s.set.cmpColor = clampf(s.set.cmpColor + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 8) s.set.barCrop = clampf(s.set.barCrop + h * 0.005f, 0.f, 0.25f);
+        changed = b.picSel <= 8;
     }
-    if (aEdge && b.picSel == 8) {
+    if (aEdge && b.picSel == 9) {
         s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f; s.set.boost = 0.5f; s.set.cmpColor = 0.5f; s.set.barCrop = 0.f;
+        s.set.sharp = 0.25f;
         changed = true;
     }
     if (changed) { s.picDirty = true; b.dirty = true; saveSettings(s); }
@@ -1341,35 +1451,35 @@ static void renderBrowser(App& s) {
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
         const bool cmpOn = bgContrast(s.set.bg);
-        const char* names[8] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
+        const char* names[9] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing", "Nitidez",
                                 cmpOn ? "Luz de contraste" : "Luz de contraste (fundo: botão A)",
                                 cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)",
                                 "Barras pretas (corte em cima/embaixo)"};
-        const float vals[8] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa,
-                               s.set.boost, s.set.cmpColor, s.set.barCrop / 0.25f};
-        const float defs[8] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.5f, 0.f};
-        for (int i = 0; i < 9; ++i) {
-            float y = 112 + i * 90;
-            if (i == b.picSel) ui.rect(20, y - 14, W - 40, i < 8 ? 86 : 76, 0x3D6DE0FF);
-            if (i == 8) { ui.text(60, y + 36, "Restaurar padrão (A)", 34, 0xFFFFFFFF); continue; }
-            y -= 6;
-            ui.text(60, y + 34, names[i], 34, 0xFFFFFFFF);
+        const float vals[9] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa,
+                               s.set.sharp, s.set.boost, s.set.cmpColor, s.set.barCrop / 0.25f};
+        const float defs[9] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.25f, 0.5f, 0.5f, 0.f};
+        for (int i = 0; i < 10; ++i) {
+            float y = 110 + i * 80;
+            if (i == b.picSel) ui.rect(20, y - 12, W - 40, 76, 0x3D6DE0FF);
+            if (i == 9) { ui.text(60, y + 36, "Restaurar padrão (A)", 34, 0xFFFFFFFF); continue; }
+            y -= 8;
+            ui.text(60, y + 34, names[i], 32, 0xFFFFFFFF);
             char val[24];
             if (i == 3) snprintf(val, sizeof(val), "%.2f", s.set.gamma);
-            else if (i == 7) {
+            else if (i == 8) {
                 if (s.set.barCrop < 0.001f) snprintf(val, sizeof(val), "Desligado");
                 else snprintf(val, sizeof(val), "%.1f%% cada lado", s.set.barCrop * 100.f);
-            } else if (i == 5 || i == 6) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
-            else if (i == 4) {
-                if (s.set.aa < 0.01f) snprintf(val, sizeof(val), "Desligado");
-                else snprintf(val, sizeof(val), "%d%%", (int)lrintf(s.set.aa * 100.f));
-            } else snprintf(val, sizeof(val), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
+            } else if (i == 4 || i == 5) {
+                if (vals[i] < 0.01f) snprintf(val, sizeof(val), "Desligado");
+                else snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
+            } else if (i == 6 || i == 7) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
+            else snprintf(val, sizeof(val), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
             const float pw = ui.textWidth(val, 34);
             ui.text(W - 60 - pw, y + 34, val, 32, 0xFFFFFFFF);
             const float x0 = 60, tw = W - 120;
-            ui.rect(x0, y + 58, tw, 8, 0xFFFFFF40);
-            ui.rect(x0 + tw * defs[i] - 2, y + 51, 4, 22, 0xFFFFFF80);
-            ui.rect(x0 + tw * vals[i] - 8, y + 48, 16, 28, 0xFFFFFFFF);
+            ui.rect(x0, y + 52, tw, 8, 0xFFFFFF40);
+            ui.rect(x0 + tw * defs[i] - 2, y + 45, 4, 22, 0xFFFFFF80);
+            ui.rect(x0 + tw * vals[i] - 8, y + 42, 16, 28, 0xFFFFFFFF);
         }
         ui.rect(0, H - 70, W, 70, 0x23262EFF);
         ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  B volta", 28, 0xAEB4C0FF, W - 80);
