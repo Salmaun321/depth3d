@@ -506,7 +506,7 @@ void Receiver::deliver(uint32_t id, Pending& f) {
     ++stOk_;
     {
         std::lock_guard<std::mutex> lk(qMx_);
-        if (q_.size() >= 4) {  // decodificador atrasado: descarta e pede um quadro completo
+        if (q_.size() >= 10) {  // decodificador muito atrasado (~160 ms): descarta e pede um quadro completo
             q_.clear();
             loss_ = true;
             lastIdrMs_ = 0;

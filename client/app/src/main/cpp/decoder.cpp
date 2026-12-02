@@ -78,6 +78,8 @@ bool Decoder::configure(const uint8_t* csd, size_t n, int w, int h) {
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);  // Qualcomm (XR2)
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
     AMediaFormat_setInt32(fmt, "priority", 0);
+    // frames de jogo a 150+ Mbps passam de 1 MB (IDR): buffer de entrada grande para nunca cortar um frame
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 6 * 1024 * 1024);
     AMediaFormat_setInt32(fmt, "operating-rate", 120);
     media_status_t st = AMediaCodec_configure(codec_, fmt, win, nullptr, 0);
     AMediaFormat_delete(fmt);
@@ -143,12 +145,26 @@ void Decoder::run() {
             needKey_ = false;
             if (freezeStartUs_) { rx_->reportFreeze((uint32_t)((usNow() - freezeStartUs_) / 1000)); freezeStartUs_ = 0; }
         }
-        ssize_t ib = AMediaCodec_dequeueInputBuffer(codec_, 20000);
+        // Decodificador ocupado (frames pesados): espera um pouco mais, devolvendo frames prontos enquanto isso,
+        // em vez de tratar como perda (que pedia um IDR e derrubava a qualidade).
+        ssize_t ib = -1;
+        for (int tries = 0; tries < 8 && ib < 0 && run_; ++tries) {
+            ib = AMediaCodec_dequeueInputBuffer(codec_, 10000);
+            if (ib < 0) drain();
+        }
         if (ib >= 0) {
             size_t cap = 0;
             uint8_t* p = AMediaCodec_getInputBuffer(codec_, ib, &cap);
             size_t n = std::min(cap, au.size());
-            if (n < au.size()) LOG("Buffer de entrada pequeno (%zu < %zu)", cap, au.size());
+            if (n < au.size()) {
+                LOG("Buffer de entrada pequeno (%zu < %zu): frame descartado", cap, au.size());
+                AMediaCodec_queueInputBuffer(codec_, ib, 0, 0, pts_, 0);
+                needKey_ = true;
+                freezeStartUs_ = usNow();
+                rx_->requestIdr();
+                drain();
+                continue;
+            }
             memcpy(p, au.data(), n);
             pts_ += 16666;
             ptsRing_[(pts_ / 16666) % 16] = {pts_, fr.capMs, usNow()};
