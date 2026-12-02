@@ -22,7 +22,7 @@ void launchWarp(cudaTextureObject_t src, const float* depth, int w, int h,
                 unsigned long long* buf, float maxDisp, float conv, bool swapEyes, cudaStream_t s);
 
 // Preenche oclusoes usando sempre o pixel de FUNDO vizinho e escreve o SBS final (ARGB para NVENC).
-void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
+void launchFill(cudaTextureObject_t src, const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
                 int maxSearch, cudaStream_t s);
 
 // Desenha o cursor do mouse direto na textura capturada (antes da IA, para ele ganhar profundidade).

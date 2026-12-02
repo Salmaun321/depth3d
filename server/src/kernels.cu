@@ -80,13 +80,14 @@ __global__ void kWarp(cudaTextureObject_t src, const float* depth, int w, int h,
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= w || y >= h) return;
     float d = depth[y * w + x];
-    unsigned int col = packBGRA(tex2D<float4>(src, (x + 0.5f) / w, (y + 0.5f) / h));
-    // chave = profundidade (maior = mais perto vence) | cor
-    unsigned long long key =
-        ((unsigned long long)(__float2uint_rn(__saturatef(d) * 65535.f) + 1u) << 32) | col;
-
     // d > conv: sai da tela (paralaxe cruzada); d < conv: fica atras da tela.
     float s = 0.5f * maxDisp * (d - conv) * sign;
+    // chave = profundidade (maior = mais perto vence) | deslocamento s (float).
+    // A cor NAO e gravada aqui: o kFill amostra a imagem na posicao fracionaria exata
+    // (x_destino -/+ s), com interpolacao bilinear - sem "degraus" de pixel inteiro.
+    unsigned long long key =
+        ((unsigned long long)(__float2uint_rn(__saturatef(d) * 65535.f) + 1u) << 32) |
+        (unsigned long long)__float_as_uint(s);
     int xl = __float2int_rn(x + s);
     int xr = __float2int_rn(x - s);
     size_t row = (size_t)y * (2 * w);
@@ -94,13 +95,13 @@ __global__ void kWarp(cudaTextureObject_t src, const float* depth, int w, int h,
     if (xr >= 0 && xr < w) atomicMax(&buf[row + w + xr], key);
 }
 
-__global__ void kFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
-                      int maxS) {
+__global__ void kFill(cudaTextureObject_t src, const unsigned long long* buf, int w, int h,
+                      uint8_t* out, size_t pitch, int maxS) {
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= 2 * w || y >= h) return;
-    int base = x < w ? 0 : w;
-    int lx = x - base;
-    const unsigned long long* row = buf + (size_t)y * 2 * w + base;
+    const bool right = x >= w;
+    int lx = right ? x - w : x;
+    const unsigned long long* row = buf + (size_t)y * 2 * w + (right ? w : 0);
     unsigned long long k = row[lx];
     if (!k) {
         unsigned long long kl = 0, kr = 0;
@@ -109,8 +110,13 @@ __global__ void kFill(const unsigned long long* buf, int w, int h, uint8_t* out,
         if (kl && kr) k = ((kl >> 32) < (kr >> 32)) ? kl : kr;  // fundo = menor profundidade
         else          k = kl ? kl : kr;
     }
-    reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[x] =
-        k ? (unsigned int)(k & 0xffffffffull) : 0xff000000u;
+    unsigned int col = 0xff000000u;
+    if (k) {
+        float s = __uint_as_float((unsigned int)(k & 0xffffffffull));
+        float sx = right ? lx + s : lx - s;  // posicao de origem (fracionaria) na imagem 2D
+        col = packBGRA(tex2D<float4>(src, (sx + 0.5f) / w, (y + 0.5f) / h));
+    }
+    reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[x] = col;
 }
 
 __global__ void kCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch,
@@ -403,9 +409,9 @@ void launchWarp(cudaTextureObject_t src, const float* depth, int w, int h,
                 unsigned long long* buf, float maxDisp, float conv, bool swapEyes, cudaStream_t s) {
     kWarp<<<grid2(w, h), kBlk, 0, s>>>(src, depth, w, h, buf, maxDisp, conv, swapEyes ? -1.f : 1.f);
 }
-void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
+void launchFill(cudaTextureObject_t src, const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
                 int maxSearch, cudaStream_t s) {
-    kFill<<<grid2(2 * w, h), kBlk, 0, s>>>(buf, w, h, out, pitch, maxSearch);
+    kFill<<<grid2(2 * w, h), kBlk, 0, s>>>(src, buf, w, h, out, pitch, maxSearch);
 }
 void launchCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch, int cx, int cy,
                   int w, int h, cudaStream_t s) {

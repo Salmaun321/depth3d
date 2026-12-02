@@ -249,7 +249,7 @@ struct Pipeline {
         launchNormCurve(depthHi, emaDev, W * H, c.depthCurve, st);
         cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
         launchWarp(color, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
-        launchFill(zbuf, W, H, out[buf], pitch, (int)c.maxDisp + 4, st);
+        launchFill(color, zbuf, W, H, out[buf], pitch, (int)c.maxDisp + 4, st);
     }
 
     // Converte uma imagem 2D em SBS 3D (OW x H) em out[buf].
@@ -303,7 +303,7 @@ struct Pipeline {
         launchUpsample(hist[hc], lw, lh, tex, depthHi, W, H, st);
         cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
         launchWarp(tex, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
-        launchFill(zbuf, W, H, out[buf], pitch, (int)c.maxDisp + 4, st);
+        launchFill(tex, zbuf, W, H, out[buf], pitch, (int)c.maxDisp + 4, st);
     }
 };
 
