@@ -74,14 +74,17 @@ void Receiver::sendCommand(uint16_t cmd, int32_t arg, const std::string& payload
     sendto(sock_, pkt, sizeof(h) + len, 0, (sockaddr*)&server_, sizeof(server_));
 }
 
-bool Receiver::takeOutpaint(std::vector<uint8_t>& rgb, float rect[4]) {
+bool Receiver::takeOutpaint(std::vector<uint8_t>& rgb, float rect[4], int& side) {
     std::lock_guard<std::mutex> lk(infoMx_);
     if (!opAsm_.ready) return false;
     opAsm_.ready = false;
-    const size_t need = 16 + (size_t)kOpSize * kOpSize * 3;
-    if (opAsm_.out.size() != need) return false;
+    if (opAsm_.out.size() < 20) return false;
+    uint32_t s = 0;
+    memcpy(&s, opAsm_.out.data() + 16, 4);
+    if (s < 16 || s > (uint32_t)kOpMaxSize || opAsm_.out.size() != 20 + (size_t)s * s * 3) return false;
     memcpy(rect, opAsm_.out.data(), 16);
-    rgb.assign(opAsm_.out.begin() + 16, opAsm_.out.end());
+    rgb.assign(opAsm_.out.begin() + 20, opAsm_.out.end());
+    side = (int)s;
     return true;
 }
 

@@ -29,17 +29,26 @@ __global__ void kOpPrep(cudaTextureObject_t src, float u0, float v0, float u1, f
 }
 
 // Saida 512 -> 128 (media 4x4), suavizada no tempo, em RGB 8 bits.
+// Saida NxN -> MxM (media da area de cada pixel de saida; N/M pode ser fracionario), suavizada no tempo, RGB 8 bits.
 __global__ void kOpPost(const float* out, float scale, float* hist, uint8_t* rgb, int n, int m, float alpha, bool reset) {
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= m || y >= m) return;
-    const int f = n / m, plane = n * n;
-    float c[3] = {0.f, 0.f, 0.f};
-    for (int j = 0; j < f; ++j)
-        for (int k = 0; k < f; ++k) {
-            const int i = (y * f + j) * n + x * f + k;
-            c[0] += out[i]; c[1] += out[plane + i]; c[2] += out[2 * plane + i];
+    const float f = (float)n / m;
+    const int plane = n * n;
+    const int sx0 = (int)floorf(x * f), sx1 = max(sx0 + 1, (int)ceilf((x + 1) * f));
+    const int sy0 = (int)floorf(y * f), sy1 = max(sy0 + 1, (int)ceilf((y + 1) * f));
+    float c[3] = {0.f, 0.f, 0.f}, ws = 0.f;
+    for (int sy = sy0; sy < min(sy1, n); ++sy) {
+        const float wy = fminf(sy + 1.f, (y + 1) * f) - fmaxf((float)sy, y * f);
+        for (int sx = sx0; sx < min(sx1, n); ++sx) {
+            const float wx = fminf(sx + 1.f, (x + 1) * f) - fmaxf((float)sx, x * f);
+            const float w = fmaxf(wx, 0.f) * fmaxf(wy, 0.f);
+            const int i = sy * n + sx;
+            c[0] += out[i] * w; c[1] += out[plane + i] * w; c[2] += out[2 * plane + i] * w;
+            ws += w;
         }
-    const float inv = scale / (f * f);
+    }
+    const float inv = scale / fmaxf(ws, 1e-6f);
     for (int ch = 0; ch < 3; ++ch) {
         float v = fminf(fmaxf(c[ch] * inv, 0.f), 1.f);
         float& h = hist[ch * m * m + y * m + x];

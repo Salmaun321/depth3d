@@ -46,7 +46,9 @@ bool Outpaint::load(const std::string& path) {
         const Dims d0 = eng_->getTensorShape(eng_->getIOTensorName(0));
         n_ = d0.nbDims == 4 ? (int)d0.d[3] : 0;
     }
-    if (n_ < 128 || n_ % Outpaint::kOut) {
+    // tamanho enviado ao Pico acompanha a resolucao do modelo: 256->128, 384->256, 512->384, 768->512
+    m_ = n_ <= 256 ? 128 : (n_ <= 384 ? 256 : (n_ <= 512 ? 384 : 512));
+    if (n_ < 128 || n_ > 1024) {
         printf("Outpaint (LaMa): resolucao do modelo invalida (%d).\n", n_);
         delete ctx_;
         ctx_ = nullptr;
@@ -55,8 +57,8 @@ bool Outpaint::load(const std::string& path) {
     const size_t n = (size_t)n_ * n_;
     bool ok = cudaMalloc(&img_, 3 * n * sizeof(float)) == cudaSuccess && cudaMalloc(&mask_, n * sizeof(float)) == cudaSuccess &&
               cudaMalloc(&out_, 3 * n * sizeof(float)) == cudaSuccess &&
-              cudaMalloc(&hist_, 3 * kOut * kOut * sizeof(float)) == cudaSuccess &&
-              cudaMalloc(&rgbDev_, kOut * kOut * 3) == cudaSuccess && cudaMallocHost(&rgbHost_, kOut * kOut * 3) == cudaSuccess;
+              cudaMalloc(&hist_, 3 * (size_t)m_ * m_ * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&rgbDev_, (size_t)m_ * m_ * 3) == cudaSuccess && cudaMallocHost(&rgbHost_, (size_t)m_ * m_ * 3) == cudaSuccess;
     int inputs = 0;
     for (int i = 0; i < eng_->getNbIOTensors() && ok; ++i) {
         const char* name = eng_->getIOTensorName(i);
@@ -82,7 +84,8 @@ bool Outpaint::load(const std::string& path) {
     cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking);
     cudaEventCreateWithFlags(&evPrep_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&evDone_, cudaEventDisableTiming);
-    printf("Outpaint (LaMa): %s carregado (%dx%d, %.0f MB).\n", path.c_str(), n_, n_, data.size() / 1048576.0);
+    printf("Outpaint (LaMa): %s carregado (%dx%d, envia %dx%d ao Pico, %.0f MB).\n", path.c_str(), n_, n_, m_, m_,
+           data.size() / 1048576.0);
     return true;
 }
 
@@ -103,10 +106,10 @@ bool Outpaint::tick(cudaTextureObject_t tex, const float area[4], float aspect, 
         const bool rst = resetHist_ || memcmp(busyRect_, rect_, sizeof(rect_)) != 0;
         resetHist_ = false;
         memcpy(rect_, busyRect_, sizeof(rect_));
-        launchOpPost(out_, outScale_, hist_, rgbDev_, n_, kOut, 0.35f, rst, st_);
-        cudaMemcpyAsync(rgbHost_, rgbDev_, kOut * kOut * 3, cudaMemcpyDeviceToHost, st_);
+        launchOpPost(out_, outScale_, hist_, rgbDev_, n_, m_, 0.35f, rst, st_);
+        cudaMemcpyAsync(rgbHost_, rgbDev_, (size_t)m_ * m_ * 3, cudaMemcpyDeviceToHost, st_);
         cudaStreamSynchronize(st_);
-        rgb.assign(rgbHost_, rgbHost_ + kOut * kOut * 3);
+        rgb.assign(rgbHost_, rgbHost_ + (size_t)m_ * m_ * 3);
         memcpy(rect, rect_, sizeof(rect_));
         got = true;
     }

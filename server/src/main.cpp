@@ -699,6 +699,8 @@ int main() {
             const float frac = 0.8f - 0.5f * c.lamaArea / 100.f;  // 0 -> imagem ocupa 80% da tela gerada, 100 -> 30%
             if (op->tick(tex, area, aspect, frac, 1000 / std::max(2, c.lamaHz), stream, opRgb, orect)) {
                 std::string blob((const char*)orect, sizeof(orect));
+                const uint32_t side = (uint32_t)op->outSize();
+                blob.append((const char*)&side, sizeof(side));
                 blob.append((const char*)opRgb.data(), opRgb.size());
                 const uint32_t id = ++opSeq;
                 std::thread([&net, id, blob = std::move(blob)] { net.sendChunks(proto::PKT_OUTPAINT, id, blob); }).detach();

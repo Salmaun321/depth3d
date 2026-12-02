@@ -29,7 +29,7 @@ enum : uint8_t {
     PKT_SUBTRACKS = 25,  // servidor -> cliente: lista de faixas de legenda (texto), em fatias
     PKT_CFG     = 26,  // servidor -> cliente: StreamCfg atual (1x por segundo e apos mudancas)
     PKT_OUTPAINT = 27, // servidor -> cliente: tela gerada pela IA em volta da imagem (em fatias):
-                       //   float rect[4] (conteudo dentro da tela, 0..1) + kOpSize*kOpSize RGB
+                       //   float rect[4] (conteudo dentro da tela, 0..1) + uint32 lado (128..512) + lado*lado RGB
     PKT_PING    = 30,  // cliente -> servidor: payload = uint64 tempo do cliente (us)
     PKT_PONG    = 31,  // servidor -> cliente: payload = uint64 tempo do cliente + uint64 tempo do servidor (us)
     PKT_STATS   = 32,  // cliente -> servidor: ClientStats
@@ -80,7 +80,7 @@ enum : uint16_t {
     CMD_SET_CFG    = 11, // payload = StreamCfg (ajustes 3D e de stream feitos no Pico)
     CMD_GLOBE      = 12, // o Pico esta com o globo ambiente: argumento = 0 (nao) ou 1 + 2 * (corte de barras * 10000)
 };
-constexpr int kOpSize = 128;  // resolucao da tela do outpaint enviada ao Pico
+constexpr int kOpMaxSize = 512;  // maior tela do outpaint enviada ao Pico (segue a resolucao do LaMa: 128..512)
 
 // Ajustes 3D / stream controlaveis pelo Pico (o servidor e a referencia e reenvia os valores atuais).
 #pragma pack(push, 1)

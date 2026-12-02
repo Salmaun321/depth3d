@@ -1485,9 +1485,11 @@ static void renderLama(App& s, Ui& ui, int W, int H) {
     const auto& c = s.cfg;
     ui.text(40, 60, "Globo ambiente com IA (LaMa)", 42, 0xFFFFFFFF);
     char res[64], hz[24], area[24];
+    // a imagem enviada ao Pico acompanha a resolucao do modelo: 256->128, 384->256, 512->384, 768->512
+    const int sent = c.lamaSize <= 256 ? 128 : (c.lamaSize <= 384 ? 256 : (c.lamaSize <= 512 ? 384 : 512));
     if (!c.outpaintOk) snprintf(res, sizeof(res), "nenhuma (rode build_lama.bat no PC)");
-    else if (c.lamaActive != c.lamaSize) snprintf(res, sizeof(res), "%d x %d  ·  carregando...", c.lamaSize, c.lamaSize);
-    else snprintf(res, sizeof(res), "%d x %d", c.lamaSize, c.lamaSize);
+    else if (c.lamaActive != c.lamaSize) snprintf(res, sizeof(res), "%d (envia %d)  ·  carregando...", c.lamaSize, sent);
+    else snprintf(res, sizeof(res), "IA %d  ·  envia %d x %d", c.lamaSize, sent, sent);
     snprintf(hz, sizeof(hz), "%d por segundo", c.lamaHz);
     snprintf(area, sizeof(area), "%d%%", c.lamaArea);
     int idx = 0;
@@ -2161,10 +2163,11 @@ static void updateEquirect(App& s) {
         }
         std::vector<uint8_t> rgb;
         float r[4];
-        if (s.rx->takeOutpaint(rgb, r)) {
+        int side = 0;
+        if (s.rx->takeOutpaint(rgb, r, side)) {
             glBindTexture(GL_TEXTURE_2D, s.opTex);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, proto::kOpSize, proto::kOpSize, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, side, side, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
             memcpy(s.opRect, r, sizeof(r));
             s.opValid = true;
             s.opTime = nowS();
