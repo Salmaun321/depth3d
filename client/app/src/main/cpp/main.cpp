@@ -747,10 +747,11 @@ static void aaTarget(App& s, int& ow, int& oh) {
     const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
     const int need = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f));  // pixels do display que a tela ocupa
     int w = eyeW;
-    if (need > eyeW) {
-        // Upscaling: o stream tem menos pixels que o display mostra -> amplia aqui com bicubico (Catmull-Rom),
-        // mais nitido que o bilinear do compositor, e a nitidez atua ja no tamanho final.
-        w = std::min(maxW, need);
+    if (s.set.sharp > 0.01f && need > eyeW + eyeW / 10) {
+        // Upscaling (so com a Nitidez ligada): o stream tem bem menos pixels que o display mostra -> amplia aqui
+        // com bicubico (Catmull-Rom), mais nitido que o bilinear do compositor, e a nitidez atua no tamanho final.
+        // Limitado a 1,5x para nao pesar na GPU do Pico.
+        w = std::min(maxW, std::min(need, eyeW * 3 / 2));
     } else if (s.set.aa >= 0.01f) {
         const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
         w = std::min(eyeW, std::max(640, (int)(need * factor)));
@@ -1451,7 +1452,7 @@ static void renderBrowser(App& s) {
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
         const bool cmpOn = bgContrast(s.set.bg);
-        const char* names[9] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing", "Nitidez",
+        const char* names[9] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing", "Nitidez (e upscaling)",
                                 cmpOn ? "Luz de contraste" : "Luz de contraste (fundo: botão A)",
                                 cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)",
                                 "Barras pretas (corte em cima/embaixo)"};
