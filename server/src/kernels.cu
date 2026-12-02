@@ -111,11 +111,27 @@ __global__ void kFill(cudaTextureObject_t src, const unsigned long long* buf, in
     unsigned int col = 0xff000000u;
     const unsigned long long k = row[lx];
     if (k) {
-        col = packBGRA(tex2D<float4>(src, (srcX((float)lx, k) + 0.5f) / w, v));
+        float sx = srcX((float)lx, k);
+        // Pixel de fundo colado num buraco: na imagem original ele encosta no objeto da frente e tem a cor
+        // misturada com a borda dele (contorno escuro). Usa a cor de um pouco mais para dentro do fundo.
+        int hd = 0;
+        for (int d = 1; d <= 2 && !hd; ++d) {
+            if (lx + d < w && !row[lx + d]) hd = 1;
+            else if (lx - d >= 0 && !row[lx - d]) hd = -1;
+        }
+        if (hd) {
+            unsigned long long ko = 0;
+            for (int i = 1; i <= maxS + 3 && !ko; ++i) {
+                const int p = lx + hd * i;
+                if (p < 0 || p >= w) break;
+                ko = row[p];
+            }
+            if (!ko || (ko >> 32) > (k >> 32)) sx -= hd * 2.5f;  // o outro lado e mais perto: este e o fundo
+        }
+        col = packBGRA(tex2D<float4>(src, (sx + 0.5f) / w, v));
     } else {
-        // Oclusao (area que estava escondida atras de um objeto mais perto): usa o lado do FUNDO e
-        // espelha a textura dele para dentro do buraco, em vez de esticar uma coluna (que deixa rastros)
-        // ou de amostrar a posicao do fundo (que repetiria o objeto da frente).
+        // Oclusao (area que estava escondida atras de um objeto mais perto): usa sempre o lado do FUNDO
+        // (amostrar na posicao do fundo repetiria o objeto da frente).
         unsigned long long kl = 0, kr = 0;
         int il = 0, ir = 0;
         for (int i = 1; i <= maxS && !kl && lx - i >= 0; ++i) { kl = row[lx - i]; il = i; }
@@ -126,13 +142,24 @@ __global__ void kFill(cudaTextureObject_t src, const unsigned long long* buf, in
         else if (kl) { kb = kl; xb = lx - il; }
         else if (kr) { kb = kr; xb = lx + ir; }
         if (kb) {
-            const float sx = srcX((float)xb, kb) + (float)(xb - lx);  // espelho a partir da borda do fundo
-            const float u = (sx + 0.5f) / w, dv = 1.25f / h;
-            // leve desfoque vertical: o preenchimento nao chama atencao
-            float4 c0 = tex2D<float4>(src, u, v), c1 = tex2D<float4>(src, u, v - dv), c2 = tex2D<float4>(src, u, v + dv);
-            float4 c = make_float4(0.5f * c0.x + 0.25f * (c1.x + c2.x), 0.5f * c0.y + 0.25f * (c1.y + c2.y),
-                                   0.5f * c0.z + 0.25f * (c1.z + c2.z), 1.f);
-            col = packBGRA(c);
+            // Continua o fundo a partir da borda dele, alguns pixels para dentro do fundo (os pixels
+            // colados no objeto sao uma mistura com a borda escura dele: era o contorno escuro).
+            // Sem espelho (que refletia as linhas do piso): a cor da borda do fundo e estendida e
+            // desfocada na vertical, mais quanto mais longe da borda, para o preenchimento ficar macio.
+            const float away = xb < lx ? -1.f : 1.f;
+            const float sx = srcX((float)xb, kb) + away * 2.5f;
+            const float dist = fabsf((float)(xb - lx));
+            const float r = (1.f + dist * 0.4f) / h;
+            const float u = (sx + 0.5f) / w;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            float ws = 0.f;
+            for (int j = -2; j <= 2; ++j) {
+                const float wt = 3.f - fabsf((float)j);
+                float4 cs = tex2D<float4>(src, u, v + j * r);
+                acc.x += cs.x * wt; acc.y += cs.y * wt; acc.z += cs.z * wt;
+                ws += wt;
+            }
+            col = packBGRA(make_float4(acc.x / ws, acc.y / ws, acc.z / ws, 1.f));
         }
     }
     reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[x] = col;
