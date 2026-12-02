@@ -28,6 +28,8 @@ enum : uint8_t {
     PKT_SUB     = 24,  // servidor -> cliente: legenda atual (frameId = id da legenda), em fatias
     PKT_SUBTRACKS = 25,  // servidor -> cliente: lista de faixas de legenda (texto), em fatias
     PKT_CFG     = 26,  // servidor -> cliente: StreamCfg atual (1x por segundo e apos mudancas)
+    PKT_OUTPAINT = 27, // servidor -> cliente: tela gerada pela IA em volta da imagem (em fatias):
+                       //   float rect[4] (conteudo dentro da tela, 0..1) + kOpSize*kOpSize RGB
     PKT_PING    = 30,  // cliente -> servidor: payload = uint64 tempo do cliente (us)
     PKT_PONG    = 31,  // servidor -> cliente: payload = uint64 tempo do cliente + uint64 tempo do servidor (us)
     PKT_STATS   = 32,  // cliente -> servidor: ClientStats
@@ -76,7 +78,9 @@ enum : uint16_t {
     CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
     CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
     CMD_SET_CFG    = 11, // payload = StreamCfg (ajustes 3D e de stream feitos no Pico)
+    CMD_GLOBE      = 12, // o Pico esta com o globo ambiente: argumento = 0 (nao) ou 1 + 2 * (corte de barras * 10000)
 };
+constexpr int kOpSize = 128;  // resolucao da tela do outpaint enviada ao Pico
 
 // Ajustes 3D / stream controlaveis pelo Pico (o servidor e a referencia e reenvia os valores atuais).
 #pragma pack(push, 1)
@@ -90,6 +94,9 @@ struct StreamCfg {
     uint8_t passthrough; // player: envia o video original do arquivo quando o Pico consegue decodificar
     uint16_t mbps;    // bitrate maximo (fixo se autoRate = 0)
     uint16_t curMbps; // servidor -> cliente: bitrate em uso agora (0 = video original, sem recodificar)
+    uint8_t outpaint; // globo ambiente preenchido pela IA (LaMa)
+    uint8_t outpaintOk; // servidor -> cliente: o modelo LaMa esta carregado
+    uint16_t reserved3;
 };
 #pragma pack(pop)
 

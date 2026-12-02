@@ -36,6 +36,8 @@ public:
     uint8_t format() const { return fmt_; }  // FLAG_MONO | FLAG_H264 | FLAG_OU | FLAG_FILE | FLAG_HALF do stream atual
     // Ajustes 3D/stream atuais do servidor (false = ainda nao chegaram). seq muda a cada pacote.
     bool cfg(proto::StreamCfg& c, uint32_t& seq);
+    // Nova tela do outpaint (IA) desde a ultima chamada? rgb kOpSize*kOpSize*3, rect = conteudo dentro dela.
+    bool takeOutpaint(std::vector<uint8_t>& rgb, float rect[4]);
     void sendCommand(uint16_t cmd, int32_t arg = 0, const std::string& payload = std::string());
 
     struct Status { bool valid = false; uint32_t posMs = 0, durMs = 0; uint8_t flags = 0; std::string name; uint32_t seq = 0; };
@@ -134,5 +136,5 @@ private:
         std::string out;
         void add(const proto::Header& h, const uint8_t* payload);
     };
-    Assembler subAsm_, tracksAsm_, srvAsm_;
+    Assembler subAsm_, tracksAsm_, srvAsm_, opAsm_;
 };

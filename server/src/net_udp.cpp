@@ -119,6 +119,7 @@ void UdpServer::recvLoop() {
                 else if (h.idx == CMD_TOGGLE_2D) cmdToggle2d++;
                 else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
                 else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;
+                else if (h.idx == CMD_GLOBE) cmdGlobe = (int32_t)h.frameId;
                 else if (h.idx == CMD_SET_CFG && payload.size() >= sizeof(StreamCfg)) {
                     std::lock_guard<std::mutex> lk(cfgMx_);
                     memcpy(&cfgIn_, payload.data(), sizeof(StreamCfg));

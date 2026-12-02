@@ -17,7 +17,8 @@ find_package(CUDAToolkit REQUIRED)
 add_executable(depth3d_server
     src/main.cpp src/capture.cpp src/depth_trt.cpp
     src/encoder_nvenc.cpp src/net_udp.cpp src/kernels.cu
-    src/audio_loopback.cpp src/video_source.cpp src/optical_flow.cpp src/game_source.cpp)
+    src/audio_loopback.cpp src/video_source.cpp src/optical_flow.cpp src/game_source.cpp
+    src/outpaint.cpp src/outpaint_kernels.cu)
 
 target_include_directories(depth3d_server PRIVATE
     ${CMAKE_SOURCE_DIR}/../shared ${TENSORRT_INCLUDE} ${NVCODEC_INCLUDE} ${FFMPEG_DIR}/include ${NVOF_INCLUDE})

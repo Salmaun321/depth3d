@@ -28,6 +28,7 @@
 #include "video_source.h"
 #include "optical_flow.h"
 #include "game_source.h"
+#include "outpaint.h"
 #include <condition_variable>
 #include <functional>
 #include <deque>
@@ -66,6 +67,8 @@ struct Config {
     bool focus = true;       // mais bits no centro de cada olho (mapa de QP do NVENC)
     bool autoRate = true;    // bitrate automatico (ate --mbps) conforme o que o Pico aguenta
     bool passthrough = true; // player: manda o video original quando o Pico consegue decodificar
+    bool outpaint = true;    // globo ambiente preenchido pela IA (LaMa), quando o Pico usa o globo
+    std::string lama = "lama.engine";
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -99,6 +102,8 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--no-focus") c.focus = false;
         else if (a == "--no-auto-rate" || a == "--fixed-rate") c.autoRate = false;
         else if (a == "--no-passthrough") c.passthrough = false;
+        else if (a == "--no-outpaint") c.outpaint = false;
+        else if (a == "--lama") c.lama = next();
         else if (a == "--input") {
             std::string m = next();
             c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : (m == "game" || m == "jogo") ? 3 : 0;
@@ -150,6 +155,8 @@ static Commands handleKeys(Config& c, UdpServer& net) {
         c.focus = sc.focus != 0;
         c.autoRate = sc.autoRate != 0;
         c.passthrough = sc.passthrough != 0;
+        if (c.outpaint != (sc.outpaint != 0)) printf("Globo com IA (LaMa): %s\n", sc.outpaint ? "ligado" : "desligado");
+        c.outpaint = sc.outpaint != 0;
         if (sc.mbps >= 20 && sc.mbps <= 500) c.mbps = sc.mbps;
         cmd.cfgChanged = true;
         cmd.passChanged = passOld != c.passthrough;
@@ -556,6 +563,8 @@ int main() {
 
     GameSource game;
     const bool gameOk = game.init(cap.adapter());
+    Outpaint op;
+    op.load(c.lama);
 
     UdpServer net;
     net.setMediaRoots(c.media);
@@ -618,7 +627,10 @@ int main() {
     CU_CHECK(cudaMallocHost(&ambHost, proto::kAmbW * proto::kAmbH * 3));
     auto lastAmb = clk::now();
     // sample: area da textura de onde tirar as cores; content: area util da tela (para o Pico)
-    auto sendAmbientEx = [&](cudaTextureObject_t tex, const float sample[4], const float r[4]) {
+    uint32_t opSeq = 0;
+    std::vector<uint8_t> opRgb;
+    // aspect = largura/altura da area util em pixels (0 = calcula pelo retangulo r dentro do olho do stream)
+    auto sendAmbientEx = [&](cudaTextureObject_t tex, const float sample[4], const float r[4], float aspect = 0.f) {
         if (clk::now() - lastAmb < std::chrono::milliseconds(33)) return;
         lastAmb = clk::now();
         launchAmbient(tex, sample[0], sample[1], sample[2], sample[3], ambDev, proto::kAmbW, proto::kAmbH, stream);
@@ -627,6 +639,22 @@ int main() {
         uint16_t rr[4];
         for (int i = 0; i < 4; ++i) rr[i] = (uint16_t)lrintf(std::min(std::max(r[i], 0.f), 1.f) * 65535.f);
         net.sendAmbient(ambHost, rr);
+        // Globo com IA: o LaMa inventa o que ha em volta da imagem (so quando o Pico esta usando o globo)
+        const int globe = net.cmdGlobe.load();
+        if (c.outpaint && op.loaded() && (globe & 1)) {
+            const float crop = std::min(0.25f, (globe >> 1) / 10000.f);  // barras pretas cortadas no Pico
+            const float hh = sample[3] - sample[1];
+            const float area[4] = {sample[0], sample[1] + hh * crop, sample[2], sample[3] - hh * crop};
+            if (aspect <= 0.f) aspect = ((r[2] - r[0]) * W) / std::max(1e-3f, (r[3] - r[1]) * H);
+            aspect /= std::max(0.5f, 1.f - 2.f * crop);
+            float orect[4];
+            if (op.tick(tex, area, aspect, stream, opRgb, orect)) {
+                std::string blob((const char*)orect, sizeof(orect));
+                blob.append((const char*)opRgb.data(), opRgb.size());
+                const uint32_t id = ++opSeq;
+                std::thread([&net, id, blob = std::move(blob)] { net.sendChunks(proto::PKT_OUTPAINT, id, blob); }).detach();
+            }
+        }
     };
     auto sendAmbient = [&](cudaTextureObject_t tex, const float r[4]) { sendAmbientEx(tex, r, r); };
 
@@ -648,6 +676,8 @@ int main() {
         sc.swap = c.swapEyes; sc.focus = c.focus; sc.autoRate = c.autoRate; sc.passthrough = c.passthrough;
         sc.mbps = (uint16_t)c.mbps;
         sc.curMbps = passActive ? 0 : (uint16_t)std::max(0, rate.cur.load());
+        sc.outpaint = c.outpaint;
+        sc.outpaintOk = op.loaded();
         net.sendCfg(sc);
     };
     auto toggle2d = [&] {
@@ -1055,7 +1085,8 @@ int main() {
             status(false);
             if (pass) {  // o video vai direto do arquivo; o frame decodificado aqui so alimenta o ambiente
                 static const float fullR[4] = {0, 0, 1, 1};
-                sendAmbientEx(vid.texLeft(), vid.contentRect(), fullR);
+                const float* cr = vid.contentRect();
+                sendAmbientEx(vid.texLeft(), cr, fullR, ((cr[2] - cr[0]) * W) / std::max(1e-3f, (cr[3] - cr[1]) * H));
                 char extra[64], posBuf[32];
                 fmtTime(pts, posBuf);
                 snprintf(extra, sizeof(extra), " | %s / %s", posBuf, durBuf);

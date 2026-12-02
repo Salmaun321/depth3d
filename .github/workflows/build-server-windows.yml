@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           mkdir pkg
-          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat server/build_engine_large.bat server/run_large.bat server/run_sbs.bat pkg/
+          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat server/build_engine_large.bat server/run_large.bat server/run_sbs.bat server/build_lama.bat pkg/
           cp server/third_party/ffmpeg/bin/*.dll pkg/
           mkdir -p pkg/reshade
           cp addon/build/Release/Depth3D.addon64 addon/Depth3D.fx pkg/reshade/
@@ -96,6 +96,19 @@ jobs:
         with:
           name: Depth3D-ONNX-vitb
           path: da/depth_anything_v2_vitb_1036x588.onnx
+
+  lama:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar LaMa (ONNX 512x512, Carve/LaMa-ONNX)
+        run: |
+          pip install --quiet huggingface_hub
+          python -c "from huggingface_hub import hf_hub_download; hf_hub_download('Carve/LaMa-ONNX','lama_fp32.onnx',local_dir='lama')"
+          ls -la lama
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Depth3D-ONNX-LaMa
+          path: lama/lama_fp32.onnx
 
   model-large:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.large }}
