@@ -685,6 +685,7 @@ static void renderToSwapchain(App& s) {
 }
 
 static float clampf(float v, float a, float b);
+static void effRect(const App& s, float r[4]);
 static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
@@ -1178,7 +1179,7 @@ static void renderBrowser(App& s) {
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
         const bool cmpOn = bgContrast(s.set.bg);
-        const char* names[7] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
+        const char* names[8] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
                                 cmpOn ? "Luz de contraste" : "Luz de contraste (fundo: botão A)",
                                 cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)",
                                 "Barras pretas (corte em cima/embaixo)"};
