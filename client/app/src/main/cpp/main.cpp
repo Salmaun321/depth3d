@@ -71,10 +71,15 @@ constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
 constexpr int kBgAmbient = kNumBg;       // botao A: extensao ambiente das bordas
 constexpr int kBgContrast = kNumBg + 1;  // botao A: luz de contraste (compensa o preto do display)
 constexpr int kBgAmbCmp = kNumBg + 2;    // botao A: extensao ambiente + luz de contraste
-constexpr int kNumBgStates = kNumBg + 3;
-static inline bool bgAmbient(int bg) { return bg == kBgAmbient || bg == kBgAmbCmp; }
-static inline bool bgContrast(int bg) { return bg == kBgContrast || bg == kBgAmbCmp; }
+constexpr int kBgGlobe = kNumBg + 3;     // botao A: globo ambiente (a extensao envolve tudo em volta)
+constexpr int kBgGlobeCmp = kNumBg + 4;  // botao A: globo ambiente + luz de contraste
+constexpr int kNumBgStates = kNumBg + 5;
+static inline bool bgAmbient(int bg) { return bg == kBgAmbient || bg == kBgAmbCmp; }  // extensao plana/cilindrica
+static inline bool bgGlobe(int bg) { return bg == kBgGlobe || bg == kBgGlobeCmp; }
+static inline bool bgContrast(int bg) { return bg == kBgContrast || bg == kBgAmbCmp || bg == kBgGlobeCmp; }
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
+constexpr int kEqW = 1024, kEqH = 512;   // textura do globo ambiente (esfera inteira)
+constexpr int kGlobeEye = 512;           // resolucao por olho do globo (o conteudo e desfocado)
 
 constexpr int kW = proto::kMaxW, kH = proto::kMaxH;  // tamanho maximo do swapchain
 
@@ -144,6 +149,17 @@ struct App {
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1, locAmbCmp = -1, locAmbDesat = -1;
     float cmpAmbShown[3] = {-1, -1, -1};
+    // Globo ambiente: textura equirretangular (esfera inteira) + swapchain de projecao renderizado por olho
+    GLuint eqProg = 0, globeProg = 0, eqTex = 0, eqFbo = 0;
+    GLint locEqAmb = -1, locEqRect = -1, locEqHalf = -1, locEqAspect = -1, locEqCmp = -1, locEqDesat = -1, locEqCrop = -1,
+          locEqAvg = -1, locEqSize = -1;
+    GLint locGlTan = -1, locGlRot = -1, locGlLin = -1;
+    XrSwapchain globeSc = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageOpenGLESKHR> globeImages;
+    GLuint globeFbo = 0;
+    bool eqDirty = true, eqValid = false;
+    float eqSig[8] = {};
+    float ambAvg[3] = {0, 0, 0};
     GLint locAmbCrop = -1;
     float ambCropShown = -1.f;
     std::vector<uint8_t> ambRgb;
@@ -449,6 +465,98 @@ static bool initGl(App& s) {
     s.locAmbCmp = glGetUniformLocation(s.ambProg, "uCmp");
     s.locAmbDesat = glGetUniformLocation(s.ambProg, "uDesat");
     s.locAmbCrop = glGetUniformLocation(s.ambProg, "uCrop");
+
+    // Globo ambiente, passo 1: esfera inteira numa textura equirretangular (coordenadas: x = direcao horizontal,
+    // y = vertical; a tela fica na frente). Mesma extensao das bordas, que vai virando a cor media da imagem
+    // conforme se afasta da tela, ate atras de voce.
+    const char* efs = R"(#version 320 es
+        precision highp float;
+        uniform sampler2D uAmb;
+        uniform vec4 uRect;     // conteudo dentro da tela (0..1)
+        uniform vec2 uHalf;     // meia abertura da tela (radianos): horizontal, vertical
+        uniform float uAspect;  // largura/altura da tela
+        uniform vec3 uCmp;
+        uniform float uDesat;
+        uniform float uCrop;
+        uniform vec3 uAvg;      // cor media da imagem
+        uniform vec2 uSize;
+        out vec4 o;
+        void main() {
+            vec2 t = gl_FragCoord.xy / uSize;
+            float yaw = (t.x - 0.5) * 6.2831853;
+            float pitch = (t.y - 0.5) * 3.1415927;
+            vec2 p = vec2(0.5 + yaw / (2.0 * uHalf.x), 0.5 - pitch / (2.0 * uHalf.y));  // coordenadas da tela
+            vec2 q = (p - uRect.xy) / (uRect.zw - uRect.xy);
+            vec2 outside = max(max(-q, q - 1.0), 0.0) * (uRect.zw - uRect.xy);
+            float d = length(outside * vec2(uAspect, 1.0));
+            float r = min(0.03 + d * 0.35, 0.6);
+            vec3 c = vec3(0.0);
+            for (int j = -2; j <= 2; ++j)
+                for (int i = -2; i <= 2; ++i) {
+                    vec2 m = clamp(q + vec2(float(i), float(j)) * r * 0.5, 0.0, 1.0);
+                    m.y = uCrop + m.y * (1.0 - 2.0 * uCrop);
+                    c += texture(uAmb, m).rgb;
+                }
+            c /= 25.0;
+            float fade = exp(-d * 0.9);
+            vec3 far = uAvg * 0.6;
+            c = mix(far, c, fade) * mix(0.7, 1.0, fade);  // longe da tela: cor media, um pouco mais escura
+            float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            c = clamp(mix(c, vec3(y), uDesat) + uCmp, 0.0, 1.0);
+            o = vec4(c, 1.0);
+        })";
+    s.eqProg = glCreateProgram();
+    glAttachShader(s.eqProg, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(s.eqProg, compile(GL_FRAGMENT_SHADER, efs));
+    glLinkProgram(s.eqProg);
+    s.locEqRect = glGetUniformLocation(s.eqProg, "uRect");
+    s.locEqHalf = glGetUniformLocation(s.eqProg, "uHalf");
+    s.locEqAspect = glGetUniformLocation(s.eqProg, "uAspect");
+    s.locEqCmp = glGetUniformLocation(s.eqProg, "uCmp");
+    s.locEqDesat = glGetUniformLocation(s.eqProg, "uDesat");
+    s.locEqCrop = glGetUniformLocation(s.eqProg, "uCrop");
+    s.locEqAvg = glGetUniformLocation(s.eqProg, "uAvg");
+    s.locEqSize = glGetUniformLocation(s.eqProg, "uSize");
+    // Passo 2: cada olho ve a esfera pela direcao do olhar (so rotacao: fica "no infinito", como um ceu).
+    const char* gfs = R"(#version 320 es
+        precision highp float;
+        uniform sampler2D uEq;
+        uniform vec4 uTan;   // tangentes do campo de visao: esquerda, direita, baixo, cima
+        uniform mat3 uRot;   // orientacao do olho
+        uniform bool uLin;
+        uniform vec2 uOrigin, uExtent;  // retangulo do olho no swapchain (pixels)
+        out vec4 o;
+        vec3 srgbToLinear(vec3 c) {
+            return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+        }
+        void main() {
+            vec2 p = (gl_FragCoord.xy - uOrigin) / uExtent;
+            vec3 dv = normalize(vec3(mix(uTan.x, uTan.y, p.x), mix(uTan.z, uTan.w, p.y), -1.0));
+            vec3 dir = uRot * dv;
+            float yaw = atan(dir.x, -dir.z);
+            float pitch = asin(clamp(dir.y, -1.0, 1.0));
+            vec2 uv = vec2(yaw / 6.2831853 + 0.5, 0.5 + pitch / 3.1415927);
+            vec3 c = texture(uEq, uv).rgb;
+            o = vec4(uLin ? srgbToLinear(c) : c, 1.0);
+        })";
+    s.globeProg = glCreateProgram();
+    glAttachShader(s.globeProg, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(s.globeProg, compile(GL_FRAGMENT_SHADER, gfs));
+    glLinkProgram(s.globeProg);
+    s.locGlTan = glGetUniformLocation(s.globeProg, "uTan");
+    s.locGlRot = glGetUniformLocation(s.globeProg, "uRot");
+    s.locGlLin = glGetUniformLocation(s.globeProg, "uLin");
+    glGenTextures(1, &s.eqTex);
+    glBindTexture(GL_TEXTURE_2D, s.eqTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kEqW, kEqH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenFramebuffers(1, &s.eqFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s.eqFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.eqTex, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glGenTextures(1, &s.ambTex);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -578,6 +686,17 @@ static bool initXr(App& s) {
     s.bgImages.assign(nb, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
     xrEnumerateSwapchainImages(s.bgSwapchain, nb, &nb, (XrSwapchainImageBaseHeader*)s.bgImages.data());
     glGenFramebuffers(1, &s.bgFbo);
+    // Globo ambiente: projecao por olho
+    XrSwapchainCreateInfo gsc = swc;
+    gsc.width = kGlobeEye * 2;
+    gsc.height = kGlobeEye;
+    if (XR_SUCCEEDED(xrCreateSwapchain(s.session, &gsc, &s.globeSc))) {
+        uint32_t ng = 0;
+        xrEnumerateSwapchainImages(s.globeSc, 0, &ng, nullptr);
+        s.globeImages.assign(ng, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+        xrEnumerateSwapchainImages(s.globeSc, ng, &ng, (XrSwapchainImageBaseHeader*)s.globeImages.data());
+        glGenFramebuffers(1, &s.globeFbo);
+    }
 
     auto makeSc = [&](App::Sc& sc, int w, int h) {
         XrSwapchainCreateInfo ci2 = swc;
@@ -802,7 +921,7 @@ static void renderToSwapchain(App& s) {
     effRect(s, er);
     glUniform4f(s.locVidRect, er[0], er[1], er[2], er[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
-    glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
+    glUniform1i(s.locVidAmb, ((bgAmbient(s.set.bg) || bgGlobe(s.set.bg)) && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
     glUniform1f(s.locVidGamma, s.set.gamma);
     glUniform1f(s.locVidK, std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh)));
@@ -1655,6 +1774,7 @@ static void contrastTarget(App& s, const std::vector<uint8_t>& rgb) {
     const float dark = 1.f - t * t * (3.f - 2.f * t);
     s.cmpDark = dark;
     for (int i = 0; i < 3; ++i) s.cmpChroma[i] = avg[i] - yAvg;  // cor propria da imagem (sem o brilho)
+    for (int i = 0; i < 3; ++i) s.ambAvg[i] = avg[i];
 }
 
 // Cor final da luz de contraste com os sliders: Luz (brilho) e Cor (forca da cor oposta).
@@ -1690,6 +1810,7 @@ static void updateAmbient(App& s, float angle) {
         contrastTarget(s, rgb);
         s.ambValid = true;
         s.ambDirty = true;
+        s.eqDirty = true;
     }
     const float ex = angle > 0.01f ? std::min(3.f, 6.0f / angle) : 3.f;  // cilindro: no maximo ~340 graus
     if (ex != s.ambEx) { s.ambEx = ex; s.ambDirty = true; }
@@ -1697,6 +1818,7 @@ static void updateAmbient(App& s, float angle) {
         s.ambCropShown = s.set.barCrop;
         if (s.ambValid) contrastTarget(s, s.ambRgb);
         s.ambDirty = true;
+        s.eqDirty = true;
     }
     if (!bgAmbient(s.set.bg) || !s.ambValid) return;
     const bool withCmp = s.set.bg == kBgAmbCmp;
@@ -1784,7 +1906,8 @@ static void handleInput(App& s, float dt) {
         s.ambRendered = false;
         s.br.dirty = true;
         LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : s.set.bg == kBgContrast ? "luz de contraste"
-                         : s.set.bg == kBgAmbCmp ? "ambiente + contraste" : "cor");
+                         : s.set.bg == kBgAmbCmp ? "ambiente + contraste" : s.set.bg == kBgGlobe ? "globo ambiente"
+                         : s.set.bg == kBgGlobeCmp ? "globo ambiente + contraste" : "cor");
     }
     if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
@@ -1839,6 +1962,98 @@ static void renderBackground(App& s) {
     s.bgRendered = s.set.bg;
 }
 
+// ---------------------------------------------------------------- globo ambiente
+
+// Abertura angular da tela vista do usuario (meia largura e meia altura, radianos).
+static void screenHalfAngles(const App& s, float& ha, float& va) {
+    const EyeGeo geo = eyeGeo(s);
+    const float height = s.set.width / geo.aspect();
+    va = atanf(height * 0.5f / s.set.distance);
+    if (s.hasCylinder && s.set.curve > 0.01f) {
+        const float angle = s.set.curve * kMaxCurveRad, radius = s.set.width / angle;
+        const float x = radius * sinf(angle * 0.5f), z = (radius - s.set.distance) - radius * cosf(angle * 0.5f);
+        ha = atan2f(x, -z);
+    } else {
+        ha = atanf(s.set.width * 0.5f / s.set.distance);
+    }
+    ha = std::max(ha, 0.05f);
+    va = std::max(va, 0.05f);
+}
+
+static void updateEquirect(App& s) {
+    if (!bgGlobe(s.set.bg) || !s.ambValid || !s.eqProg) return;
+    float ha, va;
+    screenHalfAngles(s, ha, va);
+    const bool withCmp = s.set.bg == kBgGlobeCmp;
+    float er[4];
+    effRect(s, er);
+    const float desat = withCmp ? std::min(1.f, 1.2f * s.set.cmpColor * s.set.cmpColor) : 0.f;
+    const float sig[8] = {ha, va, withCmp ? s.cmpCur[0] : 0.f, withCmp ? s.cmpCur[1] : 0.f, withCmp ? s.cmpCur[2] : 0.f,
+                          desat, er[1], eyeGeo(s).aspect()};
+    bool changed = !s.eqValid || s.eqDirty;
+    for (int i = 0; i < 8 && !changed; ++i) changed = fabsf(sig[i] - s.eqSig[i]) > 0.002f;
+    if (!changed) return;
+    memcpy(s.eqSig, sig, sizeof(sig));
+    s.eqDirty = false;
+    glBindFramebuffer(GL_FRAMEBUFFER, s.eqFbo);
+    glViewport(0, 0, kEqW, kEqH);
+    glDisable(GL_BLEND);
+    glUseProgram(s.eqProg);
+    glUniform4f(s.locEqRect, er[0], er[1], er[2], er[3]);
+    glUniform2f(s.locEqHalf, ha, va);
+    glUniform1f(s.locEqAspect, sig[7]);
+    glUniform3f(s.locEqCmp, sig[2], sig[3], sig[4]);
+    glUniform1f(s.locEqDesat, desat);
+    glUniform1f(s.locEqCrop, s.set.barCrop);
+    glUniform3f(s.locEqAvg, s.ambAvg[0], s.ambAvg[1], s.ambAvg[2]);
+    glUniform2f(s.locEqSize, (float)kEqW, (float)kEqH);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s.ambTex);
+    glBindVertexArray(s.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    s.eqValid = true;
+}
+
+// Renderiza o globo para os dois olhos com as poses deste frame.
+static bool renderGlobe(App& s, const XrView views[2]) {
+    if (!s.globeSc || !s.eqValid) return false;
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(s.globeSc, &ai, &idx))) return false;
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(s.globeSc, &wi);
+    glBindFramebuffer(GL_FRAMEBUFFER, s.globeFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.globeImages[idx].image, 0);
+    glDisable(GL_BLEND);
+    glUseProgram(s.globeProg);
+    glUniform1i(s.locGlLin, s.srgbSwapchain ? 1 : 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s.eqTex);
+    glBindVertexArray(s.vao);
+    const GLint locO = glGetUniformLocation(s.globeProg, "uOrigin"), locE = glGetUniformLocation(s.globeProg, "uExtent");
+    for (int e = 0; e < 2; ++e) {
+        const XrQuaternionf q = views[e].pose.orientation;
+        const float x = q.x, y = q.y, z = q.z, w = q.w;
+        // matriz de rotacao (coluna a coluna) do quaternion
+        const float rot[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
+                              2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                              2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+        glViewport(e * kGlobeEye, 0, kGlobeEye, kGlobeEye);
+        glUniformMatrix3fv(s.locGlRot, 1, GL_FALSE, rot);
+        glUniform4f(s.locGlTan, tanf(views[e].fov.angleLeft), tanf(views[e].fov.angleRight), tanf(views[e].fov.angleDown),
+                    tanf(views[e].fov.angleUp));
+        glUniform2f(locO, (float)(e * kGlobeEye), 0.f);
+        glUniform2f(locE, (float)kGlobeEye, (float)kGlobeEye);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(s.globeSc, &ri);
+    return true;
+}
+
 static void renderFrame(App& s) {
     XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -1852,6 +2067,7 @@ static void renderFrame(App& s) {
     renderBackground(s);
     const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
     updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);
+    updateEquirect(s);
     int needW = 0, needH = 0;
     aaTarget(s, needW, needH);
     const bool sizeChanged = needW != s.outEyeW || needH != s.outH;
@@ -1883,13 +2099,15 @@ static void renderFrame(App& s) {
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
         uint32_t nv = 0;
         if (s.bgRendered >= 0 && XR_SUCCEEDED(xrLocateViews(s.session, &vli, &vs, 2, &nv, views)) && nv == 2) {
+            const bool globe = bgGlobe(s.set.bg) && s.hasContent && renderGlobe(s, views);
             for (int e = 0; e < 2; ++e) {
                 pviews[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 pviews[e].pose = views[e].pose;
                 pviews[e].fov = views[e].fov;
                 if (e == 0) s.tanSpan = tanf(views[0].fov.angleRight) - tanf(views[0].fov.angleLeft);
-                pviews[e].subImage.swapchain = s.bgSwapchain;
-                pviews[e].subImage.imageRect = {{e * 64, 0}, {64, 64}};
+                pviews[e].subImage.swapchain = globe ? s.globeSc : s.bgSwapchain;
+                pviews[e].subImage.imageRect = globe ? XrRect2Di{{e * kGlobeEye, 0}, {kGlobeEye, kGlobeEye}}
+                                                     : XrRect2Di{{e * 64, 0}, {64, 64}};
             }
             proj.space = s.space;
             proj.viewCount = 2;
@@ -2104,6 +2322,7 @@ void android_main(android_app* app) {
     if (s.curImage) AImage_delete(s.curImage);
     if (s.settingsDirty) saveSettings(s);
     if (s.bgSwapchain) xrDestroySwapchain(s.bgSwapchain);
+    if (s.globeSc) xrDestroySwapchain(s.globeSc);
     if (s.swapchain) xrDestroySwapchain(s.swapchain);
     if (s.space) xrDestroySpace(s.space);
     if (s.session) xrDestroySession(s.session);
