@@ -14,8 +14,10 @@ static int64_t usNow() {
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Depth3D", __VA_ARGS__)
 
-// Extrai VPS/SPS/PPS (NAL 32/33/34) do access unit para usar como csd-0.
-static std::vector<uint8_t> extractParamSets(const std::vector<uint8_t>& d) {
+// Extrai os parameter sets do access unit: HEVC = VPS/SPS/PPS (NAL 32/33/34) juntos em csd-0;
+// H.264 = SPS (7) em csd-0 e PPS (8) em csd-1.
+static std::vector<uint8_t> extractParamSets(const std::vector<uint8_t>& d, bool h264 = false,
+                                             std::vector<uint8_t>* pps = nullptr) {
     std::vector<size_t> starts;  // posicao do primeiro byte de cada NAL
     for (size_t i = 0; i + 3 <= d.size(); ++i)
         if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) { starts.push_back(i + 3); i += 2; }
@@ -25,9 +27,18 @@ static std::vector<uint8_t> extractParamSets(const std::vector<uint8_t>& d) {
         size_t e = (k + 1 < starts.size()) ? starts[k + 1] - 3 : d.size();
         while (e > s && d[e - 1] == 0) --e;  // remove zero extra de start code de 4 bytes
         if (s >= d.size()) continue;
+        const uint8_t sc[4] = {0, 0, 0, 1};
+        if (h264) {
+            const int type = d[s] & 0x1f;
+            std::vector<uint8_t>* dst = type == 7 ? &csd : (type == 8 ? pps : nullptr);
+            if (dst && (dst != &csd || csd.empty()) && (dst != pps || pps->empty())) {
+                dst->insert(dst->end(), sc, sc + 4);
+                dst->insert(dst->end(), d.begin() + s, d.begin() + e);
+            }
+            continue;
+        }
         int type = (d[s] >> 1) & 0x3f;
         if (type >= 32 && type <= 34) {
-            const uint8_t sc[4] = {0, 0, 0, 1};
             csd.insert(csd.end(), sc, sc + 4);
             csd.insert(csd.end(), d.begin() + s, d.begin() + e);
         }
@@ -52,7 +63,7 @@ void Decoder::stop() {
     }
 }
 
-bool Decoder::configure(const uint8_t* csd, size_t n, int w, int h) {
+bool Decoder::configure(const uint8_t* csd, size_t n, const uint8_t* csd1, size_t n1, int w, int h, uint8_t fmt) {
     if (codec_) {  // resolucao mudou: recria tudo
         AMediaCodec_stop(codec_);
         AMediaCodec_delete(codec_);
@@ -67,22 +78,29 @@ bool Decoder::configure(const uint8_t* csd, size_t n, int w, int h) {
     }
     ANativeWindow* win = nullptr;
     AImageReader_getWindow(reader, &win);
-    codec_ = AMediaCodec_createDecoderByType("video/hevc");
-    if (!codec_) { LOG("Sem decodificador HEVC"); return false; }
-    AMediaFormat* fmt = AMediaFormat_new();
-    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, w);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, h);
-    AMediaFormat_setBuffer(fmt, "csd-0", csd, n);
-    AMediaFormat_setInt32(fmt, "low-latency", 1);
-    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);  // Qualcomm (XR2)
-    AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
-    AMediaFormat_setInt32(fmt, "priority", 0);
-    // frames de jogo a 150+ Mbps passam de 1 MB (IDR): buffer de entrada grande para nunca cortar um frame
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 6 * 1024 * 1024);
-    AMediaFormat_setInt32(fmt, "operating-rate", 120);
-    media_status_t st = AMediaCodec_configure(codec_, fmt, win, nullptr, 0);
-    AMediaFormat_delete(fmt);
+    const bool h264 = (fmt & proto::FLAG_H264) != 0;
+    const bool file = (fmt & proto::FLAG_FILE) != 0;
+    const char* mime = h264 ? "video/avc" : "video/hevc";
+    codec_ = AMediaCodec_createDecoderByType(mime);
+    if (!codec_) { LOG("Sem decodificador %s", mime); return false; }
+    AMediaFormat* mf = AMediaFormat_new();
+    AMediaFormat_setString(mf, AMEDIAFORMAT_KEY_MIME, mime);
+    AMediaFormat_setInt32(mf, AMEDIAFORMAT_KEY_WIDTH, w);
+    AMediaFormat_setInt32(mf, AMEDIAFORMAT_KEY_HEIGHT, h);
+    AMediaFormat_setBuffer(mf, "csd-0", csd, n);
+    if (csd1 && n1) AMediaFormat_setBuffer(mf, "csd-1", csd1, n1);
+    if (!file) {
+        // stream do NVENC (sem B-frames): saida na ordem de decodificacao, sem esperar
+        AMediaFormat_setInt32(mf, "low-latency", 1);
+        AMediaFormat_setInt32(mf, "vendor.qti-ext-dec-low-latency.enable", 1);  // Qualcomm (XR2)
+        AMediaFormat_setInt32(mf, "vendor.qti-ext-dec-picture-order.enable", 1);
+    }
+    AMediaFormat_setInt32(mf, "priority", 0);
+    // frames de jogo a 150+ Mbps (e IDRs de arquivos UHD) passam de 1 MB: buffer de entrada grande
+    AMediaFormat_setInt32(mf, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 10 * 1024 * 1024);
+    AMediaFormat_setInt32(mf, "operating-rate", 120);
+    media_status_t st = AMediaCodec_configure(codec_, mf, win, nullptr, 0);
+    AMediaFormat_delete(mf);
     if (st != AMEDIA_OK) {
         LOG("AMediaCodec_configure falhou: %d", st);
         AMediaCodec_delete(codec_);
@@ -92,8 +110,9 @@ bool Decoder::configure(const uint8_t* csd, size_t n, int w, int h) {
     AMediaCodec_start(codec_);
     w_ = w;
     h_ = h;
+    fmt_ = fmt;
     reader_ = reader;
-    LOG("Decodificador HEVC %dx%d iniciado", w, h);
+    LOG("Decodificador %s %dx%d iniciado%s", h264 ? "H.264" : "HEVC", w, h, file ? " (video original do arquivo)" : "");
     return true;
 }
 
@@ -124,12 +143,15 @@ void Decoder::run() {
         }
         std::vector<uint8_t>& au = fr.au;
         const bool key = fr.key;
-        const int sw = rx_->streamW(), sh = rx_->streamH();
-        const bool mono = rx_->mono();
-        if (!codec_ || sw != w_ || sh != h_ || mono != mono_) {
-            std::vector<uint8_t> csd = extractParamSets(au);
-            if (csd.empty() || !key || sw <= 0 || sh <= 0) { rx_->requestIdr(); continue; }
-            if (!configure(csd.data(), csd.size(), sw, sh)) continue;
+        const int sw = fr.w ? fr.w : rx_->streamW(), sh = fr.h ? fr.h : rx_->streamH();
+        const uint8_t fmt = fr.w ? fr.fmt : rx_->format();
+        const bool mono = (fmt & proto::FLAG_MONO) != 0;
+        if (!codec_ || sw != w_ || sh != h_ || mono != mono_ || fmt != fmt_) {
+            const bool h264 = (fmt & proto::FLAG_H264) != 0;
+            std::vector<uint8_t> pps;
+            std::vector<uint8_t> csd = extractParamSets(au, h264, &pps);
+            if (csd.empty() || (h264 && pps.empty()) || !key || sw <= 0 || sh <= 0) { rx_->requestIdr(); continue; }
+            if (!configure(csd.data(), csd.size(), pps.data(), pps.size(), sw, sh, fmt)) continue;
             mono_ = mono;
             needKey_ = true;
         }

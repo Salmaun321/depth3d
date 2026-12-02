@@ -18,7 +18,10 @@ public:
     ~Receiver() { stop(); }
     bool start();
     void stop();
-    struct Frame { std::vector<uint8_t> au; bool key = false, recovery = false; uint16_t capMs = 0; };
+    struct Frame {
+        std::vector<uint8_t> au; bool key = false, recovery = false; uint16_t capMs = 0;
+        uint16_t w = 0, h = 0; uint8_t fmt = 0;  // tamanho e formato do stream deste frame
+    };
     bool pop(Frame& f, int timeoutMs);
     // Medicoes vindas de outras threads (decodificador, Wi-Fi)
     void reportDecoded(uint16_t capMs, float decodeMs);
@@ -30,6 +33,9 @@ public:
     void requestIdr();
     bool takeLoss() { return loss_.exchange(false); }
     bool mono() const { return mono_; }
+    uint8_t format() const { return fmt_; }  // FLAG_MONO | FLAG_H264 | FLAG_OU | FLAG_FILE | FLAG_HALF do stream atual
+    // Ajustes 3D/stream atuais do servidor (false = ainda nao chegaram). seq muda a cada pacote.
+    bool cfg(proto::StreamCfg& c, uint32_t& seq);
     void sendCommand(uint16_t cmd, int32_t arg = 0, const std::string& payload = std::string());
 
     struct Status { bool valid = false; uint32_t posMs = 0, durMs = 0; uint8_t flags = 0; std::string name; uint32_t seq = 0; };
@@ -50,7 +56,8 @@ private:
         bool key = false;
         int got = 0;
         bool recovery = false;
-        uint16_t capMs = 0;
+        uint16_t capMs = 0, w = 0, h = 0;
+        uint8_t fmt = 0;
         int64_t firstUs = 0, lastUs = 0, nackUs = 0;
         int nacks = 0;
         std::vector<uint8_t> data;
@@ -97,6 +104,10 @@ private:
     std::atomic<bool> loss_{false};
     std::atomic<int> streamW_{0}, streamH_{0};
     std::atomic<bool> mono_{false};
+    std::atomic<uint8_t> fmt_{0};
+    proto::StreamCfg cfg_{};
+    bool cfgValid_ = false;
+    uint32_t cfgSeq_ = 0;
     AudioPlayer audio_;
     void onAmbient(const proto::Header& h, const uint8_t* payload);
     void onList(const proto::Header& h, const uint8_t* payload);

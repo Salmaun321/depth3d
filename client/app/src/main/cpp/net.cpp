@@ -74,6 +74,14 @@ void Receiver::sendCommand(uint16_t cmd, int32_t arg, const std::string& payload
     sendto(sock_, pkt, sizeof(h) + len, 0, (sockaddr*)&server_, sizeof(server_));
 }
 
+bool Receiver::cfg(proto::StreamCfg& c, uint32_t& seq) {
+    std::lock_guard<std::mutex> lk(infoMx_);
+    if (!cfgValid_) return false;
+    c = cfg_;
+    seq = cfgSeq_;
+    return true;
+}
+
 Receiver::Status Receiver::status() {
     std::lock_guard<std::mutex> lk(infoMx_);
     return status_;
@@ -325,6 +333,13 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         status_.seq++;
         return;
     }
+    if (h.type == PKT_CFG && h.len >= sizeof(StreamCfg)) {
+        std::lock_guard<std::mutex> lk(infoMx_);
+        memcpy(&cfg_, p + sizeof(Header), sizeof(StreamCfg));
+        cfgValid_ = true;
+        cfgSeq_++;
+        return;
+    }
     if (h.type == PKT_AMBIENT) { onAmbient(h, p + sizeof(Header)); return; }
     if (h.type == PKT_LIST) { onList(h, p + sizeof(Header)); return; }
     if (h.type == PKT_SUB) { std::lock_guard<std::mutex> lk(infoMx_); subAsm_.add(h, p + sizeof(Header)); return; }
@@ -378,6 +393,9 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         f.parity.resize((f.dataCount + kFecGroup - 1) / kFecGroup);
         f.firstUs = u;
         f.capMs = h.reserved;
+        f.w = h.streamW;
+        f.h = h.streamH;
+        f.fmt = (uint8_t)(h.flags & kFmtFlags);
         // jitter (RFC 3550): variacao do tempo de transito entre frames
         if (offsetValid_) {
             const int64_t transit = (int64_t)(u / 1000) - (int64_t)h.reserved;
@@ -393,7 +411,11 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     f.lastUs = u;
     if (h.flags & FLAG_KEYFRAME) f.key = true;
     if (h.flags & FLAG_RECOVERY) f.recovery = true;
-    if (h.streamW && h.streamH) { streamW_ = h.streamW; streamH_ = h.streamH; mono_ = (h.flags & FLAG_MONO) != 0; }
+    if (h.streamW && h.streamH) {
+        streamW_ = h.streamW; streamH_ = h.streamH;
+        mono_ = (h.flags & FLAG_MONO) != 0;
+        fmt_ = (uint8_t)(h.flags & kFmtFlags);
+    }
     const uint8_t* payload = p + sizeof(Header);
 
     int g;
@@ -502,6 +524,9 @@ void Receiver::deliver(uint32_t id, Pending& f) {
     fr.key = f.key;
     fr.recovery = f.recovery;
     fr.capMs = f.capMs;
+    fr.w = f.w;
+    fr.h = f.h;
+    fr.fmt = f.fmt;
     lastDelivered_ = id;
     ++stOk_;
     {

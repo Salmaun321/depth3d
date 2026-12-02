@@ -27,6 +27,7 @@ enum : uint8_t {
     PKT_LIST    = 23,  // servidor -> cliente: listagem de pasta (texto), frameId = id do pedido, em fatias
     PKT_SUB     = 24,  // servidor -> cliente: legenda atual (frameId = id da legenda), em fatias
     PKT_SUBTRACKS = 25,  // servidor -> cliente: lista de faixas de legenda (texto), em fatias
+    PKT_CFG     = 26,  // servidor -> cliente: StreamCfg atual (1x por segundo e apos mudancas)
     PKT_PING    = 30,  // cliente -> servidor: payload = uint64 tempo do cliente (us)
     PKT_PONG    = 31,  // servidor -> cliente: payload = uint64 tempo do cliente + uint64 tempo do servidor (us)
     PKT_STATS   = 32,  // cliente -> servidor: ClientStats
@@ -74,11 +75,31 @@ enum : uint16_t {
     CMD_SUB_SET    = 8,  // escolhe a faixa de legenda (frameId = indice; -1 = desligada)
     CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
     CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
+    CMD_SET_CFG    = 11, // payload = StreamCfg (ajustes 3D e de stream feitos no Pico)
 };
+
+// Ajustes 3D / stream controlaveis pelo Pico (o servidor e a referencia e reenvia os valores atuais).
+#pragma pack(push, 1)
+struct StreamCfg {
+    float disp;       // forca 3D (paralaxe maxima em pixels por olho)
+    float conv;       // convergencia: profundidade no plano da tela (0 = longe .. 1 = perto)
+    float curve;      // jogo: curva de profundidade (0.1 .. 2)
+    uint8_t swap;     // olhos invertidos
+    uint8_t focus;    // mais bits no centro da imagem
+    uint8_t autoRate; // bitrate automatico
+    uint8_t passthrough; // player: envia o video original do arquivo quando o Pico consegue decodificar
+    uint16_t mbps;    // bitrate maximo (fixo se autoRate = 0)
+    uint16_t curMbps; // servidor -> cliente: bitrate em uso agora (0 = video original, sem recodificar)
+};
+#pragma pack(pop)
 
 // MONO: mesma imagem nos dois olhos. RECOVERY: primeiro frame que referencia so frames validos apos uma perda.
 // RETRANS: pacote reenviado. Header.reserved (em video) = horario da captura no servidor (ms, modulo 65536).
-enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2, FLAG_RECOVERY = 4, FLAG_RETRANS = 8 };
+// Video original do arquivo (passthrough): H264 = codec H.264 (senao HEVC); OU = olhos em cima/embaixo (senao lado a lado);
+// FILE = bitstream de arquivo (pode ter B-frames: o Pico nao usa o modo de baixa latencia); HALF = olhos comprimidos (meia resolucao).
+enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2, FLAG_RECOVERY = 4, FLAG_RETRANS = 8,
+                 FLAG_H264 = 16, FLAG_OU = 32, FLAG_FILE = 64, FLAG_HALF = 128 };
+constexpr uint8_t kFmtFlags = FLAG_MONO | FLAG_H264 | FLAG_OU | FLAG_FILE | FLAG_HALF;
 
 #pragma pack(push, 1)
 struct Header {

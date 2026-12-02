@@ -119,6 +119,11 @@ void UdpServer::recvLoop() {
                 else if (h.idx == CMD_TOGGLE_2D) cmdToggle2d++;
                 else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
                 else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;
+                else if (h.idx == CMD_SET_CFG && payload.size() >= sizeof(StreamCfg)) {
+                    std::lock_guard<std::mutex> lk(cfgMx_);
+                    memcpy(&cfgIn_, payload.data(), sizeof(StreamCfg));
+                    cfgNew_ = true;
+                }
             }
         }
         if (hasClient_ && now - lastHelloMs_ > 3000) {
@@ -129,7 +134,9 @@ void UdpServer::recvLoop() {
 }
 
 void UdpServer::submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, bool recovery, uint16_t captureMs) {
-    Item it{std::make_shared<std::vector<uint8_t>>(std::move(au)), frameId, key, recovery, captureMs};
+    // tamanho/formato capturados agora: uma troca de modo nao altera frames ja na fila (nem reenvios)
+    Item it{std::make_shared<std::vector<uint8_t>>(std::move(au)), frameId, key, recovery, captureMs,
+            streamW_, streamH_, (uint8_t)((mono_ ? FLAG_MONO : 0) | vflags_.load())};
     {
         std::lock_guard<std::mutex> lk(histMx_);
         history_[frameId] = it;
@@ -164,13 +171,13 @@ void UdpServer::sendPacket(const Item& it, int idx, bool retrans, const sockaddr
     uint8_t pkt[sizeof(Header) + kPayload];
     Header* h = (Header*)pkt;
     h->magic = kMagic;
-    h->flags = (it.key ? FLAG_KEYFRAME : 0) | (mono_ ? FLAG_MONO : 0) | (it.recovery ? FLAG_RECOVERY : 0) |
+    h->flags = (it.key ? FLAG_KEYFRAME : 0) | it.fmtFlags | (it.recovery ? FLAG_RECOVERY : 0) |
                (retrans ? FLAG_RETRANS : 0);
     h->frameId = it.id;
     h->frameBytes = (uint32_t)au.size();
     h->dataCount = (uint16_t)dataCount;
-    h->streamW = streamW_;
-    h->streamH = streamH_;
+    h->streamW = it.w;
+    h->streamH = it.h;
     h->reserved = it.capMs;
     if (idx < dataCount) {
         const size_t off = (size_t)idx * P;
@@ -437,4 +444,29 @@ void UdpServer::sendAudio(const int16_t* samples, int frames, int channels, int 
     memcpy(pkt, &h, sizeof(h));
     memcpy(pkt + sizeof(h), samples, bytes);
     sendto(sock_, (const char*)pkt, (int)sizeof(h) + bytes, 0, (sockaddr*)&to, sizeof(to));
+}
+
+bool UdpServer::takeCfg(StreamCfg& c) {
+    std::lock_guard<std::mutex> lk(cfgMx_);
+    if (!cfgNew_) return false;
+    c = cfgIn_;
+    cfgNew_ = false;
+    return true;
+}
+
+void UdpServer::sendCfg(const StreamCfg& c) {
+    if (!hasClient_) return;
+    sockaddr_in to;
+    {
+        std::lock_guard<std::mutex> lk(clientMx_);
+        to = client_;
+    }
+    uint8_t pkt[sizeof(Header) + sizeof(StreamCfg)];
+    Header h{};
+    h.magic = kMagic;
+    h.type = PKT_CFG;
+    h.len = (uint16_t)sizeof(StreamCfg);
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), &c, sizeof(c));
+    sendto(sock_, (const char*)pkt, (int)sizeof(pkt), 0, (sockaddr*)&to, sizeof(to));
 }

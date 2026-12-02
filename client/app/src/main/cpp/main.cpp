@@ -118,6 +118,10 @@ struct App {
     std::vector<XrSwapchainImageOpenGLESKHR> bgImages;
     GLuint bgFbo = 0;
     int bgRendered = -1;
+    proto::StreamCfg cfg{};
+    bool cfgValid = false;
+    uint32_t cfgSeq = 0;
+    double cfgLocalT = 0;
     float cmpDark = 0.f, cmpChroma[3] = {0, 0, 0}, cmpCur[3] = {0, 0, 0}, cmpShown[3] = {-1, -1, -1};
     double cmpTime = 0;
 
@@ -143,7 +147,7 @@ struct App {
     float ambCropShown = -1.f;
     std::vector<uint8_t> ambRgb;
     GLint locVidUvMax = -1, locVidGamma = -1;
-    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1;
+    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1;
     float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
     int outEyeW = 0, outH = 0;            // tamanho real renderizado (pre-filtrado) por olho
     bool picDirty = false;
@@ -170,6 +174,8 @@ struct App {
         float repeatT = 0;
         int repeatDir = 0, pendingSel = 0;
         bool pic = false;  // tela de ajustes de imagem
+        bool s3d = false;  // tela de ajustes 3D e stream
+        int s3dSel = 0;
         bool subs = false; // tela de escolha de legenda
         bool needRefresh = false;
         int subCurrent = -1;
@@ -250,12 +256,22 @@ static bool initGl(App& s) {
         uniform float uK;     // reducao (texels da fonte por pixel de saida); > 1 = pre-filtro anti-aliasing
         uniform vec2 uTexel;  // tamanho de 1 texel da fonte em coordenadas de textura
         uniform bool uSbs;
+        uniform bool uOu;     // olhos em cima/embaixo (video original de arquivo OU)
+        uniform bool uFlip;
+        uniform vec2 uScale;
         uniform vec2 uUvMax;  // area valida da textura (recorte)
         vec3 fetchAA(vec2 uv, float eye) {
             if (uK <= 1.01) return texture(uTex, uv).rgb;
             // limita as amostras ao olho atual (nao mistura esquerdo/direito)
-            vec2 lo = vec2(uSbs ? eye * 0.5 * uUvMax.x : 0.0, 0.0) + uTexel * 0.5;
-            vec2 hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
+            vec2 lo, hi;
+            if (uOu) {
+                float y0 = uFlip ? 0.5 - eye * 0.5 : eye * 0.5;
+                lo = vec2(0.0, y0 * uUvMax.y) + uTexel * 0.5;
+                hi = vec2(uUvMax.x, (y0 + 0.5) * uUvMax.y) - uTexel * 0.5;
+            } else {
+                lo = vec2(uSbs ? eye * 0.5 * uUvMax.x : 0.0, 0.0) + uTexel * 0.5;
+                hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
+            }
             vec3 acc = vec3(0.0);
             float ws = 0.0;
             for (int j = 0; j < 4; ++j)
@@ -283,7 +299,13 @@ static bool initGl(App& s) {
                 oColor = vec4(0.0, 0.0, 0.0, 1.0);
                 return;
             }
-            vec3 c = fetchAA(vUv, (uSbs && vEye.x >= 0.5) ? 1.0 : 0.0);
+            float eye = (uSbs && vEye.x >= 0.5) ? 1.0 : 0.0;
+            vec2 uv = vUv;
+            if (uOu) {  // a saida e sempre lado a lado: busca o olho na metade de cima/baixo
+                float iy = (vEye.y + eye) * 0.5;
+                uv = vec2(e.x, uFlip ? 1.0 - iy : iy) * uScale;
+            }
+            vec3 c = fetchAA(uv, eye);
             c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
             c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
             c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / uGamma));
@@ -304,6 +326,7 @@ static bool initGl(App& s) {
     s.locVidGamma = glGetUniformLocation(s.program, "uGamma");
     s.locVidTexel = glGetUniformLocation(s.program, "uTexel");
     s.locVidEyeClamp = glGetUniformLocation(s.program, "uSbs");
+    s.locVidOu = glGetUniformLocation(s.program, "uOu");
     s.locVidUvMax = glGetUniformLocation(s.program, "uUvMax");
 
     // Shader da extensao ambiente: estica e desfoca as cores das bordas para fora do conteudo.
@@ -627,18 +650,35 @@ static bool updateVideoTexture(App& s) {
 
 // Quantos pixels do display a tela ocupa; renderiza nesse tamanho (pre-filtrado) para o compositor
 // do Pico nao precisar reduzir muito a imagem (que e o que gera o serrilhado em textos e linhas).
+// Geometria de cada olho no stream: pixels reais (pw x ph) e proporcao de exibicao. O stream do NVENC e
+// sempre lado a lado (ou 2D); o video original de um arquivo pode vir em cima/embaixo e/ou comprimido (Half).
+struct EyeGeo { int pw = 1, ph = 1; float dw = 1, dh = 1; bool mono = false, ou = false; float aspect() const { return dw / dh; } };
+static EyeGeo eyeGeo(const App& s) {
+    EyeGeo g;
+    const uint8_t f = (s.dec && s.dec->format() != 0xff) ? s.dec->format() : 0;
+    g.mono = s.dec && s.dec->mono();
+    g.ou = !g.mono && (f & proto::FLAG_OU);
+    g.pw = std::max(1, (g.mono || g.ou) ? s.vidW : s.vidW / 2);
+    g.ph = std::max(1, g.ou ? s.vidH / 2 : s.vidH);
+    g.dw = (float)g.pw;
+    g.dh = (float)g.ph;
+    if (f & proto::FLAG_HALF) { if (g.ou) g.dh *= 2.f; else if (!g.mono) g.dw *= 2.f; }
+    return g;
+}
+
 static void aaTarget(App& s, int& ow, int& oh) {
-    const bool mono = s.dec && s.dec->mono();
-    const int eyeW = mono ? s.vidW : s.vidW / 2;
+    const EyeGeo g = eyeGeo(s);
+    const int maxW = g.mono ? kW : kW / 2;
+    const int eyeW = std::min(maxW, (int)g.dw) & ~1;
     ow = eyeW;
-    oh = s.vidH;
+    oh = std::min(kH, (int)lrintf(eyeW / g.aspect())) & ~1;
     if (s.set.aa < 0.01f || eyeW <= 0) return;
     const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
     const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
     int w = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f) * factor);
     w = std::min(eyeW, std::max(640, w)) & ~1;
     ow = w;
-    oh = std::max(2, (int)lrintf((float)w * s.vidH / eyeW)) & ~1;
+    oh = std::min(kH, std::max(2, (int)lrintf((float)w / g.aspect()))) & ~1;
 }
 
 static void renderToSwapchain(App& s) {
@@ -653,7 +693,7 @@ static void renderToSwapchain(App& s) {
     int ow, oh;
     aaTarget(s, ow, oh);
     const bool monoNow = s.dec->mono();
-    const int srcEyeW = monoNow ? s.vidW : s.vidW / 2;
+    const EyeGeo g = eyeGeo(s);
     s.outEyeW = ow;
     s.outH = oh;
     glViewport(0, 0, monoNow ? ow : ow * 2, oh);  // usa so o canto do swapchain do tamanho necessario
@@ -670,7 +710,8 @@ static void renderToSwapchain(App& s) {
     glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
     glUniform1f(s.locVidGamma, s.set.gamma);
-    glUniform1f(s.locVidK, (float)srcEyeW / std::max(1, ow));
+    glUniform1f(s.locVidK, std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh)));
+    glUniform1i(s.locVidOu, g.ou ? 1 : 0);
     glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
     glUniform1i(s.locVidEyeClamp, monoNow ? 0 : 1);
     glUniform2f(s.locVidUvMax, s.scaleU, s.scaleV);
@@ -1009,6 +1050,8 @@ static void pollBrowser(App& s) {
             b.items.insert(b.items.begin() + std::min<size_t>(s.lastPlayer ? 3 : 2, b.items.size()),
                            {'H', s.set.hud ? "Estatísticas: ligadas" : "Estatísticas: desligadas", "", 0});
             if (!s.lastPlayer) b.items.insert(b.items.begin() + std::min<size_t>(3, b.items.size()), {'I', inputLabel(s), "", 0});
+            for (size_t i = 0; i < b.items.size(); ++i)
+                if (b.items[i].type == 'S') { b.items.insert(b.items.begin() + i + 1, {'G', "Ajustes 3D e stream", "", 0}); break; }
         }
         b.loading = false;
         b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
@@ -1043,10 +1086,117 @@ static void pollBrowser(App& s) {
     }
 }
 
+// ---------------------------------------------------------------- ajustes 3D e stream (no servidor)
+
+static void sendCfg(App& s) {
+    if (!s.rx || !s.cfgValid) return;
+    s.rx->sendCommand(proto::CMD_SET_CFG, 0, std::string((const char*)&s.cfg, sizeof(s.cfg)));
+    s.cfgLocalT = nowS();
+}
+
+// Valores atuais do servidor. Logo depois de uma mudanca feita aqui, ignora o eco antigo por 1,5 s.
+static void pollCfg(App& s) {
+    proto::StreamCfg c;
+    uint32_t seq;
+    if (!s.rx || !s.rx->cfg(c, seq) || seq == s.cfgSeq) return;
+    s.cfgSeq = seq;
+    if (!s.cfgValid || nowS() - s.cfgLocalT > 1.5) s.cfg = c;
+    s.cfg.curMbps = c.curMbps;
+    s.cfgValid = true;
+    if (s.br.open && s.br.s3d) s.br.dirty = true;
+}
+
+static constexpr int kS3dRows = 9;  // 8 ajustes + restaurar
+static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
+    auto& b = s.br;
+    if (bEdge) { b.s3d = false; b.dirty = true; return; }
+    if (!s.cfgValid) return;
+    auto rep = [&](int dir, int& lastDir, float& t) {
+        int m = 0;
+        if (dir != lastDir) { m = dir; t = 0.35f; lastDir = dir; }
+        else if (dir != 0 && (t -= dt) <= 0) { m = dir; t = 0.07f; }
+        return m;
+    };
+    const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
+    if (v) { b.s3dSel = std::min(std::max(b.s3dSel + v, 0), kS3dRows - 1); b.dirty = true; }
+    const int h = rep(rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0), b.picRepeatDir, b.picRepeatT);
+    auto& c = s.cfg;
+    bool changed = false;
+    const bool flip = aEdge || h != 0;
+    switch (b.s3dSel) {
+        case 0: if (h) { c.disp = clampf(c.disp + h * 5.f, 0.f, 150.f); changed = true; } break;
+        case 1: if (h) { c.conv = clampf(c.conv + h * 0.02f, 0.f, 1.f); changed = true; } break;
+        case 2: if (h) { c.curve = clampf(c.curve + h * 0.05f, 0.1f, 2.f); changed = true; } break;
+        case 3: if (flip) { c.swap = !c.swap; changed = true; } break;
+        case 4: if (flip) { c.focus = !c.focus; changed = true; } break;
+        case 5: if (flip) { c.autoRate = !c.autoRate; changed = true; } break;
+        case 6: if (h) { c.mbps = (uint16_t)std::min(300, std::max(30, (int)c.mbps + h * 10)); changed = true; } break;
+        case 7: if (flip) { c.passthrough = !c.passthrough; changed = true; } break;
+        case 8: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
+    }
+    if (changed) { sendCfg(s); b.dirty = true; }
+}
+
+static void renderS3d(App& s, Ui& ui, int W, int H) {
+    auto& b = s.br;
+    ui.text(40, 60, "Ajustes 3D e stream", 42, 0xFFFFFFFF);
+    if (!s.cfgValid) {
+        ui.text(60, 180, "Aguardando os valores do servidor...", 36, 0xC8CCD6FF);
+        return;
+    }
+    const auto& c = s.cfg;
+    char cur[48];
+    if (c.curMbps == 0) snprintf(cur, sizeof(cur), "%d Mbps  ·  agora: vídeo original", c.mbps);
+    else if (c.autoRate) snprintf(cur, sizeof(cur), "%d Mbps  ·  agora %d", c.mbps, c.curMbps);
+    else snprintf(cur, sizeof(cur), "%d Mbps", c.mbps);
+    struct Row { const char* name; int kind; float val, def; std::string txt; };  // kind 0 = slider, 1 = chave, 2 = botao
+    char t0[16], t1[16], t2[16];
+    snprintf(t0, sizeof(t0), "%.0f px", c.disp);
+    snprintf(t1, sizeof(t1), "%.2f", c.conv);
+    snprintf(t2, sizeof(t2), "%.2f", c.curve);
+    const Row rows[kS3dRows] = {
+        {"Força 3D", 0, c.disp / 150.f, 60.f / 150.f, t0},
+        {"Convergência (plano da tela)", 0, c.conv, 0.35f, t1},
+        {"Curva de profundidade (modo jogo)", 0, (c.curve - 0.1f) / 1.9f, 0.4f / 1.9f, t2},
+        {"Inverter olhos", 1, (float)c.swap, 0, c.swap ? "Sim" : "Não"},
+        {"Mais bits no centro da imagem", 1, (float)c.focus, 0, c.focus ? "Ligado" : "Desligado"},
+        {"Bitrate automático", 1, (float)c.autoRate, 0, c.autoRate ? "Ligado" : "Desligado"},
+        {c.autoRate ? "Bitrate máximo" : "Bitrate", 0, (c.mbps - 30) / 270.f, (150 - 30) / 270.f, cur},
+        {"Player: vídeo original (sem recodificar)", 1, (float)c.passthrough, 0, c.passthrough ? "Ligado" : "Desligado"},
+        {"Restaurar 3D padrão (A)", 2, 0, 0, ""},
+    };
+    for (int i = 0; i < kS3dRows; ++i) {
+        const Row& r = rows[i];
+        float y = 112 + i * 90;
+        if (i == b.s3dSel) ui.rect(20, y - 14, W - 40, r.kind == 0 ? 86 : 76, 0x3D6DE0FF);
+        if (r.kind == 2) { ui.text(60, y + 36, r.name, 34, 0xFFFFFFFF); continue; }
+        if (r.kind == 1) {
+            ui.text(60, y + 36, r.name, 34, 0xFFFFFFFF);
+            const bool on = r.val > 0.5f;
+            const float tw = ui.textWidth(r.txt, 32);
+            ui.rect(W - 160, y + 10, 90, 40, on ? 0x55C27AFF : 0x5A5F6BFF);
+            ui.rect(on ? W - 110 : W - 156, y + 14, 36, 32, 0xFFFFFFFF);
+            ui.text(W - 180 - tw, y + 40, r.txt, 32, 0xFFFFFFFF);
+            continue;
+        }
+        y -= 6;
+        ui.text(60, y + 34, r.name, 34, 0xFFFFFFFF);
+        const float pw = ui.textWidth(r.txt, 32);
+        ui.text(W - 60 - pw, y + 34, r.txt, 32, 0xFFFFFFFF);
+        const float x0 = 60, tw = W - 120;
+        ui.rect(x0, y + 58, tw, 8, 0xFFFFFF40);
+        ui.rect(x0 + tw * r.def - 2, y + 51, 4, 22, 0xFFFFFF80);
+        ui.rect(x0 + tw * clampf(r.val, 0.f, 1.f) - 8, y + 48, 16, 28, 0xFFFFFFFF);
+    }
+    ui.rect(0, H - 70, W, 70, 0x23262EFF);
+    ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  A liga/desliga  ·  B volta", 28, 0xAEB4C0FF, W - 80);
+}
+
 static void toggleBrowser(App& s) {
     s.br.open = !s.br.open;
     s.br.dirty = true;
     s.br.pic = false;
+    s.br.s3d = false;
     s.br.subs = false;
     // a raiz muda conforme o modo (Legendas / Continuar): recarrega ao abrir
     if (s.br.open && (s.br.items.empty() || s.br.path.empty() || s.br.needRefresh) && !s.br.loading) {
@@ -1090,6 +1240,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
 static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
     auto& b = s.br;
     if (b.pic) { picInput(s, rx, ry, aEdge, bEdge, dt); return; }
+    if (b.s3d) { s3dInput(s, rx, ry, aEdge, bEdge, dt); return; }
     if (b.subs) {
         const int dir = ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0);
         int move = 0;
@@ -1128,6 +1279,9 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         } else if (e.type == 'S') {
             b.pic = true;
             b.picSel = 0;
+        } else if (e.type == 'G') {
+            b.s3d = true;
+            b.s3dSel = 0;
         } else if (e.type == 'I') {
             const int next = (inputMode(s) + 1) % 4;
             s.rx->sendCommand(proto::CMD_INPUT_MODE, next);
@@ -1176,6 +1330,13 @@ static void renderBrowser(App& s) {
     ui.begin(fbo, W, H, s.srgbSwapchain);
     ui.rect(0, 0, W, H, 0x16181DF2);
     ui.rect(0, 0, W, 90, 0x23262EFF);
+    if (b.s3d) {
+        renderS3d(s, ui, W, H);
+        ui.end();
+        releaseSc(s.uiSc);
+        b.dirty = false;
+        return;
+    }
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
         const bool cmpOn = bgContrast(s.set.bg);
@@ -1250,6 +1411,9 @@ static void renderBrowser(App& s) {
             ui.rect(44, y + 12, 40, 32, e.type == 'L' ? 0xF0C04AFF : (on ? 0x55C27AFF : 0x5A5F6BFF));
             ui.rect(50, y + 30, 28, 5, 0x16181DFF);
             ui.rect(50, y + 20, 18, 5, 0x16181DFF);
+        } else if (e.type == 'G') {
+            ui.rect(44, y + 16, 22, 26, 0x4FC3E8C0);
+            ui.rect(60, y + 16, 22, 26, 0xE85A9AC0);
         } else if (e.type == 'S') {
             ui.rect(44, y + 14, 38, 6, 0xB98CF0FF);
             ui.rect(44, y + 26, 38, 6, 0xB98CF0FF);
@@ -1439,8 +1603,7 @@ static void updateAmbient(App& s, float angle) {
     glUniform4f(s.locAmbRect, er[0], er[1], er[2], er[3]);
     glUniform1f(s.locAmbCrop, s.set.barCrop);
     glUniform2f(s.locAmbE, s.ambEx, s.ambEy);
-    const int eyeW = s.dec->mono() ? s.vidW : s.vidW / 2;
-    glUniform1f(s.locAmbAspect, eyeW / (float)std::max(1, s.vidH));
+    glUniform1f(s.locAmbAspect, eyeGeo(s).aspect());
     glUniform1i(s.locAmbLin, s.srgbSwapchain ? 1 : 0);
     for (int i = 0; i < 3; ++i) s.cmpAmbShown[i] = withCmp ? s.cmpCur[i] : 0.f;
     glUniform3f(s.locAmbCmp, s.cmpAmbShown[0], s.cmpAmbShown[1], s.cmpAmbShown[2]);
@@ -1572,6 +1735,7 @@ static void renderFrame(App& s) {
 
     handleInput(s, fs.predictedDisplayPeriod * 1e-9f);
     pollBrowser(s);
+    pollCfg(s);
     renderBackground(s);
     const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
     updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);
@@ -1622,8 +1786,9 @@ static void renderFrame(App& s) {
 
         if (s.hasContent) {
             const bool mono = s.dec->mono();  // 2D: a imagem inteira vai para os dois olhos
-            const int eyeW = mono ? s.vidW : s.vidW / 2;
-            const float height = s.set.width * s.vidH / (float)eyeW;
+            const EyeGeo geo = eyeGeo(s);
+            const int eyeW = (int)geo.dw;
+            const float height = s.set.width / geo.aspect();
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
 
             // Extensao ambiente: camada grande atras da tela, 0,4 m mais longe.
@@ -1662,7 +1827,7 @@ static void renderFrame(App& s) {
             for (int eye = 0; eye < 2; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
-                const int rw = s.outEyeW > 0 ? s.outEyeW : eyeW, rh = s.outH > 0 ? s.outH : s.vidH;
+                const int rw = s.outEyeW > 0 ? s.outEyeW : eyeW, rh = s.outH > 0 ? s.outH : (int)geo.dh;
                 sub.imageRect.offset = {mono ? 0 : eye * rw, 0};
                 sub.imageRect.extent = {rw, rh};
                 const XrEyeVisibility vis = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;

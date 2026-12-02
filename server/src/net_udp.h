@@ -24,6 +24,8 @@ public:
     bool takeIdrRequest() { return idrReq_.exchange(false); }
     void setStreamSize(int w, int h) { streamW_ = (uint16_t)w; streamH_ = (uint16_t)h; }
     void setMono(bool m) { mono_ = m; }
+    // Formato do video (FLAG_H264 / FLAG_OU / FLAG_FILE / FLAG_HALF); 0 = HEVC do NVENC.
+    void setVideoFlags(uint8_t f) { vflags_ = f; }
     // Envia um bloco de audio PCM s16 intercalado (thread-safe).
     void sendAudio(const int16_t* samples, int frames, int channels, int rate);
 
@@ -51,9 +53,15 @@ public:
     bool clientStats(proto::ClientStats& st);
     void sendSrvStats(const std::string& text);
     std::atomic<uint32_t> retransSent{0};
+    // Ajustes 3D / stream feitos no Pico (true = chegou um novo desde a ultima chamada)
+    bool takeCfg(proto::StreamCfg& c);
+    void sendCfg(const proto::StreamCfg& c);
 
 private:
-    struct Item { std::shared_ptr<std::vector<uint8_t>> data; uint32_t id; bool key, recovery; uint16_t capMs; };
+    struct Item {
+        std::shared_ptr<std::vector<uint8_t>> data; uint32_t id; bool key, recovery; uint16_t capMs;
+        uint16_t w, h; uint8_t fmtFlags;
+    };
     void sendPacket(const Item& it, int idx, bool retrans, const sockaddr_in& to);
     void handleNack(const uint8_t* payload, int len, uint32_t frameId);
     std::mutex histMx_;
@@ -72,6 +80,9 @@ private:
     std::string openReq_;
     std::string resumeLabel_;
     std::atomic<uint32_t> ambSeq_{0};
+    std::mutex cfgMx_;
+    proto::StreamCfg cfgIn_{};
+    bool cfgNew_ = false;
 
     SOCKET sock_ = INVALID_SOCKET;
     sockaddr_in client_{};
@@ -86,5 +97,6 @@ private:
     double linkMbps_ = 450.0;
     uint16_t streamW_ = 7680, streamH_ = 2160;
     std::atomic<bool> mono_{false};
+    std::atomic<uint8_t> vflags_{0};
     std::atomic<uint32_t> audioSeq_{0};
 };

@@ -102,19 +102,38 @@ __global__ void kFill(cudaTextureObject_t src, const unsigned long long* buf, in
     const bool right = x >= w;
     int lx = right ? x - w : x;
     const unsigned long long* row = buf + (size_t)y * 2 * w + (right ? w : 0);
-    unsigned long long k = row[lx];
-    if (!k) {
-        unsigned long long kl = 0, kr = 0;
-        for (int i = 1; i <= maxS && !kl && lx - i >= 0; ++i) kl = row[lx - i];
-        for (int i = 1; i <= maxS && !kr && lx + i < w; ++i) kr = row[lx + i];
-        if (kl && kr) k = ((kl >> 32) < (kr >> 32)) ? kl : kr;  // fundo = menor profundidade
-        else          k = kl ? kl : kr;
-    }
+    // posicao de origem (fracionaria) na imagem 2D de um pixel de destino xt com deslocamento s
+    auto srcX = [&](float xt, unsigned long long key) {
+        const float s = __uint_as_float((unsigned int)(key & 0xffffffffull));
+        return right ? xt + s : xt - s;
+    };
+    const float v = (y + 0.5f) / h;
     unsigned int col = 0xff000000u;
+    const unsigned long long k = row[lx];
     if (k) {
-        float s = __uint_as_float((unsigned int)(k & 0xffffffffull));
-        float sx = right ? lx + s : lx - s;  // posicao de origem (fracionaria) na imagem 2D
-        col = packBGRA(tex2D<float4>(src, (sx + 0.5f) / w, (y + 0.5f) / h));
+        col = packBGRA(tex2D<float4>(src, (srcX((float)lx, k) + 0.5f) / w, v));
+    } else {
+        // Oclusao (area que estava escondida atras de um objeto mais perto): usa o lado do FUNDO e
+        // espelha a textura dele para dentro do buraco, em vez de esticar uma coluna (que deixa rastros)
+        // ou de amostrar a posicao do fundo (que repetiria o objeto da frente).
+        unsigned long long kl = 0, kr = 0;
+        int il = 0, ir = 0;
+        for (int i = 1; i <= maxS && !kl && lx - i >= 0; ++i) { kl = row[lx - i]; il = i; }
+        for (int i = 1; i <= maxS && !kr && lx + i < w; ++i) { kr = row[lx + i]; ir = i; }
+        unsigned long long kb = 0;
+        int xb = lx;
+        if (kl && kr) { if ((kl >> 32) < (kr >> 32)) { kb = kl; xb = lx - il; } else { kb = kr; xb = lx + ir; } }
+        else if (kl) { kb = kl; xb = lx - il; }
+        else if (kr) { kb = kr; xb = lx + ir; }
+        if (kb) {
+            const float sx = srcX((float)xb, kb) + (float)(xb - lx);  // espelho a partir da borda do fundo
+            const float u = (sx + 0.5f) / w, dv = 1.25f / h;
+            // leve desfoque vertical: o preenchimento nao chama atencao
+            float4 c0 = tex2D<float4>(src, u, v), c1 = tex2D<float4>(src, u, v - dv), c2 = tex2D<float4>(src, u, v + dv);
+            float4 c = make_float4(0.5f * c0.x + 0.25f * (c1.x + c2.x), 0.5f * c0.y + 0.25f * (c1.y + c2.y),
+                                   0.5f * c0.z + 0.25f * (c1.z + c2.z), 1.f);
+            col = packBGRA(c);
+        }
     }
     reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[x] = col;
 }

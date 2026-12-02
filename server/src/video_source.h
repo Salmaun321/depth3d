@@ -11,6 +11,7 @@ struct AVCodecContext;
 struct AVFrame;
 struct AVPacket;
 struct AVBufferRef;
+struct AVBSFContext;
 struct SwrContext;
 struct SwsContext;
 
@@ -47,6 +48,21 @@ public:
     void setSubTrack(int i);  // -1 = desligada
     // Legenda ativa no tempo t: id muda quando o conteudo muda; blob vazio = nenhuma.
     void subtitleAt(double t, uint32_t& id, std::string& blob);
+
+    // ---- Passthrough: o video original do arquivo vai direto ao Pico, sem recodificar ----
+    // Possivel quando o Pico decodifica o arquivo e nada precisa ser gerado no PC
+    // (arquivo 3D em modo 3D, ou arquivo 2D em modo 2D). why = motivo quando nao for possivel.
+    bool passEligible(bool mode2d, std::string& why) const;
+    void setPassthrough(bool on);
+    bool passthrough() const { return pass_; }
+    struct PassPkt { std::vector<uint8_t> data; double pts = 0; bool key = false; };
+    // Proximo pacote (ordem de decodificacao) cujo prazo ja chegou: o prazo e o menor pts dele e dos
+    // pacotes seguintes (o decodificador precisa dele antes de mostrar qualquer um desses).
+    bool popPass(double now, PassPkt& out);
+    void flushPass(std::vector<PassPkt>& out);  // fim do arquivo: tudo o que sobrou
+    int passW() const { return vidW_; }
+    int passH() const { return vidH_; }
+    uint8_t passFlags() const;  // FLAG_H264 / FLAG_OU / FLAG_HALF / FLAG_FILE (sem FLAG_MONO)
 
     struct AudioChunk { double pts; std::vector<int16_t> samples; };  // 240 frames estereo
     // Retira o proximo bloco de audio com pts <= maxPts.
@@ -100,6 +116,13 @@ private:
     std::vector<SubEvent> subs_;
     uint32_t subIdNext_ = 1;
     int vidW_ = 1920, vidH_ = 1080;
+
+    void pushPass(AVPacket* pkt);
+    bool pass_ = false;
+    AVBSFContext* bsf_ = nullptr;
+    AVPacket* bsfPkt_ = nullptr;
+    std::deque<PassPkt> passQ_;
+    double passLastPts_ = 0;
 
     std::deque<AudioChunk> audio_;
     std::vector<int16_t> aacc_;

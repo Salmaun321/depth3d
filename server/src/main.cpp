@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cmath>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -28,6 +29,7 @@
 #include "optical_flow.h"
 #include "game_source.h"
 #include <condition_variable>
+#include <functional>
 #include <deque>
 #include <mutex>
 #include <atomic>
@@ -61,6 +63,9 @@ struct Config {
     int depthReversed = -1;  // jogo: -1 automatico, 0 normal, 1 invertido
     bool depthFlip = false;  // jogo: depth de cabeca para baixo
     float depthCurve = 0.5f; // jogo: < 1 realca o cenario distante (o mais perto costuma ser a arma/maos)
+    bool focus = true;       // mais bits no centro de cada olho (mapa de QP do NVENC)
+    bool autoRate = true;    // bitrate automatico (ate --mbps) conforme o que o Pico aguenta
+    bool passthrough = true; // player: manda o video original quando o Pico consegue decodificar
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -91,6 +96,9 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--preset") c.preset = atoi(next());
         else if (a == "--ai-every") c.aiEvery = std::max(1, atoi(next()));
         else if (a == "--no-flow") c.flow = false;
+        else if (a == "--no-focus") c.focus = false;
+        else if (a == "--no-auto-rate" || a == "--fixed-rate") c.autoRate = false;
+        else if (a == "--no-passthrough") c.passthrough = false;
         else if (a == "--input") {
             std::string m = next();
             c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : (m == "game" || m == "jogo") ? 3 : 0;
@@ -117,7 +125,7 @@ static bool keyPressed(int vk) {
     return hit;
 }
 
-struct Commands { bool quit = false, toggle2d = false, playPause = false; int seek = 0; };
+struct Commands { bool quit = false, toggle2d = false, playPause = false, cfgChanged = false, passChanged = false; int seek = 0; };
 
 static Commands handleKeys(Config& c, UdpServer& net) {
     Commands cmd;
@@ -128,10 +136,35 @@ static Commands handleKeys(Config& c, UdpServer& net) {
     else if (keyPressed(VK_LEFT)) c.conv = std::max(0.f, c.conv - 0.02f);
     else if (keyPressed('S')) c.swapEyes = !c.swapEyes;
     else changed = false;
-    if (changed) printf("3D: forca=%.0f px  convergencia=%.2f  olhos=%s\n", c.maxDisp, c.conv,
-                        c.swapEyes ? "invertidos" : "normais");
-    if (keyPressed(VK_HOME)) { c.depthCurve = std::min(2.f, c.depthCurve + 0.05f); printf("Jogo: curva de profundidade %.2f\n", c.depthCurve); }
-    if (keyPressed(VK_END)) { c.depthCurve = std::max(0.1f, c.depthCurve - 0.05f); printf("Jogo: curva de profundidade %.2f\n", c.depthCurve); }
+    // Ajustes feitos no menu do Pico
+    proto::StreamCfg sc;
+    if (net.takeCfg(sc)) {
+        auto fin = [](float v, float lo, float hi, float def) { return std::isfinite(v) ? std::min(hi, std::max(lo, v)) : def; };
+        const bool passOld = c.passthrough;
+        const int mbpsOld = c.mbps;
+        const bool autoOld = c.autoRate, focusOld = c.focus;
+        c.maxDisp = fin(sc.disp, 0.f, 200.f, c.maxDisp);
+        c.conv = fin(sc.conv, 0.f, 1.f, c.conv);
+        c.depthCurve = fin(sc.curve, 0.1f, 2.f, c.depthCurve);
+        c.swapEyes = sc.swap != 0;
+        c.focus = sc.focus != 0;
+        c.autoRate = sc.autoRate != 0;
+        c.passthrough = sc.passthrough != 0;
+        if (sc.mbps >= 20 && sc.mbps <= 500) c.mbps = sc.mbps;
+        cmd.cfgChanged = true;
+        cmd.passChanged = passOld != c.passthrough;
+        changed = true;
+        if (c.mbps != mbpsOld || c.autoRate != autoOld)
+            printf("Bitrate: %s %d Mbps\n", c.autoRate ? "automatico, ate" : "fixo em", c.mbps);
+        if (c.focus != focusOld) printf("Mais bits no centro: %s\n", c.focus ? "ligado" : "desligado");
+        if (cmd.passChanged) printf("Video original no player: %s\n", c.passthrough ? "ligado" : "desligado");
+    }
+    if (changed) {
+        printf("3D: forca=%.0f px  convergencia=%.2f  olhos=%s\n", c.maxDisp, c.conv, c.swapEyes ? "invertidos" : "normais");
+        cmd.cfgChanged = true;
+    }
+    if (keyPressed(VK_HOME)) { c.depthCurve = std::min(2.f, c.depthCurve + 0.05f); cmd.cfgChanged = true; printf("Jogo: curva de profundidade %.2f\n", c.depthCurve); }
+    if (keyPressed(VK_END)) { c.depthCurve = std::max(0.1f, c.depthCurve - 0.05f); cmd.cfgChanged = true; printf("Jogo: curva de profundidade %.2f\n", c.depthCurve); }
     if (keyPressed('R')) {
         c.depthReversed = c.depthReversed < 0 ? 1 : (c.depthReversed == 1 ? 0 : -1);
         printf("Jogo: depth invertido = %s\n", c.depthReversed < 0 ? "automatico" : c.depthReversed ? "sim" : "nao");
@@ -307,19 +340,57 @@ struct Pipeline {
     }
 };
 
+// Bitrate automatico: sobe devagar enquanto o Pico acompanha e desce rapido quando aparecem sinais de
+// sobrecarga (congelamento, frame perdido, perda alta ou latencia subindo = decodificador/Wi-Fi no limite).
+struct RateCtl {
+    std::atomic<int> cur{0};
+    clk::time_point last = clk::now(), lastDrop = clk::now() - std::chrono::seconds(30);
+    float baseLat = 0.f;
+    int good = 0;
+    void update(const Config& c, UdpServer& net) {
+        if (!c.autoRate) { cur = c.mbps; return; }
+        if (cur <= 0 || cur > c.mbps) cur = c.mbps;
+        const auto now = clk::now();
+        if (now - last < std::chrono::seconds(1)) return;
+        last = now;
+        proto::ClientStats cs;
+        if (!net.hasClient() || !net.clientStats(cs) || cs.latencyMs <= 0.f) return;
+        const double loss = cs.rxPackets ? 100.0 * cs.lostPackets / (cs.rxPackets + cs.lostPackets) : 0.0;
+        // referencia de latencia: o menor valor recente, que sobe devagar para acompanhar mudancas de cena/modo
+        if (baseLat <= 0.f || cs.latencyMs < baseLat) baseLat = cs.latencyMs;
+        else baseLat += 0.5f;
+        const bool bad = cs.freezeMs > 0 || cs.framesLost > 0 || loss > 3.0 || cs.latencyMs > baseLat + 30.f;
+        const int minMbps = std::min(30, c.mbps);
+        if (bad) {
+            const int n = std::max(minMbps, (int)(cur * 0.8f));
+            if (n != cur) printf("Bitrate automatico: %d -> %d Mbps (%s)\n", cur.load(), n,
+                                 cs.freezeMs || cs.framesLost ? "congelamento/perda no Pico" : loss > 3.0 ? "perda no Wi-Fi" : "latencia subindo");
+            cur = n;
+            good = 0;
+            lastDrop = now;
+        } else if (++good >= 2 && now - lastDrop > std::chrono::seconds(6) && cur < c.mbps) {
+            cur = std::min(c.mbps, cur + std::max(5, c.mbps / 20));
+            good = 0;
+        }
+    }
+};
+
 // Codificador recriado quando muda resolucao (2D <-> 3D) ou fps (player).
 struct EncoderHolder {
     std::unique_ptr<NvencEncoder> enc;
     int w = 0, h = 0, fps = 0;
-    bool ensure(CUcontext ctx, const Config& c, Pipeline& p, UdpServer& net, int ew, int eh, int efps, bool mono) {
-        if (enc && ew == w && eh == h && efps == fps) return true;
+    std::atomic<bool> reinit{false};  // recriar (ex.: depois do passthrough, para reaplicar o formato do stream)
+    bool ensure(CUcontext ctx, const Config& c, Pipeline& p, UdpServer& net, int ew, int eh, int efps, bool mono, int mbps) {
+        if (enc && ew == w && eh == h && efps == fps && !reinit.exchange(false)) return true;
         enc.reset();
         enc = std::make_unique<NvencEncoder>();
-        if (!enc->init(ctx, ew, eh, efps, c.mbps, c.tenBit, c.preset, {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch))
+        if (!enc->init(ctx, ew, eh, efps, mbps > 0 ? mbps : c.mbps, c.tenBit, c.preset,
+                       {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch, mono ? 1 : 2))
             return false;
         w = ew; h = eh; fps = efps;
         net.setStreamSize(ew, eh);
         net.setMono(mono);
+        net.setVideoFlags(0);
         printf("Modo %s: stream %dx%d @ %d fps\n", mono ? "2D" : "3D", ew, eh, efps);
         return true;
     }
@@ -330,6 +401,8 @@ struct Stats {
     clk::time_point t = clk::now();
     int frames = 0, recov = 0, idr = 0;
     double bytes = 0, procMs = 0, encMs = 0;
+    std::atomic<int> target{0};       // bitrate alvo (automatico); 0 = nao mostrar
+    std::atomic<bool> passMode{false}; // player mandando o video original
     void addProc(double ms) { std::lock_guard<std::mutex> lk(mx); procMs += ms; }
     void addEnc(double ms, size_t b, bool rec, bool key) {
         std::lock_guard<std::mutex> lk(mx);
@@ -345,8 +418,14 @@ struct Stats {
         if (frames) {
             char aiTxt[48] = "2D";
             if (f3) snprintf(aiTxt, sizeof(aiTxt), "IA %d/%d frames%s", ai, f3, p.flowOn ? " + flow" : "");
-            snprintf(line, sizeof(line), "%d fps | preparo %.1f ms, NVENC %.1f ms | %s | %.0f Mbps | reenvios %u, recup. %d, IDR %d",
-                     frames, procMs / frames, encMs / frames, aiTxt, bytes * 8 / 1e6, re, recov, idr);
+            char tgt[32] = "";
+            if (target > 0) snprintf(tgt, sizeof(tgt), " (alvo %d)", target.load());
+            if (passMode)
+                snprintf(line, sizeof(line), "%d fps | video original (sem recodificar) | %.0f Mbps | reenvios %u, keyframes %d",
+                         frames, bytes * 8 / 1e6, re, idr);
+            else
+                snprintf(line, sizeof(line), "%d fps | preparo %.1f ms, NVENC %.1f ms | %s | %.0f Mbps%s | reenvios %u, recup. %d, IDR %d",
+                         frames, procMs / frames, encMs / frames, aiTxt, bytes * 8 / 1e6, tgt, re, recov, idr);
             printf("%s%s\n", line, extra);
             net.sendSrvStats(line);
         }
@@ -384,6 +463,11 @@ struct EncodeThread {
         std::lock_guard<std::mutex> lk(mx);
         busy[b] = false;
         cv.notify_all();
+    }
+    // Espera o NVENC terminar tudo o que esta na fila (antes de mandar frames de outra origem).
+    void drain() {
+        std::unique_lock<std::mutex> lk(mx);
+        cv.wait(lk, [&] { return (q.empty() && !busy[0] && !busy[1]) || failed; });
     }
     void submit(const Job& j) {
         std::lock_guard<std::mutex> lk(mx);
@@ -477,6 +561,8 @@ int main() {
     net.setMediaRoots(c.media);
     if (!net.start(proto::kPort, (double)c.linkMbps)) return 1;
     EncoderHolder enc;
+    RateCtl rate;
+    rate.cur = c.mbps;
     Stats stats;
     uint32_t frameId = 0;
     std::atomic<bool> forceIdr{true};
@@ -493,7 +579,7 @@ int main() {
                 j = encTh.q.front();
                 encTh.q.pop_front();
             }
-            if (!enc.ensure(cuCtx, c, pipe, net, j.mono ? W : OW, H, j.fps, j.mono)) {
+            if (!enc.ensure(cuCtx, c, pipe, net, j.mono ? W : OW, H, j.fps, j.mono, rate.cur.load())) {
                 std::lock_guard<std::mutex> lk(encTh.mx);
                 encTh.failed = true;
                 encTh.cv.notify_all();
@@ -507,6 +593,8 @@ int main() {
                 else forceIdr = true;
             }
             const bool idr = net.takeIdrRequest() | forceIdr.exchange(false);
+            if (rate.cur > 0 && rate.cur != enc.enc->bitrate()) enc.enc->setBitrate(rate.cur);
+            enc.enc->setFocus(c.focus);
             auto t0 = clk::now();
             bool key = false;
             if (!enc.enc->encode(j.buf, j.frameId, idr, au, key)) {
@@ -548,6 +636,19 @@ int main() {
         stats.addProc(procMs);
         encTh.submit({buf, mono, fps, frameId++, capMs});
         return true;
+    };
+    // Ajustes atuais -> Pico (menu "Ajustes 3D e stream"), 1x por segundo ou logo apos uma mudanca.
+    auto lastCfg = clk::now() - std::chrono::seconds(10);
+    bool passActive = false;
+    auto syncCfg = [&](bool force) {
+        if (!force && clk::now() - lastCfg < std::chrono::seconds(1)) return;
+        lastCfg = clk::now();
+        proto::StreamCfg sc{};
+        sc.disp = c.maxDisp; sc.conv = c.conv; sc.curve = c.depthCurve;
+        sc.swap = c.swapEyes; sc.focus = c.focus; sc.autoRate = c.autoRate; sc.passthrough = c.passthrough;
+        sc.mbps = (uint16_t)c.mbps;
+        sc.curMbps = passActive ? 0 : (uint16_t)std::max(0, rate.cur.load());
+        net.sendCfg(sc);
     };
     auto toggle2d = [&] {
         c.mode2d = !c.mode2d;
@@ -593,6 +694,9 @@ int main() {
             openPath = net.takeOpenRequest();
             if (!openPath.empty()) return Next::Open;
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
+            rate.update(c, net);
+            stats.target = c.autoRate ? rate.cur.load() : 0;
+            syncCfg(cmd.cfgChanged);
             {
                 const int im = net.cmdInputMode.exchange(-1);
                 if (im >= 0 && im <= 3 && im != c.input) {
@@ -732,6 +836,51 @@ int main() {
         net.cmdSeek = 0;
         net.cmdDesktop = 0;
 
+        // ---- Passthrough: video original direto ao Pico ----
+        bool pass = false;
+        auto setPass = [&](bool want) -> bool {  // true = mudou (o chamador deve reposicionar no keyframe)
+            std::string why;
+            if (want && !vid.passEligible(c.mode2d, why)) {
+                static std::string lastWhy;
+                if (why != lastWhy) { printf("Video original: nao da para este arquivo (%s); recodificando.\n", why.c_str()); lastWhy = why; }
+                want = false;
+            }
+            if (want == pass) return false;
+            if (want) {
+                encTh.drain();  // nada do NVENC pode chegar depois dos frames do arquivo
+                vid.setPassthrough(true);
+                if (!vid.passthrough()) return false;
+                net.setStreamSize(vid.passW(), vid.passH());
+                net.setMono(!vid.stereo());
+                net.setVideoFlags(vid.passFlags());
+                printf("Video original: enviando o arquivo sem recodificar (%dx%d %s).\n", vid.passW(), vid.passH(),
+                       (vid.passFlags() & proto::FLAG_H264) ? "H.264" : "HEVC");
+            } else {
+                vid.setPassthrough(false);
+                net.setVideoFlags(0);
+                enc.reinit = true;  // o NVENC reaplica tamanho/formato do stream e comeca com IDR
+                forceIdr = true;
+                printf("Video original: desligado; recodificando com o NVENC.\n");
+            }
+            pass = vid.passthrough();
+            passActive = pass;
+            stats.passMode = pass;
+            syncCfg(true);
+            return true;
+        };
+        struct PassGuard {  // ao sair do player, volta ao formato do NVENC
+            std::function<void()> f;
+            ~PassGuard() { f(); }
+        } passGuard{[&] {
+            if (!pass) return;
+            net.setVideoFlags(0);
+            enc.reinit = true;
+            forceIdr = true;
+            passActive = false;
+            stats.passMode = false;
+        }};
+        setPass(c.passthrough);
+
         double basePts = 0, pausedPos = 0, lastPts = 0;
         if (seekTo > 1.0) {
             vid.seek(seekTo);
@@ -770,16 +919,42 @@ int main() {
             }
             net.sendChunks(proto::PKT_SUB, id, blob);
         };
+        // Manda os pacotes do arquivo cujo prazo chegou (na ordem de decodificacao).
+        auto pumpPass = [&] {
+            if (!pass || paused || !started) return;
+            VideoSource::PassPkt pk;
+            while (vid.popPass(position() + 0.5 / vfps, pk)) {
+                const uint16_t capMs = (uint16_t)((nowUs() / 1000) & 0xFFFF);
+                stats.addEnc(0.0, pk.data.size(), false, pk.key);
+                net.submit(std::move(pk.data), frameId++, pk.key, false, capMs);
+            }
+        };
         auto pumpAudio = [&] {
             VideoSource::AudioChunk ch;
             while (vid.popAudio(position() - delay, ch))
                 if (c.audio) net.sendAudio(ch.samples.data(), VideoSource::kChunkFrames, 2, VideoSource::kAudioRate);
         };
 
+        auto restartHere = [&] {  // recomeca do keyframe anterior a posicao atual
+            const double here = started ? position() : lastPts;
+            vid.seek(here);
+            lastPts = here;
+            started = false;
+            pipe.reset = true;
+            forceIdr = true;
+        };
         while (true) {
             Commands cmd = handleKeys(c, net);
             if (cmd.quit) return Next::Quit;
             if (cmd.toggle2d) toggle2d();
+            if (net.hasClient()) {
+                rate.update(c, net);
+                stats.target = (c.autoRate && !pass) ? rate.cur.load() : 0;
+                syncCfg(cmd.cfgChanged);
+            }
+            if (cmd.toggle2d || cmd.passChanged) {
+                if (setPass(c.passthrough) && pass) restartHere();
+            }
             if (net.cmdDesktop.exchange(0)) {
                 resume.file = file;
                 resume.pos = std::max(0.0, position() - 2.0);  // volta 2 s para retomar o contexto
@@ -848,6 +1023,14 @@ int main() {
             double pts = 0;
             VideoSource::Result r = vid.next(pts, stream);
             if (r == VideoSource::End) {
+                if (pass) {  // o que sobrou do arquivo
+                    std::vector<VideoSource::PassPkt> rest;
+                    vid.flushPass(rest);
+                    for (auto& pk : rest) {
+                        stats.addEnc(0.0, pk.data.size(), false, pk.key);
+                        net.submit(std::move(pk.data), frameId++, pk.key, false, (uint16_t)((nowUs() / 1000) & 0xFFFF));
+                    }
+                }
                 if (c.loop) { vid.seek(0); started = false; continue; }
                 printf("Fim do video.\n");
                 pausedPos = position();
@@ -860,14 +1043,25 @@ int main() {
             if (!started) { basePts = pts; baseWall = clk::now(); started = true; paused = false; }
             lastPts = pts;
             while (position() < pts) {
+                pumpPass();
                 pumpAudio();
                 status(false);
                 sendSubtitle(false);
                 if (net.cmdPlayPause.load() || net.cmdSeek.load() || net.cmdDesktop.load()) break;
                 Sleep(1);
             }
+            pumpPass();
             pumpAudio();
             status(false);
+            if (pass) {  // o video vai direto do arquivo; o frame decodificado aqui so alimenta o ambiente
+                static const float fullR[4] = {0, 0, 1, 1};
+                sendAmbientEx(vid.texLeft(), vid.contentRect(), fullR);
+                char extra[64], posBuf[32];
+                fmtTime(pts, posBuf);
+                snprintf(extra, sizeof(extra), " | %s / %s", posBuf, durBuf);
+                stats.print(pipe, net, extra);
+                continue;
+            }
             if (position() - pts > 2.0 / vfps) continue;  // atrasado: descarta
 
             const int buf = encTh.acquire();

@@ -17,16 +17,18 @@ public:
     int width() const { return w_; }
     int height() const { return h_; }
     bool mono() const { return mono_; }
+    uint8_t format() const { return fmt_; }  // flags de formato do stream decodificado agora
     void stop();
 
 private:
     void run();
-    bool configure(const uint8_t* csd, size_t n, int w, int h);
+    bool configure(const uint8_t* csd, size_t n, const uint8_t* csd1, size_t n1, int w, int h, uint8_t fmt);
     void drain();
 
     std::atomic<AImageReader*> reader_{nullptr};
     std::atomic<int> w_{0}, h_{0};
     std::atomic<bool> mono_{false};
+    std::atomic<uint8_t> fmt_{0xff};
     Receiver* rx_ = nullptr;
     AMediaCodec* codec_ = nullptr;
     std::thread th_;

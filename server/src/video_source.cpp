@@ -12,6 +12,7 @@ extern "C" {
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 #include <libavutil/dict.h>
+#include <libavcodec/bsf.h>
 }
 #include <filesystem>
 
@@ -170,7 +171,10 @@ VideoSource::Result VideoSource::next(double& pts, cudaStream_t s) {
             eofSent_ = true;
             continue;
         }
-        if (pkt_->stream_index == vidx_) avcodec_send_packet(vdec_, pkt_);
+        if (pkt_->stream_index == vidx_) {
+            if (pass_) pushPass(pkt_);
+            avcodec_send_packet(vdec_, pkt_);
+        }
         else if (pkt_->stream_index == aidx_ && adec_) decodeAudio(pkt_);
         else if (sdec_ && subSel_ >= 0 && pkt_->stream_index == subTracks_[subSel_].stream)
             decodeSubPacket(pkt_, sdec_, stb_, sdec_->width > 0 ? sdec_->width : vidW_, sdec_->height > 0 ? sdec_->height : vidH_);
@@ -314,10 +318,105 @@ void VideoSource::seek(double seconds) {
     audio_.clear();
     aacc_.clear();
     eofSent_ = false;
+    passQ_.clear();
+    if (bsf_) av_bsf_flush(bsf_);
     if (sdec_) {  // legendas embutidas: serao lidas de novo a partir do novo ponto
         avcodec_flush_buffers(sdec_);
         subs_.clear();
     }
+}
+
+// ---------------------------------------------------------------- passthrough
+
+bool VideoSource::passEligible(bool mode2d, std::string& why) const {
+    if (!fmt_ || vidx_ < 0) { why = "sem video"; return false; }
+    const AVCodecParameters* p = fmt_->streams[vidx_]->codecpar;
+    const bool mono = layout_ == SrcLayout::Mono2D;
+    if (mono && !mode2d) { why = "video 2D em modo 3D (a IA precisa gerar os dois olhos)"; return false; }
+    if (!mono && mode2d) { why = "video 3D em modo 2D"; return false; }
+    const bool hevc = p->codec_id == AV_CODEC_ID_HEVC, h264 = p->codec_id == AV_CODEC_ID_H264;
+    if (!hevc && !h264) { why = std::string("codec ") + avcodec_get_name(p->codec_id) + " (o Pico decodifica HEVC e H.264)"; return false; }
+    const AVPixelFormat pf = (AVPixelFormat)p->format;
+    if (hevc && pf != AV_PIX_FMT_YUV420P && pf != AV_PIX_FMT_YUV420P10LE && pf != AV_PIX_FMT_NONE) { why = "HEVC fora do 4:2:0"; return false; }
+    if (h264 && pf != AV_PIX_FMT_YUV420P && pf != AV_PIX_FMT_YUVJ420P && pf != AV_PIX_FMT_NONE) { why = "H.264 fora do 4:2:0 8 bits"; return false; }
+    if (hevc && p->profile != AV_PROFILE_UNKNOWN && p->profile != AV_PROFILE_HEVC_MAIN && p->profile != AV_PROFILE_HEVC_MAIN_10) { why = "perfil HEVC nao suportado"; return false; }
+    if (h264 && p->profile != AV_PROFILE_UNKNOWN && (p->profile & ~AV_PROFILE_H264_CONSTRAINED) > AV_PROFILE_H264_HIGH) { why = "perfil H.264 nao suportado"; return false; }
+    if (p->color_trc == AVCOL_TRC_SMPTE2084 || p->color_trc == AVCOL_TRC_ARIB_STD_B67) { why = "HDR (o PC converte para SDR)"; return false; }
+    if (p->field_order != AV_FIELD_UNKNOWN && p->field_order != AV_FIELD_PROGRESSIVE) { why = "video entrelacado"; return false; }
+    const int w = vidW_, h = vidH_;
+    if (h264 && (w > 4096 || h > 2304)) { why = "H.264 acima de 4096x2304"; return false; }
+    if (w > 7680 || h > 4320) { why = "resolucao acima de 8K"; return false; }
+    if ((double)w * h * fps_ > 7680.0 * 2160.0 * 60.0 * 1.02) { why = "pixels por segundo acima do limite do Pico"; return false; }
+    // tamanho de cada olho (limite da tela virtual do app: 3840x2160 por olho em 3D, 7680x2160 em 2D)
+    int ew = w, eh = h;
+    if (layout_ == SrcLayout::SBS || layout_ == SrcLayout::HalfSBS) ew = w / 2;
+    if (layout_ == SrcLayout::OU || layout_ == SrcLayout::HalfOU) eh = h / 2;
+    if (eh > proto::kMaxH || ew > (mono ? proto::kMaxW : proto::kMaxW / 2)) { why = "olho maior que o limite do app"; return false; }
+    return true;
+}
+
+uint8_t VideoSource::passFlags() const {
+    const AVCodecParameters* p = fmt_->streams[vidx_]->codecpar;
+    uint8_t f = proto::FLAG_FILE;
+    if (p->codec_id == AV_CODEC_ID_H264) f |= proto::FLAG_H264;
+    if (layout_ == SrcLayout::OU || layout_ == SrcLayout::HalfOU) f |= proto::FLAG_OU;
+    if (layout_ == SrcLayout::HalfSBS || layout_ == SrcLayout::HalfOU) f |= proto::FLAG_HALF;
+    return f;
+}
+
+void VideoSource::setPassthrough(bool on) {
+    passQ_.clear();
+    if (!on) { pass_ = false; return; }
+    if (!bsf_) {
+        const AVCodecParameters* p = fmt_->streams[vidx_]->codecpar;
+        // MP4/MKV guardam o video com prefixo de tamanho: converte para Annex B (start codes), que o Pico le.
+        const bool annexB = p->extradata_size < 4 || (p->extradata[0] == 0 && p->extradata[1] == 0 &&
+                                                      (p->extradata[2] == 1 || (p->extradata[2] == 0 && p->extradata[3] == 1)));
+        if (!annexB) {
+            const AVBitStreamFilter* f = av_bsf_get_by_name(p->codec_id == AV_CODEC_ID_H264 ? "h264_mp4toannexb" : "hevc_mp4toannexb");
+            if (f && av_bsf_alloc(f, &bsf_) == 0) {
+                avcodec_parameters_copy(bsf_->par_in, p);
+                bsf_->time_base_in = fmt_->streams[vidx_]->time_base;
+                if (av_bsf_init(bsf_) < 0) av_bsf_free(&bsf_);
+            }
+            if (!bsf_) { printf("Passthrough: falha ao preparar o filtro Annex B.\n"); return; }
+        }
+        if (!bsfPkt_) bsfPkt_ = av_packet_alloc();
+    }
+    pass_ = true;
+}
+
+void VideoSource::pushPass(AVPacket* pkt) {
+    auto add = [&](AVPacket* p) {
+        PassPkt pp;
+        pp.data.assign(p->data, p->data + p->size);
+        const int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
+        pp.pts = ts != AV_NOPTS_VALUE ? ts * vtb_ : passLastPts_;
+        passLastPts_ = pp.pts;
+        pp.key = (p->flags & AV_PKT_FLAG_KEY) != 0;
+        if (!pp.data.empty()) passQ_.push_back(std::move(pp));
+    };
+    if (!bsf_) { add(pkt); return; }
+    if (av_packet_ref(bsfPkt_, pkt) < 0) return;
+    if (av_bsf_send_packet(bsf_, bsfPkt_) < 0) { av_packet_unref(bsfPkt_); return; }
+    while (av_bsf_receive_packet(bsf_, bsfPkt_) == 0) {
+        add(bsfPkt_);
+        av_packet_unref(bsfPkt_);
+    }
+}
+
+bool VideoSource::popPass(double now, PassPkt& out) {
+    if (passQ_.empty()) return false;
+    double deadline = 1e18;
+    for (const auto& p : passQ_) deadline = std::min(deadline, p.pts);
+    if (now < deadline) return false;
+    out = std::move(passQ_.front());
+    passQ_.pop_front();
+    return true;
+}
+
+void VideoSource::flushPass(std::vector<PassPkt>& out) {
+    while (!passQ_.empty()) { out.push_back(std::move(passQ_.front())); passQ_.pop_front(); }
 }
 
 VideoSource::~VideoSource() {
@@ -330,6 +429,8 @@ VideoSource::~VideoSource() {
     cudaFree(swUV_);
     av_frame_free(&frame_);
     av_frame_free(&aframe_);
+    if (bsf_) av_bsf_free(&bsf_);
+    if (bsfPkt_) av_packet_free(&bsfPkt_);
     av_packet_free(&pkt_);
     avcodec_free_context(&vdec_);
     avcodec_free_context(&adec_);
