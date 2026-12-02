@@ -55,6 +55,7 @@ struct Settings {
     int hud = 0;            // sobreposicao de estatisticas
     float boost = 0.5f;     // intensidade da "luz de contraste" (fundo modo contraste): 0 .. 1
     float cmpColor = 0.5f;  // intensidade da cor oposta na luz de contraste: 0 .. 1
+    float barCrop = 0.f;    // barras pretas gravadas na imagem: fracao da altura cortada em cima e embaixo (0 .. 0.25)
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -138,6 +139,9 @@ struct App {
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1, locAmbCmp = -1, locAmbDesat = -1;
     float cmpAmbShown[3] = {-1, -1, -1};
+    GLint locAmbCrop = -1;
+    float ambCropShown = -1.f;
+    std::vector<uint8_t> ambRgb;
     GLint locVidUvMax = -1, locVidGamma = -1;
     GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1;
     float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
@@ -274,6 +278,10 @@ static bool initGl(App& s) {
                 oColor = vec4(0.0);  // barras pretas ficam transparentes: o ambiente aparece por tras
                 return;
             }
+            if (e.y < uRect.y || e.y > uRect.w) {  // barras cortadas pelo slider: preto puro
+                oColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
             vec3 c = fetchAA(vUv, (uSbs && vEye.x >= 0.5) ? 1.0 : 0.0);
             c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
             c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
@@ -307,6 +315,7 @@ static bool initGl(App& s) {
         uniform bool uLin;
         uniform vec3 uCmp;      // luz de contraste (sRGB), 0 = desligada
         uniform float uDesat;   // quanto tirar da cor propria da imagem na extensao
+        uniform float uCrop;    // barras gravadas na imagem: fracao cortada em cima e embaixo do mapa
         in vec2 vUv;
         out vec4 o;
         void main() {
@@ -318,7 +327,11 @@ static bool initGl(App& s) {
             vec3 c = vec3(0.0);
             for (int j = -2; j <= 2; ++j)
                 for (int i = -2; i <= 2; ++i)
-                    c += texture(uAmb, clamp(q + vec2(float(i), float(j)) * r * 0.5, 0.0, 1.0)).rgb;
+                {
+                    vec2 m = clamp(q + vec2(float(i), float(j)) * r * 0.5, 0.0, 1.0);
+                    m.y = uCrop + m.y * (1.0 - 2.0 * uCrop);  // pula as barras pretas do mapa
+                    c += texture(uAmb, m).rgb;
+                }
             c /= 25.0;
             // Ambiente + contraste: mantem as formas/variacoes da borda, mas tira parte da cor
             // da propria imagem e soma a luz de cor oposta (mais forte quanto mais escura a cena).
@@ -340,6 +353,7 @@ static bool initGl(App& s) {
     s.locAmbFlip = glGetUniformLocation(s.ambProg, "uFlip");
     s.locAmbCmp = glGetUniformLocation(s.ambProg, "uCmp");
     s.locAmbDesat = glGetUniformLocation(s.ambProg, "uDesat");
+    s.locAmbCrop = glGetUniformLocation(s.ambProg, "uCrop");
     glGenTextures(1, &s.ambTex);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -648,7 +662,9 @@ static void renderToSwapchain(App& s) {
     glUniform1i(s.locLinearize, s.srgbSwapchain ? 1 : 0);
     glUniform1i(s.locFlip, kFlipVertical ? 1 : 0);
     glUniform2f(s.locScale, s.scaleU, s.scaleV);
-    glUniform4f(s.locVidRect, s.contentRect[0], s.contentRect[1], s.contentRect[2], s.contentRect[3]);
+    float er[4];
+    effRect(s, er);
+    glUniform4f(s.locVidRect, er[0], er[1], er[2], er[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
     glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
@@ -673,11 +689,13 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
-                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor);
+    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
+                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor, &t.barCrop);
     if (n < 10) t.hud = 0;
     if (n < 11) t.boost = 0.5f;
     if (n < 12) t.cmpColor = 0.5f;
+    if (n < 13) t.barCrop = 0.f;
+    t.barCrop = clampf(t.barCrop, 0.f, 0.25f);
     t.boost = clampf(t.boost, 0.f, 1.f);
     t.cmpColor = clampf(t.cmpColor, 0.f, 1.f);
     if (n == 8) t.aa = t.aa <= 0.f ? 0.f : (t.aa < 1.5f ? 0.5f : 1.f);  // formato antigo (0/1/2)
@@ -695,8 +713,8 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor);
+    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor, s.set.barCrop);
     fclose(f);
 }
 
@@ -1045,7 +1063,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         return m;
     };
     const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 7); b.dirty = true; }
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 8); b.dirty = true; }
     const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
     const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
     bool changed = false;
@@ -1057,10 +1075,11 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         else if (b.picSel == 4) s.set.aa = clampf(s.set.aa + h * 0.05f, 0.f, 1.f);
         else if (b.picSel == 5) s.set.boost = clampf(s.set.boost + h * 0.05f, 0.f, 1.f);
         else if (b.picSel == 6) s.set.cmpColor = clampf(s.set.cmpColor + h * 0.05f, 0.f, 1.f);
-        changed = b.picSel <= 6;
+        else if (b.picSel == 7) s.set.barCrop = clampf(s.set.barCrop + h * 0.005f, 0.f, 0.25f);
+        changed = b.picSel <= 7;
     }
-    if (aEdge && b.picSel == 7) {
-        s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f; s.set.boost = 0.5f; s.set.cmpColor = 0.5f;
+    if (aEdge && b.picSel == 8) {
+        s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f; s.set.boost = 0.5f; s.set.cmpColor = 0.5f; s.set.barCrop = 0.f;
         changed = true;
     }
     if (changed) { s.picDirty = true; b.dirty = true; saveSettings(s); }
@@ -1161,19 +1180,23 @@ static void renderBrowser(App& s) {
         const bool cmpOn = bgContrast(s.set.bg);
         const char* names[7] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing",
                                 cmpOn ? "Luz de contraste" : "Luz de contraste (fundo: botão A)",
-                                cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)"};
-        const float vals[7] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa,
-                               s.set.boost, s.set.cmpColor};
-        const float defs[7] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.5f};
-        for (int i = 0; i < 8; ++i) {
-            float y = 112 + i * 100;
-            if (i == b.picSel) ui.rect(20, y - 14, W - 40, i < 7 ? 92 : 76, 0x3D6DE0FF);
-            if (i == 7) { ui.text(60, y + 36, "Restaurar padrão (A)", 34, 0xFFFFFFFF); continue; }
+                                cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)",
+                                "Barras pretas (corte em cima/embaixo)"};
+        const float vals[8] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa,
+                               s.set.boost, s.set.cmpColor, s.set.barCrop / 0.25f};
+        const float defs[8] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.5f, 0.f};
+        for (int i = 0; i < 9; ++i) {
+            float y = 112 + i * 90;
+            if (i == b.picSel) ui.rect(20, y - 14, W - 40, i < 8 ? 86 : 76, 0x3D6DE0FF);
+            if (i == 8) { ui.text(60, y + 36, "Restaurar padrão (A)", 34, 0xFFFFFFFF); continue; }
             y -= 6;
             ui.text(60, y + 34, names[i], 34, 0xFFFFFFFF);
             char val[24];
             if (i == 3) snprintf(val, sizeof(val), "%.2f", s.set.gamma);
-            else if (i == 5 || i == 6) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
+            else if (i == 7) {
+                if (s.set.barCrop < 0.001f) snprintf(val, sizeof(val), "Desligado");
+                else snprintf(val, sizeof(val), "%.1f%% cada lado", s.set.barCrop * 100.f);
+            } else if (i == 5 || i == 6) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
             else if (i == 4) {
                 if (s.set.aa < 0.01f) snprintf(val, sizeof(val), "Desligado");
                 else snprintf(val, sizeof(val), "%d%%", (int)lrintf(s.set.aa * 100.f));
@@ -1335,7 +1358,9 @@ static void contrastTarget(App& s, const std::vector<uint8_t>& rgb) {
     auto lum = [](float r, float g, float b) { return 0.2126f * r + 0.7152f * g + 0.0722f * b; };
     float minY = 1.f, avg[3] = {0, 0, 0};
     int cnt = 0;  // o mapa ja vem so da area util da imagem (sem as barras pretas)
-    for (int y = 0; y < proto::kAmbH; ++y)
+    for (int y = 0; y < proto::kAmbH; ++y) {
+        const float v = (y + 0.5f) / proto::kAmbH;
+        if (v < s.set.barCrop || v > 1.f - s.set.barCrop) continue;  // barras pretas gravadas na imagem
         for (int x = 0; x < proto::kAmbW; ++x) {
             const uint8_t* p = &rgb[(y * proto::kAmbW + x) * 3];
             const float r = p[0] / 255.f, g = p[1] / 255.f, b = p[2] / 255.f;
@@ -1343,6 +1368,7 @@ static void contrastTarget(App& s, const std::vector<uint8_t>& rgb) {
             avg[0] += r; avg[1] += g; avg[2] += b;
             ++cnt;
         }
+    }
     if (!cnt) return;
     for (float& a : avg) a /= cnt;
     const float yAvg = lum(avg[0], avg[1], avg[2]);
@@ -1365,6 +1391,15 @@ static void contrastColor(const App& s, float out[3]) {
     for (int i = 0; i < 3; ++i) out[i] = clampf(comp[i] / cy * level, 0.f, 1.f);
 }
 
+// Area util final: o retangulo do servidor (barras que o player criou) menos as barras gravadas
+// na propria imagem, cortadas pelo slider "Barras pretas".
+static void effRect(const App& s, float r[4]) {
+    for (int i = 0; i < 4; ++i) r[i] = s.contentRect[i];
+    const float h = r[3] - r[1];
+    r[1] += h * s.set.barCrop;
+    r[3] -= h * s.set.barCrop;
+}
+
 static void updateAmbient(App& s, float angle) {
     std::vector<uint8_t> rgb;
     uint16_t r[4];
@@ -1373,12 +1408,18 @@ static void updateAmbient(App& s, float angle) {
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, proto::kAmbW, proto::kAmbH, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
         for (int i = 0; i < 4; ++i) s.contentRect[i] = r[i] / 65535.f;
+        s.ambRgb = rgb;
         contrastTarget(s, rgb);
         s.ambValid = true;
         s.ambDirty = true;
     }
     const float ex = angle > 0.01f ? std::min(3.f, 6.0f / angle) : 3.f;  // cilindro: no maximo ~340 graus
     if (ex != s.ambEx) { s.ambEx = ex; s.ambDirty = true; }
+    if (s.ambCropShown != s.set.barCrop) {  // slider mudou: recalcula a luz e redesenha a extensao
+        s.ambCropShown = s.set.barCrop;
+        if (s.ambValid) contrastTarget(s, s.ambRgb);
+        s.ambDirty = true;
+    }
     if (!bgAmbient(s.set.bg) || !s.ambValid) return;
     const bool withCmp = s.set.bg == kBgAmbCmp;
     float cmpDiff = 0.f;
@@ -1392,7 +1433,10 @@ static void updateAmbient(App& s, float angle) {
     glUseProgram(s.ambProg);
     glUniform2f(s.locAmbScale, 1.f, 1.f);
     glUniform1i(s.locAmbFlip, 0);
-    glUniform4f(s.locAmbRect, s.contentRect[0], s.contentRect[1], s.contentRect[2], s.contentRect[3]);
+    float er[4];
+    effRect(s, er);
+    glUniform4f(s.locAmbRect, er[0], er[1], er[2], er[3]);
+    glUniform1f(s.locAmbCrop, s.set.barCrop);
     glUniform2f(s.locAmbE, s.ambEx, s.ambEy);
     const int eyeW = s.dec->mono() ? s.vidW : s.vidW / 2;
     glUniform1f(s.locAmbAspect, eyeW / (float)std::max(1, s.vidH));
