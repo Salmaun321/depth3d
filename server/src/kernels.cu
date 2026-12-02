@@ -344,6 +344,31 @@ __global__ void kGameDisparity(cudaTextureObject_t depth, float* out, int w, int
     }
 }
 
+__global__ void kGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float r, g, b;
+    if (fmt == 2) {
+        const unsigned int v = tex2D<unsigned int>(src, x + 0.5f, y + 0.5f);
+        r = (v & 1023) / 1023.f; g = ((v >> 10) & 1023) / 1023.f; b = ((v >> 20) & 1023) / 1023.f;
+    } else {
+        const float4 c = tex2D<float4>(src, x + 0.5f, y + 0.5f);
+        if (fmt == 1) { r = c.z; g = c.y; b = c.x; } else { r = c.x; g = c.y; b = c.z; }
+        if (fmt == 3) {  // scRGB linear (1.0 = 80 nits): tone mapping simples e sRGB
+            auto tm = [](float v) {
+                v = fmaxf(v * 0.8f, 0.f);
+                v = v / (1.f + v);
+                return v <= 0.0031308f ? 12.92f * v : 1.055f * __powf(v, 1.f / 2.4f) - 0.055f;
+            };
+            r = tm(r); g = tm(g); b = tm(b);
+        }
+    }
+    surf2Dwrite(make_uchar4((unsigned char)__float2uint_rn(__saturatef(b) * 255.f),
+                            (unsigned char)__float2uint_rn(__saturatef(g) * 255.f),
+                            (unsigned char)__float2uint_rn(__saturatef(r) * 255.f), 255),
+                dst, x * 4, y);
+}
+
 __global__ void kGameStats(float* stats) {  // 1 thread: aplica a media do frame com suavizacao e zera o acumulador
     stats[0] = stats[2] == 0.f ? stats[1] : stats[0] * 0.95f + stats[1] * 0.05f;
     stats[2] = 1.f;
@@ -424,4 +449,7 @@ void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, in
 }
 void launchNormCurve(float* d, const float* ema, int n, float curve, cudaStream_t s) {
     kNormCurve<<<(n + 255) / 256, 256, 0, s>>>(d, ema, n, curve);
+}
+void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s) {
+    kGameColor<<<grid2(w, h), kBlk, 0, s>>>(src, fmt, dst, w, h);
 }

@@ -54,6 +54,9 @@ void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, in
 // Normaliza para 0..1 com o min/max suavizado (ema) e aplica a curva (expoente < 1 realca o cenario distante).
 void launchNormCurve(float* d, const float* ema, int n, float curve, cudaStream_t s);
 
+// Imagem do jogo (formato 0 RGBA8, 1 BGRA8, 2 RGB10A2, 3 RGBA16F/scRGB) -> canvas BGRA 8 bits.
+void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s);
+
 // ---- profundidade com optical flow ----
 // Luminancia (8 bits) da textura em w x h para a entrada do optical flow.
 void launchLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, cudaStream_t s);

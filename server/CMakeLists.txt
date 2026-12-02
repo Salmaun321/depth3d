@@ -27,5 +27,5 @@ target_compile_options(depth3d_server PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_f
 set_target_properties(depth3d_server PROPERTIES CUDA_RUNTIME_LIBRARY Static)
 
 target_link_libraries(depth3d_server PRIVATE
-    CUDA::cudart_static CUDA::cuda_driver d3d11 dxgi ws2_32 winmm ole32 shell32 uuid d3dcompiler
+    CUDA::cudart_static CUDA::cuda_driver d3d11 dxgi ws2_32 winmm ole32 shell32 uuid d3dcompiler d3d12
     avformat avcodec avutil swresample swscale)

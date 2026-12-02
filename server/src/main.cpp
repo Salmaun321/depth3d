@@ -471,7 +471,7 @@ int main() {
     const int W = pipe.W, H = pipe.H, OW = pipe.OW;
 
     GameSource game;
-    const bool gameOk = game.init(cap.device(), cap.context());
+    const bool gameOk = game.init(cap.adapter());
 
     UdpServer net;
     net.setMediaRoots(c.media);
