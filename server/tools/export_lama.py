@@ -32,7 +32,32 @@ cfg = OmegaConf.create(yaml.safe_load(open(f"{args.weights}/config.yaml")))
 cfg.generator.resnet_conv_kwargs.use_jit = True
 gen_kwargs = OmegaConf.to_container(cfg.generator, resolve=True)
 gen = make_generator(cfg, **gen_kwargs)
-state = torch.load(f"{args.weights}/models/best.ckpt", map_location="cpu", weights_only=False)["state_dict"]
+# o checkpoint tambem guarda objetos do treino (callbacks do pytorch_lightning): viram objetos vazios
+import pickle  # noqa: E402
+
+
+class _Dummy:
+    def __init__(self, *a, **k):
+        pass
+
+    def __setstate__(self, s):
+        pass
+
+
+class _SafeUnpickler(pickle.Unpickler):
+    def find_class(self, mod, name):
+        try:
+            return super().find_class(mod, name)
+        except Exception:
+            return _Dummy
+
+
+_pm = types.ModuleType("safe_pickle")
+_pm.Unpickler = _SafeUnpickler
+_pm.load = pickle.load
+_pm.__name__ = "pickle"
+state = torch.load(f"{args.weights}/models/best.ckpt", map_location="cpu", weights_only=False,
+                   pickle_module=_pm)["state_dict"]
 gstate = {k[len("generator."):]: v for k, v in state.items() if k.startswith("generator.")}
 res = gen.load_state_dict(gstate, strict=False)
 print("pesos: faltando", len(res.missing_keys), "sobrando", len(res.unexpected_keys))
