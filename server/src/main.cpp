@@ -68,7 +68,9 @@ struct Config {
     bool autoRate = true;    // bitrate automatico (ate --mbps) conforme o que o Pico aguenta
     bool passthrough = true; // player: manda o video original quando o Pico consegue decodificar
     bool outpaint = true;    // globo ambiente preenchido pela IA (LaMa), quando o Pico usa o globo
-    std::string lama = "lama.engine";
+    int lamaSize = 512;      // resolucao do LaMa (precisa de lama_<N>.engine)
+    int lamaHz = 10;         // execucoes por segundo
+    int lamaArea = 60;       // area inventada em volta da imagem (0..100)
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -103,7 +105,9 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--no-auto-rate" || a == "--fixed-rate") c.autoRate = false;
         else if (a == "--no-passthrough") c.passthrough = false;
         else if (a == "--no-outpaint") c.outpaint = false;
-        else if (a == "--lama") c.lama = next();
+        else if (a == "--lama-size") c.lamaSize = atoi(next());
+        else if (a == "--lama-hz") c.lamaHz = std::min(15, std::max(2, atoi(next())));
+        else if (a == "--lama-area") c.lamaArea = std::min(100, std::max(0, atoi(next())));
         else if (a == "--input") {
             std::string m = next();
             c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : (m == "game" || m == "jogo") ? 3 : 0;
@@ -157,6 +161,9 @@ static Commands handleKeys(Config& c, UdpServer& net) {
         c.passthrough = sc.passthrough != 0;
         if (c.outpaint != (sc.outpaint != 0)) printf("Globo com IA (LaMa): %s\n", sc.outpaint ? "ligado" : "desligado");
         c.outpaint = sc.outpaint != 0;
+        if (sc.lamaSize == 256 || sc.lamaSize == 384 || sc.lamaSize == 512 || sc.lamaSize == 768) c.lamaSize = sc.lamaSize;
+        if (sc.lamaHz >= 2 && sc.lamaHz <= 15) c.lamaHz = sc.lamaHz;
+        if (sc.lamaArea <= 100) c.lamaArea = sc.lamaArea;
         if (sc.mbps >= 20 && sc.mbps <= 500) c.mbps = sc.mbps;
         cmd.cfgChanged = true;
         cmd.passChanged = passOld != c.passthrough;
@@ -563,8 +570,48 @@ int main() {
 
     GameSource game;
     const bool gameOk = game.init(cap.adapter());
-    Outpaint op;
-    op.load(c.lama);
+    // ---- Outpaint (LaMa): uma engine por resolucao (lama_256.engine ... lama_768.engine); troca sem reiniciar ----
+    static const int kLamaSizes[4] = {256, 384, 512, 768};
+    auto lamaPath = [](int n) { return "lama_" + std::to_string(n) + ".engine"; };
+    int lamaMask = 0;
+    for (int i = 0; i < 4; ++i)
+        if (GetFileAttributesA(lamaPath(kLamaSizes[i]).c_str()) != INVALID_FILE_ATTRIBUTES) lamaMask |= 1 << i;
+    const bool lamaLegacy = !(lamaMask & 4) && GetFileAttributesA("lama.engine") != INVALID_FILE_ATTRIBUTES;
+    if (lamaLegacy) lamaMask |= 4;  // lama.engine da versao anterior = 512
+    if (!lamaMask) printf("Outpaint (LaMa): nenhuma engine encontrada - rode build_lama.bat uma vez. O globo usa so as bordas.\n");
+    std::unique_ptr<Outpaint> op, opNext;
+    std::thread opLoader;
+    std::atomic<bool> opLoaded{false};
+    int opLoadingSize = 0;
+    auto lamaAvailable = [&](int n) {
+        for (int i = 0; i < 4; ++i) if (kLamaSizes[i] == n) return (lamaMask >> i & 1) != 0;
+        return false;
+    };
+    if (lamaMask && !lamaAvailable(c.lamaSize)) {  // resolucao pedida nao gerada: 512 se houver, senao a maior
+        if (lamaAvailable(512)) c.lamaSize = 512;
+        else for (int i = 3; i >= 0; --i) if (lamaMask & (1 << i)) { c.lamaSize = kLamaSizes[i]; break; }
+    }
+    // Carrega em segundo plano a engine da resolucao pedida; troca quando estiver pronta.
+    auto pumpLama = [&] {
+        if (opLoadingSize && opLoaded.load()) {
+            if (opLoader.joinable()) opLoader.join();
+            if (opNext && opNext->loaded()) op = std::move(opNext);
+            opNext.reset();
+            opLoadingSize = 0;
+            opLoaded = false;
+        }
+        const int want = c.lamaSize;
+        if (!c.outpaint || opLoadingSize || !lamaAvailable(want) || (op && op->size() == want)) return;
+        opLoadingSize = want;
+        const std::string path = (want == 512 && lamaLegacy) ? "lama.engine" : lamaPath(want);
+        opNext = std::make_unique<Outpaint>();
+        opLoader = std::thread([&, path, dev = cudaDev] {
+            cudaSetDevice(dev);
+            if (!opNext->load(path)) printf("Outpaint (LaMa): falha ao carregar %s.\n", path.c_str());
+            opLoaded = true;
+        });
+    };
+    pumpLama();
 
     UdpServer net;
     net.setMediaRoots(c.media);
@@ -641,14 +688,16 @@ int main() {
         net.sendAmbient(ambHost, rr);
         // Globo com IA: o LaMa inventa o que ha em volta da imagem (so quando o Pico esta usando o globo)
         const int globe = net.cmdGlobe.load();
-        if (c.outpaint && op.loaded() && (globe & 1)) {
+        pumpLama();
+        if (c.outpaint && op && op->loaded() && (globe & 1)) {
             const float crop = std::min(0.25f, (globe >> 1) / 10000.f);  // barras pretas cortadas no Pico
             const float hh = sample[3] - sample[1];
             const float area[4] = {sample[0], sample[1] + hh * crop, sample[2], sample[3] - hh * crop};
             if (aspect <= 0.f) aspect = ((r[2] - r[0]) * W) / std::max(1e-3f, (r[3] - r[1]) * H);
             aspect /= std::max(0.5f, 1.f - 2.f * crop);
             float orect[4];
-            if (op.tick(tex, area, aspect, stream, opRgb, orect)) {
+            const float frac = 0.8f - 0.5f * c.lamaArea / 100.f;  // 0 -> imagem ocupa 80% da tela gerada, 100 -> 30%
+            if (op->tick(tex, area, aspect, frac, 1000 / std::max(2, c.lamaHz), stream, opRgb, orect)) {
                 std::string blob((const char*)orect, sizeof(orect));
                 blob.append((const char*)opRgb.data(), opRgb.size());
                 const uint32_t id = ++opSeq;
@@ -677,7 +726,11 @@ int main() {
         sc.mbps = (uint16_t)c.mbps;
         sc.curMbps = passActive ? 0 : (uint16_t)std::max(0, rate.cur.load());
         sc.outpaint = c.outpaint;
-        sc.outpaintOk = op.loaded();
+        sc.outpaintOk = (uint8_t)lamaMask;
+        sc.lamaSize = (uint16_t)c.lamaSize;
+        sc.lamaHz = (uint8_t)c.lamaHz;
+        sc.lamaArea = (uint8_t)c.lamaArea;
+        sc.lamaActive = (uint16_t)(op && op->loaded() ? op->size() : 0);
         net.sendCfg(sc);
     };
     auto toggle2d = [&] {
@@ -1131,6 +1184,7 @@ int main() {
     }
 
     encTh.stop();
+    if (opLoader.joinable()) opLoader.join();
     net.stop();
     cudaGraphicsUnregisterResource(capRes);
     timeEndPeriod(1);

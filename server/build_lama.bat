@@ -1,8 +1,18 @@
 @echo off
-REM Gera lama.engine (outpaint do globo ambiente) a partir de lama_fp32.onnx. Rode UMA vez, na sua maquina.
-REM Se o globo com IA ficar com manchas/artefatos, apague lama.engine e troque --fp16 por nada (FP32, mais lento).
+REM Gera as engines do LaMa (globo ambiente preenchido pela IA) a partir dos lama_<N>.onnx. Rode UMA vez, na sua maquina.
+REM Cada resolucao (256, 384, 512, 768) vira lama_<N>.engine; o slider no Pico escolhe entre as que existirem.
+REM Se o globo com IA ficar com manchas/artefatos, apague os .engine e tire o --fp16 abaixo (FP32, mais lento).
 set TRT=H:\down\TensorRT-10.16.1.11
 set PATH=%TRT%\bin;%TRT%\lib;%PATH%
 cd /d "%~dp0"
-trtexec --onnx=lama_fp32.onnx --saveEngine=lama.engine --fp16
+for %%N in (256 384 512 768) do (
+  if exist lama_%%N.onnx (
+    echo === LaMa %%N x %%N ===
+    trtexec --onnx=lama_%%N.onnx --saveEngine=lama_%%N.engine --fp16
+  )
+)
+if exist lama_fp32.onnx if not exist lama_512.onnx (
+  echo === LaMa 512 x 512 (arquivo antigo lama_fp32.onnx) ===
+  trtexec --onnx=lama_fp32.onnx --saveEngine=lama_512.engine --fp16
+)
 pause

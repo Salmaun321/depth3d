@@ -4,30 +4,32 @@
 #include <string>
 #include <vector>
 
-// Outpaint com o LaMa (TensorRT, entrada fixa 512x512): a imagem fica no centro de uma tela maior e a IA
+// Outpaint com o LaMa (TensorRT, entrada quadrada fixa: 256/384/512/768): a imagem fica no centro de uma tela maior e a IA
 // inventa o que haveria em volta. O resultado (128x128) vai para o Pico e alimenta o globo ambiente.
 // Roda em paralelo (stream proprio), ~10 vezes por segundo, com suavizacao no tempo para nao tremer.
 class Outpaint {
 public:
-    static constexpr int kIn = 512;   // resolucao do modelo
     static constexpr int kOut = 128;  // resolucao enviada ao Pico
     ~Outpaint();
     bool load(const std::string& enginePath);
     bool loaded() const { return ctx_ != nullptr; }
+    int size() const { return n_; }  // resolucao do modelo (lado da tela quadrada)
     // Chamado a cada frame com a imagem 2D (textura normalizada) e a area util dela (u0, v0, u1, v1).
     // aspect = largura/altura dessa area em pixels. Dispara a IA quando e hora; quando um resultado fica
     // pronto, devolve true com rgb (kOut*kOut*3) e o retangulo do conteudo dentro da tela gerada.
-    bool tick(cudaTextureObject_t tex, const float area[4], float aspect, cudaStream_t st, std::vector<uint8_t>& rgb,
-              float rect[4]);
+    // frac = fracao da largura da tela gerada ocupada pela imagem (o resto e inventado); intervalMs = tempo entre execucoes.
+    bool tick(cudaTextureObject_t tex, const float area[4], float aspect, float frac, int intervalMs, cudaStream_t st,
+              std::vector<uint8_t>& rgb, float rect[4]);
     void reset() { resetHist_ = true; }
 
 private:
     nvinfer1::IRuntime* rt_ = nullptr;
     nvinfer1::ICudaEngine* eng_ = nullptr;
     nvinfer1::IExecutionContext* ctx_ = nullptr;
-    float* img_ = nullptr;   // 1x3x512x512, 0..1
-    float* mask_ = nullptr;  // 1x1x512x512, 1 = preencher
-    float* out_ = nullptr;   // 1x3x512x512 (0..255 ou 0..1)
+    int n_ = 512;
+    float* img_ = nullptr;   // 1x3xNxN, 0..1
+    float* mask_ = nullptr;  // 1x1xNxN, 1 = preencher
+    float* out_ = nullptr;   // 1x3xNxN (0..255 ou 0..1)
     float* hist_ = nullptr;  // 3 x kOut x kOut, suavizado no tempo
     uint8_t* rgbDev_ = nullptr;
     uint8_t* rgbHost_ = nullptr;

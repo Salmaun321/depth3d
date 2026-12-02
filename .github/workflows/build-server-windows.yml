@@ -100,15 +100,39 @@ jobs:
   lama:
     runs-on: ubuntu-latest
     steps:
-      - name: Baixar LaMa (ONNX 512x512, Carve/LaMa-ONNX)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Mais memoria (swap)
         run: |
-          pip install --quiet huggingface_hub
-          python -c "from huggingface_hub import hf_hub_download; hf_hub_download('Carve/LaMa-ONNX','lama_fp32.onnx',local_dir='lama')"
-          ls -la lama
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2 || true
+          free -h
+      - name: Exportar LaMa (256, 384, 512, 768)
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet onnx onnxruntime omegaconf pyyaml huggingface_hub numpy
+          git clone --depth 1 https://github.com/Carve-Photos/lama lama
+          python -c "from huggingface_hub import hf_hub_download; hf_hub_download('smartywu/big-lama','big-lama.zip',local_dir='.')"
+          unzip -q big-lama.zip
+          OMP_NUM_THREADS=4 python repo/server/tools/export_lama.py --repo lama --weights big-lama --sizes 256 384 512 768
+          python - <<'PY'
+          import numpy as np, onnxruntime as ort
+          for n in (256, 384, 512, 768):
+              s = ort.InferenceSession(f"lama_{n}.onnx", providers=["CPUExecutionProvider"])
+              img = np.random.rand(1, 3, n, n).astype(np.float32)
+              msk = np.zeros((1, 1, n, n), np.float32); msk[..., :, : n // 4] = 1
+              out = s.run(None, {"image": img, "mask": msk})[0]
+              print(n, out.shape, float(out.min()), float(out.max()))
+              assert out.shape == (1, 3, n, n)
+          PY
+          mkdir out && mv lama_*.onnx out/ && ls -la out
       - uses: actions/upload-artifact@v4
         with:
           name: Depth3D-ONNX-LaMa
-          path: lama/lama_fp32.onnx
+          path: out/
 
   model-large:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.large }}

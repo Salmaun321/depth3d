@@ -95,8 +95,11 @@ struct StreamCfg {
     uint16_t mbps;    // bitrate maximo (fixo se autoRate = 0)
     uint16_t curMbps; // servidor -> cliente: bitrate em uso agora (0 = video original, sem recodificar)
     uint8_t outpaint; // globo ambiente preenchido pela IA (LaMa)
-    uint8_t outpaintOk; // servidor -> cliente: o modelo LaMa esta carregado
-    uint16_t reserved3;
+    uint8_t outpaintOk; // servidor -> cliente: resolucoes do LaMa disponiveis (bit0 256, bit1 384, bit2 512, bit3 768)
+    uint16_t lamaSize;  // resolucao do LaMa (256/384/512/768); servidor -> cliente: a pedida (lamaActive = a carregada)
+    uint8_t lamaHz;     // execucoes do LaMa por segundo (2..15)
+    uint8_t lamaArea;   // area inventada em volta da imagem (0..100)
+    uint16_t lamaActive;  // servidor -> cliente: resolucao carregada agora (0 = nenhuma / carregando)
 };
 #pragma pack(pop)
 
