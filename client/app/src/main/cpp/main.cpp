@@ -60,12 +60,7 @@ struct Settings {
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
-    {0.06f, 0.06f, 0.07f},  // cinza escuro
-    {0.18f, 0.18f, 0.20f},  // cinza
-    {0.02f, 0.03f, 0.10f},  // azul noite
-    {0.08f, 0.02f, 0.10f},  // roxo escuro
-    {0.02f, 0.08f, 0.05f},  // verde escuro
-    {0.85f, 0.85f, 0.85f},  // branco suave
+    {0.50f, 0.50f, 0.50f},  // cinza 50%
 };
 constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
 constexpr int kBgAmbient = kNumBg;       // botao A: extensao ambiente das bordas
@@ -77,6 +72,10 @@ constexpr int kNumBgStates = kNumBg + 5;
 static inline bool bgAmbient(int bg) { return bg == kBgAmbient || bg == kBgAmbCmp; }  // extensao plana/cilindrica
 static inline bool bgGlobe(int bg) { return bg == kBgGlobe || bg == kBgGlobeCmp; }
 static inline bool bgContrast(int bg) { return bg == kBgContrast || bg == kBgAmbCmp || bg == kBgGlobeCmp; }
+// Ciclo do botao A: preto -> cinza 50% -> globo ambiente -> globo ambiente + contraste
+static const int kBgCycle[] = {0, 1, kBgGlobe, kBgGlobeCmp};
+constexpr int kBgCycleN = sizeof(kBgCycle) / sizeof(kBgCycle[0]);
+static inline bool bgAllowed(int bg) { for (int b : kBgCycle) if (b == bg) return true; return false; }
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
 constexpr int kEqW = 1024, kEqH = 512;   // textura do globo ambiente (esfera inteira)
 constexpr int kGlobeEye = 512;           // resolucao por olho do globo (o conteudo e desfocado)
@@ -974,7 +973,8 @@ static void loadSettings(App& s) {
     if (n < 9) t.gamma = 1.f;
     t.aa = clampf(t.aa, 0.f, 1.f);
     t.gamma = clampf(t.gamma, 0.6f, 1.6f);
-    if (n >= 4 && t.bg >= 0 && t.bg < kNumBgStates) {
+    if (n >= 4 && !bgAllowed(t.bg)) t.bg = 0;
+    if (n >= 4) {
         if (n < 7) { t.bright = 0.f; t.contrast = 1.f; t.sat = 1.f; }
         s.set = t;
     }
@@ -1901,7 +1901,9 @@ static void handleInput(App& s, float dt) {
     if (r.x != 0 && s.hasCylinder) { s.set.curve = clampf(s.set.curve + r.x * dt * 0.5f, 0.f, 1.f); moving = true; }
     if (l.y != 0) { s.set.distance = clampf(s.set.distance - l.y * dt * 1.2f, 0.6f, 8.f); moving = true; }
     if (a && !s.prevA) {
-        s.set.bg = (s.set.bg + 1) % kNumBgStates;
+        int pos = 0;
+        for (int i = 0; i < kBgCycleN; ++i) if (kBgCycle[i] == s.set.bg) pos = i;
+        s.set.bg = kBgCycle[(pos + 1) % kBgCycleN];
         s.settingsDirty = true;
         s.ambRendered = false;
         s.br.dirty = true;
