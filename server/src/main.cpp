@@ -141,6 +141,11 @@ static void restartServer(const proto::RestartCfg& r) {
     printf("Reiniciando: %dx%d @ %d fps, %d Mbps, fonte %s\n", r.w, r.h, r.fps, r.mbps, r.input ? "jogo" : "IA");
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
+    printf("Novo servidor: %ls\n", cmd.c_str());
+    wchar_t comspec[MAX_PATH] = L"cmd.exe";
+    GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH);
+    // cmd /c "..." mantem a janela aberta se o novo servidor falhar (para ver o erro)
+    cmd = quote(comspec) + L" /c \"" + cmd + L" & if errorlevel 1 if not errorlevel 99 pause\"";
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(0);
     if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &pi)) {
@@ -806,13 +811,20 @@ int main(int argc, char** argv) {
                         r.w &= ~3; r.h &= ~1;
                         if (r.w >= 640 && r.h >= 360 && r.w <= proto::kMaxW && r.h <= proto::kMaxH && r.fps >= 24 &&
                             r.fps <= 120 && r.mbps >= 10 && r.mbps <= 500) {
-                            loopback.stop();
-                            enc.stop();
-                            net.stop();  // libera a porta para o novo processo
+                            printf("Pico pediu reinicio do servidor.\n");
+                            fflush(stdout);
+                            // So fecha o socket (libera a porta) e sai na hora: parar encoder/audio/CUDA pode travar
+                            // na saida do processo; o Windows libera tudo ao terminar.
+                            net.stop();
                             restartServer(r);
-                            timeEndPeriod(1);
-                            ExitProcess(99);
+                            fflush(stdout);
+                            TerminateProcess(GetCurrentProcess(), 99);
+                        } else {
+                            printf("Reinicio recusado: configuracao invalida (%dx%d @ %d fps, %d Mbps).\n", r.w, r.h, r.fps, r.mbps);
                         }
+                    } else {
+                        printf("Reinicio recusado: pacote de %d bytes (APK e servidor de versoes diferentes?).\n",
+                               (int)cmd.payload.size());
                     }
                     break;
                 case proto::CMD_SUB_SET:
