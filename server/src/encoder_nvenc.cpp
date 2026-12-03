@@ -19,7 +19,10 @@ static double nowMs() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-bool AsyncEncoder::start(CUcontext ctx, int maxW, int maxH, int mbps, bool tenBit, UdpServer* net) {
+bool AsyncEncoder::start(CUcontext ctx, int maxW, int maxH, int mbps, bool tenBit, int preset, bool intraRefresh,
+                         UdpServer* net) {
+    preset_ = preset < 1 ? 1 : (preset > 7 ? 7 : preset);
+    intraRefresh_ = intraRefresh;
     ctx_ = ctx;
     net_ = net;
     mbps_ = mbps;
@@ -116,7 +119,10 @@ bool AsyncEncoder::openSession(int w, int h, int fps) {
     fn_.nvEncGetEncodeCaps(enc_, NV_ENC_CODEC_HEVC_GUID, &cp, &asyncCap);
     async_ = asyncCap != 0;
 
-    const GUID preset = NV_ENC_PRESET_P5_GUID;  // P5: boa qualidade, ainda cabe em 16 ms a 7680x2160
+    static const GUID kPresets[7] = {NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID,
+                                     NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID,
+                                     NV_ENC_PRESET_P7_GUID};
+    const GUID preset = kPresets[preset_ - 1];  // P1 = mais rapido ... P7 = melhor qualidade
     const NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
     NV_ENC_PRESET_CONFIG pc{NV_ENC_PRESET_CONFIG_VER};
@@ -141,9 +147,12 @@ bool AsyncEncoder::openSession(int w, int h, int fps) {
     NV_ENC_CONFIG_HEVC& hc = cfg.encodeCodecConfig.hevcConfig;
     hc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hc.repeatSPSPPS = 1;
-    hc.enableIntraRefresh = 1;           // espalha o "keyframe" em varios frames: sem picos no Wi-Fi
-    hc.intraRefreshPeriod = fps * 2;
-    hc.intraRefreshCnt = fps / 4;
+    // Intra refresh impede a divisao do frame entre os 2 NVENC (fica ~2x mais lento): desligado por padrao.
+    if (intraRefresh_) {
+        hc.enableIntraRefresh = 1;
+        hc.intraRefreshPeriod = fps * 2;
+        hc.intraRefreshCnt = fps / 4;
+    }
     hc.chromaFormatIDC = 1;
     hc.level = NV_ENC_LEVEL_AUTOSELECT;
     hc.tier = NV_ENC_TIER_HEVC_HIGH;
@@ -195,8 +204,9 @@ bool AsyncEncoder::openSession(int w, int h, int fps) {
         }
     }
     w_ = w; h_ = h; fps_ = fps;
-    printf("NVENC HEVC %s %dx%d @ %d fps, %d Mbps CBR, %d buffers, modo %s\n", tenBit_ ? "Main10" : "Main", w, h,
-           fps, mbps_, kSlots, async_ ? "assincrono" : "sincrono (thread propria)");
+    printf("NVENC HEVC %s %dx%d @ %d fps, %d Mbps CBR, P%d%s, %d buffers, modo %s\n", tenBit_ ? "Main10" : "Main", w,
+           h, fps, mbps_, preset_, intraRefresh_ ? ", intra refresh" : "", kSlots,
+           async_ ? "assincrono" : "sincrono (thread propria)");
     return true;
 }
 

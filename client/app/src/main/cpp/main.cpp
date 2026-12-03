@@ -53,6 +53,7 @@ struct Settings {
     int bars = -1;          // -1 = automatico, 0 = desligado, 1..40 = %
     float ambBlur = 0.6f, ambBright = 0.7f;
     int flow = 0, aiEvery = 1, subSize = 100, wifiLL = 1;
+    int ambRes = 1;         // 0 = 128x64 ... 3 = 1024x512
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -121,6 +122,7 @@ struct App {
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbTan = -1, locAmbQ = -1;
     bool ambValid = false;
+    int ambW = 0;
     uint32_t ambSeq = 0;
     float contentRect[4] = {0, 0, 1, 1};
 
@@ -571,6 +573,7 @@ static void loadSettings(App& s) {
         else if (k == "aiEvery") t.aiEvery = (int)clampf(v, 1, 4);
         else if (k == "subSize") t.subSize = (int)clampf(v, 50, 200);
         else if (k == "wifiLL") t.wifiLL = (int)v;
+        else if (k == "ambRes") t.ambRes = (int)clampf(v, 0, 3);
     }
     fclose(f);
 }
@@ -580,9 +583,9 @@ static void saveSettings(App& s) {
     if (!f) return;
     const Settings& t = s.set;
     fprintf(f, "width %f\ndistance %f\ncurve %f\nbg %d\nbright %f\ncontrast %f\nsat %f\ngamma %f\nsharp %f\n"
-               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\n",
+               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\n",
             t.width, t.distance, t.curve, t.bg, t.bright, t.contrast, t.sat, t.gamma, t.sharp, t.bars, t.ambBlur,
-            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL);
+            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes);
     fclose(f);
 }
 
@@ -672,6 +675,7 @@ static void sendPic(App& s) {
     p.ambBlur = t.ambBlur;
     p.ambBright = t.ambBright;
     p.subSize = (uint8_t)t.subSize;
+    p.ambRes = (uint8_t)t.ambRes;
     ScreenGeo g = screenGeo(s);
     const float d = t.distance;
     if (s.hasCylinder && t.curve > 0.01f) {
@@ -760,11 +764,13 @@ static void pollServer(App& s) {
         memcpy(&h, amb.data(), sizeof(h));
         float r[4] = {h.rect[0] / 65535.f, h.rect[1] / 65535.f, h.rect[2] / 65535.f, h.rect[3] / 65535.f};
         if (r[2] - r[0] > 0.2f && r[3] - r[1] > 0.2f) memcpy(s.contentRect, r, sizeof(r));
-        if (h.w == proto::kAmbW && h.h == proto::kAmbH && amb.size() >= sizeof(h) + (size_t)h.w * h.h * 3) {
-            if (!s.ambTex) {
+        if (h.w >= 64 && h.w <= proto::kAmbMaxW && h.h == h.w / 2 && amb.size() >= sizeof(h) + (size_t)h.w * h.h * 3) {
+            if (!s.ambTex || s.ambW != h.w) {  // resolucao mudou: recria a textura
+                if (s.ambTex) glDeleteTextures(1, &s.ambTex);
                 glGenTextures(1, &s.ambTex);
                 glBindTexture(GL_TEXTURE_2D, s.ambTex);
-                glTexStorage2D(GL_TEXTURE_2D, 1, s.srgbSwapchain ? GL_SRGB8 : GL_RGB8, proto::kAmbW, proto::kAmbH);
+                glTexStorage2D(GL_TEXTURE_2D, 1, s.srgbSwapchain ? GL_SRGB8 : GL_RGB8, h.w, h.h);
+                s.ambW = h.w;
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -772,7 +778,7 @@ static void pollServer(App& s) {
             }
             glBindTexture(GL_TEXTURE_2D, s.ambTex);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, proto::kAmbW, proto::kAmbH, GL_RGB, GL_UNSIGNED_BYTE,
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, h.w, h.h, GL_RGB, GL_UNSIGNED_BYTE,
                             amb.data() + sizeof(h));
             s.ambValid = true;
         }
@@ -783,7 +789,7 @@ static void pollServer(App& s) {
 // ---------------------------------------------------------------- menu
 
 enum Page { P_MAIN, P_IMAGE, P_AMBIENT, P_SUBS, P_PERF, P_BROWSER };
-static const char* kPageTitles[] = {"Depth3D", "Ajustes de imagem", "Extensão ambiente", "Legendas", "Desempenho e rede",
+static const char* kPageTitles[] = {"Depth3D", "Ajustes de imagem", "Extensão ambiente", "Legendas", "Fonte, desempenho e rede",
                                     "Arquivos de mídia"};
 
 struct Item {
@@ -836,7 +842,7 @@ static std::vector<Item> buildItems(App& s) {
             it.push_back({"Ajustes de imagem", "»", nullptr, [&s] { openPage(s, P_IMAGE); }});
             it.push_back({"Extensão ambiente", "»", nullptr, [&s] { openPage(s, P_AMBIENT); }});
             if (video) it.push_back({"Legendas", "»", nullptr, [&s] { openPage(s, P_SUBS); }});
-            it.push_back({"Desempenho e rede", "»", nullptr, [&s] { openPage(s, P_PERF); }});
+            it.push_back({"Fonte, desempenho e rede", "»", nullptr, [&s] { openPage(s, P_PERF); }});
             it.push_back({"Fechar menu", "", nullptr, [&s] { s.menuOpen = false; }});
             break;
         case P_IMAGE: {
@@ -864,6 +870,8 @@ static std::vector<Item> buildItems(App& s) {
             it.push_back({"Fundo (botão A)", kBgNames[t.bg], [&s](int d) { s.set.bg = (s.set.bg + d + kNumBg) % kNumBg; s.settingsDirty = true; }, nullptr});
             slider("Intensidade", &t.ambBright, 0.f, 1.5f, 0.05f, [](float v) { return pct(v).substr(1); });
             slider("Desfoque", &t.ambBlur, 0.f, 1.f, 0.05f, [](float v) { return pct(v).substr(1); });
+            it.push_back({"Resolução", std::to_string(proto::ambWidth(t.ambRes)) + "x" + std::to_string(proto::ambWidth(t.ambRes) / 2),
+                          [&s](int d) { s.set.ambRes = std::max(0, std::min(3, s.set.ambRes + d)); s.settingsDirty = true; }, nullptr});
             break;
         case P_SUBS:
             it.push_back({"Desligadas", s.st.subTrack < 0 ? "(ativa)" : "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_SUB_SET, -1); }});
@@ -873,6 +881,17 @@ static std::vector<Item> buildItems(App& s) {
                 s.set.subSize = std::max(50, std::min(200, s.set.subSize + d * 10)); s.settingsDirty = true; }, nullptr});
             break;
         case P_PERF:
+            it.push_back({"Fonte da área de trabalho",
+                          s.st.input ? (s.st.gameLive ? "Jogo (ReShade) ativo" : "Jogo: sem add-on") : "IA (2D para 3D)",
+                          [&s](int) { s.rx->sendCommand(proto::CMD_INPUT_MODE, s.st.input ? 0 : 1); },
+                          [&s] { s.rx->sendCommand(proto::CMD_INPUT_MODE, s.st.input ? 0 : 1); }});
+            if (s.st.input) {
+                it.push_back({"Jogo: curva de profundidade", "« »",
+                              [&s](int d) { s.rx->sendCommand(proto::CMD_GAME_DEPTH, d > 0 ? 1 : 2); }, nullptr});
+                it.push_back({"Jogo: depth invertido (auto/sim/não)", "", nullptr,
+                              [&s] { s.rx->sendCommand(proto::CMD_GAME_DEPTH, 3); }});
+                it.push_back({"Jogo: virar o depth", "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_GAME_DEPTH, 4); }});
+            }
             it.push_back({"NVIDIA Optical Flow", s.st.flowOk ? (t.flow ? "Ligado" : "Desligado") : "Indisponível no PC",
                           [&s](int) { s.set.flow ^= 1; s.settingsDirty = true; }, [&s] { s.set.flow ^= 1; s.settingsDirty = true; }});
             it.push_back({"IA de profundidade", t.aiEvery == 1 ? "Todo frame" : "A cada " + std::to_string(t.aiEvery) + " frames",

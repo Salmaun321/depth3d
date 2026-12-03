@@ -21,6 +21,7 @@
 #include "capture.h"
 #include "depth_trt.h"
 #include "encoder_nvenc.h"
+#include "game_source.h"
 #include "kernels.h"
 #include "net_udp.h"
 #include "optical_flow.h"
@@ -52,6 +53,12 @@ struct Config {
     bool loop = false;
     bool flow = false;     // NVIDIA Optical Flow (tambem liga/desliga pelo Pico)
     int aiEvery = 1;
+    int preset = 4;              // NVENC P1..P7
+    bool intraRefresh = false;   // impede a divisao entre os 2 NVENC: so se pedir
+    int input = 0;               // area de trabalho: 0 = IA (2D->3D), 1 = jogo (depth do ReShade)
+    int depthReversed = -1;      // jogo: -1 automatico, 0 normal, 1 invertido
+    bool depthFlip = false;      // jogo: depth de cabeca para baixo
+    float depthCurve = 0.5f;     // jogo: < 1 realca o cenario distante
     std::vector<std::string> media;  // pastas de midia (UTF-8); padrao = Videos do usuario
 };
 
@@ -93,6 +100,12 @@ static Config parseArgs(int argc, char** argv) {
         else if (a == "--flow") c.flow = true;
         else if (a == "--ai-every") c.aiEvery = std::max(1, std::min(4, atoi(next())));
         else if (a == "--media") c.media.push_back(acpToUtf8(next()));
+        else if (a == "--preset") c.preset = std::max(1, std::min(7, atoi(next())));
+        else if (a == "--intra-refresh") c.intraRefresh = true;
+        else if (a == "--input") { std::string m = next(); c.input = (m == "game" || m == "jogo") ? 1 : 0; }
+        else if (a == "--depth-reversed") { std::string m = next(); c.depthReversed = m == "1" ? 1 : m == "0" ? 0 : -1; }
+        else if (a == "--depth-flip") c.depthFlip = true;
+        else if (a == "--depth-curve") c.depthCurve = std::min(2.f, std::max(0.1f, (float)atof(next())));
         else if (a == "--res") {
             int w = 0, h = 0;
             if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
@@ -169,6 +182,40 @@ struct Pipeline {
                cudaEventCreateWithFlags(&mmEv[1], cudaEventDisableTiming) == cudaSuccess;
     }
 
+    // min/max do mapa d (n valores) lido sem travar: usa o resultado do frame anterior (no reset, espera).
+    void updateMinMax(const float* d, int n, cudaStream_t st) {
+        const int k = mmIdx;
+        mmIdx ^= 1;
+        launchMinMax(d, n, mmDev, st);
+        cudaMemcpyAsync(mmHost + 2 * k, mmDev, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, st);
+        cudaEventRecord(mmEv[k], st);
+        int rd = k ^ 1;
+        if (reset) { cudaEventSynchronize(mmEv[k]); rd = k; }
+        if (rd == k || cudaEventQuery(mmEv[rd]) == cudaSuccess) {
+            float mn, mx;
+            memcpy(&mn, &mmHost[2 * rd], 4);
+            memcpy(&mx, &mmHost[2 * rd + 1], 4);
+            if (mx > mn) {
+                if (reset) { emaMin = mn; emaMax = mx; }
+                else { emaMin += 0.1f * (mn - emaMin); emaMax += 0.1f * (mx - emaMax); }
+            }
+        }
+    }
+
+    float* gameStats = nullptr;
+    // 3D a partir do depth real do jogo (add-on do ReShade): sem IA.
+    void convertGame(cudaTextureObject_t color, cudaTextureObject_t depthTex, const Config& c, uint8_t* dst,
+                     size_t pitch, cudaStream_t st) {
+        if (!gameStats) { cudaMalloc(&gameStats, 4 * sizeof(float)); cudaMemsetAsync(gameStats, 0, 4 * sizeof(float), st); }
+        launchGameDisparity(depthTex, depthHi, W, H, c.depthReversed, c.depthFlip, gameStats, st);
+        updateMinMax(depthHi, W * H, st);
+        reset = false;
+        launchNormCurve(depthHi, W * H, emaMin, emaMax, c.depthCurve, st);
+        cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
+        launchWarp(color, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
+        launchFill(zbuf, W, H, dst, pitch, (int)c.maxDisp + 4, st);
+    }
+
     bool flowReady(cudaStream_t st) {
         if (!flowTried) {
             flowTried = true;
@@ -193,22 +240,7 @@ struct Pipeline {
         if (runAI) {
             launchPreprocess(tex, depth.input(), depth.inW(), depth.inH(), st);
             depth.infer(st);
-            const int k = mmIdx;
-            mmIdx ^= 1;
-            launchMinMax(depth.output(), ln, mmDev, st);
-            cudaMemcpyAsync(mmHost + 2 * k, mmDev, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, st);
-            cudaEventRecord(mmEv[k], st);
-            int rd = k ^ 1;
-            if (reset) { cudaEventSynchronize(mmEv[k]); rd = k; }
-            if (rd == k || cudaEventQuery(mmEv[rd]) == cudaSuccess) {
-                float mn, mx;
-                memcpy(&mn, &mmHost[2 * rd], 4);
-                memcpy(&mx, &mmHost[2 * rd + 1], 4);
-                if (mx > mn) {
-                    if (reset) { emaMin = mn; emaMax = mx; }
-                    else { emaMin += 0.1f * (mn - emaMin); emaMax += 0.1f * (mx - emaMax); }
-                }
-            }
+            updateMinMax(depth.output(), ln, st);
         }
         float* cur = hist[histCur];
         if (fslot >= 0 && !reset) {
@@ -376,33 +408,36 @@ struct Ambient {
     cudaEvent_t ev = nullptr;
     bool pending = false;
     float4 pendingRect{};
-    static constexpr int kBytes = proto::kAmbW * proto::kAmbH * 3;
+    static constexpr int kMaxBytes = proto::kAmbMaxW * proto::kAmbMaxH * 3;
+    int pw = 128, ph = 64;
     bool init() {
         return cudaMalloc(&thumb, kThumbW * kThumbH * sizeof(float4)) == cudaSuccess &&
-               cudaMalloc(&dev, kBytes) == cudaSuccess && cudaMallocHost(&host, kBytes) == cudaSuccess &&
+               cudaMalloc(&dev, kMaxBytes) == cudaSuccess && cudaMallocHost(&host, kMaxBytes) == cudaSuccess &&
                cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
     }
     void launch(cudaTextureObject_t tex, float4 rect, const proto::PicCfg& pic, const PostParams& pp, cudaStream_t st) {
         if (pending) return;
         launchAmbThumb(tex, rect, thumb, st);
-        launchAmbPano(thumb, dev, proto::kAmbW, proto::kAmbH, pic.halfAngX, pic.halfAngY, pic.ambBlur,
-                      pic.ambBright, pp, st);
-        cudaMemcpyAsync(host, dev, kBytes, cudaMemcpyDeviceToHost, st);
+        pw = proto::ambWidth(pic.ambRes);
+        ph = pw / 2;
+        launchAmbPano(thumb, dev, pw, ph, pic.halfAngX, pic.halfAngY, pic.ambBlur, pic.ambBright, pp, st);
+        cudaMemcpyAsync(host, dev, (size_t)pw * ph * 3, cudaMemcpyDeviceToHost, st);
         cudaEventRecord(ev, st);
         pending = true;
         pendingRect = rect;
     }
 };
 
-static void sendRect(UdpServer& net, float4 r, const uint8_t* rgb) {
-    std::vector<uint8_t> buf(sizeof(proto::AmbientHdr) + (rgb ? Ambient::kBytes : 0));
+static void sendRect(UdpServer& net, float4 r, const uint8_t* rgb, int pw = 0, int ph = 0) {
+    const size_t bytes = rgb ? (size_t)pw * ph * 3 : 0;
+    std::vector<uint8_t> buf(sizeof(proto::AmbientHdr) + bytes);
     proto::AmbientHdr h{};
     auto q = [](float v) { return (uint16_t)std::max(0.f, std::min(65535.f, v * 65535.f + 0.5f)); };
     h.rect[0] = q(r.x); h.rect[1] = q(r.y); h.rect[2] = q(r.z); h.rect[3] = q(r.w);
-    h.w = rgb ? proto::kAmbW : 0;
-    h.h = rgb ? proto::kAmbH : 0;
+    h.w = (uint16_t)(rgb ? pw : 0);
+    h.h = (uint16_t)(rgb ? ph : 0);
     memcpy(buf.data(), &h, sizeof(h));
-    if (rgb) memcpy(buf.data() + sizeof(h), rgb, Ambient::kBytes);
+    if (rgb) memcpy(buf.data() + sizeof(h), rgb, bytes);
     net.sendChunked(proto::PKT_AMBIENT, buf.data(), buf.size());
 }
 
@@ -422,6 +457,7 @@ static proto::PicCfg defaultPic() {
     p.halfAngX = 0.68f;
     p.halfAngY = 0.40f;
     p.subSize = 100;
+    p.ambRes = 0;
     return p;
 }
 
@@ -473,7 +509,7 @@ int main(int argc, char** argv) {
     UdpServer net;
     if (!net.start(proto::kPort, (double)c.linkMbps)) return 1;
     AsyncEncoder enc;
-    if (!enc.start(cuCtx, OW, H, c.mbps, c.tenBit, &net)) { printf("Falha ao iniciar o NVENC.\n"); return 1; }
+    if (!enc.start(cuCtx, OW, H, c.mbps, c.tenBit, c.preset, c.intraRefresh, &net)) { printf("Falha ao iniciar o NVENC.\n"); return 1; }
 
     // buffer intermediario para os ajustes de imagem (so usado quando ha ajuste)
     uint8_t* pre = nullptr;
@@ -513,6 +549,10 @@ int main(int argc, char** argv) {
         }
     }
     AudioLoopback loopback;
+    GameSource game;
+    const bool gameOk = capOk && game.init(cap.adapter());
+    bool gameLive = false;
+    clk::time_point lastGameMsg = clk::now() - std::chrono::seconds(10);
 
     // ---------------- player
     enum class Mode { Desktop, Player };
@@ -597,7 +637,8 @@ int main(int argc, char** argv) {
     };
 
     // Desenha um frame (2D->3D, copia 2D ou estereo nativo), aplica ajustes/legenda e entrega ao NVENC.
-    auto produce = [&](cudaTextureObject_t texL, cudaTextureObject_t texR, bool mono, int fps, bool player) -> bool {
+    auto produce = [&](cudaTextureObject_t texL, cudaTextureObject_t texR, bool mono, int fps, bool player,
+                       cudaTextureObject_t gameDepth = 0) -> bool {
         auto t0 = clk::now();
         int slot = enc.acquire(200);
         if (slot < 0) return false;
@@ -612,6 +653,8 @@ int main(int argc, char** argv) {
             if (!mono) launchCopyToOut(texR, tgt, tp, W, H, W, stream);
         } else if (mono) {
             launchCopyToOut(texL, tgt, tp, W, H, 0, stream);
+        } else if (gameDepth) {
+            pipe.convertGame(texL, gameDepth, c, tgt, tp, stream);
         } else {
             pipe.convert3D(texL, c, pic.flow != 0, pic.aiEvery, tgt, tp, stream);
         }
@@ -633,9 +676,12 @@ int main(int argc, char** argv) {
         else if (pic.bars > 0) { float t = std::min(40, (int)pic.bars) / 200.f; rect = make_float4(0, t, 1, 1 - t); }
         if (amb.pending && cudaEventQuery(amb.ev) == cudaSuccess) {
             amb.pending = false;
-            sendRect(net, amb.pendingRect, amb.host);
+            sendRect(net, amb.pendingRect, amb.host, amb.pw, amb.ph);
         }
-        const int ambEvery = std::max(1, fps / 15);
+        // ate ~15 por segundo, limitado a ~1,5 MB/s (1024x512 = 1,5 MB: ~1 por segundo)
+        const int aw = proto::ambWidth(pic.ambRes);
+        const double ambHz = std::min(15.0, 1.5e6 / (aw * (aw / 2) * 3.0));
+        const int ambEvery = std::max(1, (int)lround(fps / ambHz));
         if (pic.ambient && frameNo % ambEvery == 0) amb.launch(texL, rect, pic, postParams(), stream);
         else if (!pic.ambient && frameNo % std::max(1, fps / 2) == 0) sendRect(net, rect, nullptr);
 
@@ -663,6 +709,10 @@ int main(int argc, char** argv) {
                                c.swapEyes ? "invertidos" : "normais");
         if (keyPressed('Q')) break;
         bool toggle2d = keyPressed('D'), playPause = keyPressed('P');
+        if (keyPressed(VK_HOME)) { c.depthCurve = std::min(2.f, c.depthCurve + 0.05f); printf("Jogo: curva %.2f\n", c.depthCurve); }
+        if (keyPressed(VK_END)) { c.depthCurve = std::max(0.1f, c.depthCurve - 0.05f); printf("Jogo: curva %.2f\n", c.depthCurve); }
+        if (keyPressed('R')) { c.depthReversed = c.depthReversed < 0 ? 1 : (c.depthReversed == 1 ? 0 : -1); pipe.reset = true; }
+        if (keyPressed('F')) { c.depthFlip = !c.depthFlip; pipe.reset = true; }
         int seek = (keyPressed(VK_NEXT) ? 10 : 0) - (keyPressed(VK_PRIOR) ? 10 : 0);
         UdpServer::Cmd cmd;
         while (net.popCmd(cmd)) {
@@ -685,6 +735,24 @@ int main(int argc, char** argv) {
                     subs.clear();
                     if (mode == Mode::Player) toDesktop();
                     sendSubTracks();
+                    break;
+                case proto::CMD_INPUT_MODE:
+                    if (cmd.arg != c.input && (cmd.arg == 0 || cmd.arg == 1)) {
+                        c.input = cmd.arg;
+                        pipe.reset = true;
+                        forceIdr = true;
+                        printf("Fonte da area de trabalho: %s\n", c.input ? "jogo (depth do ReShade)" : "IA (2D -> 3D)");
+                    }
+                    break;
+                case proto::CMD_GAME_DEPTH:
+                    if (cmd.arg == 1) c.depthCurve = std::min(2.f, c.depthCurve + 0.05f);
+                    else if (cmd.arg == 2) c.depthCurve = std::max(0.1f, c.depthCurve - 0.05f);
+                    else if (cmd.arg == 3) c.depthReversed = c.depthReversed < 0 ? 1 : (c.depthReversed == 1 ? 0 : -1);
+                    else if (cmd.arg == 4) c.depthFlip = !c.depthFlip;
+                    pipe.reset = true;
+                    printf("Jogo: curva %.2f, depth %s%s\n", c.depthCurve,
+                           c.depthReversed < 0 ? "automatico" : (c.depthReversed ? "invertido" : "normal"),
+                           c.depthFlip ? ", virado" : "");
                     break;
                 case proto::CMD_SUB_SET:
                     if (vid) { vid->setSubTrack(cmd.arg); subs.clear(); }
@@ -729,6 +797,8 @@ int main(int argc, char** argv) {
             st.dur = vid ? (float)vid->duration() : 0.f;
             st.subTrack = (int8_t)(vid ? vid->subTrack() : -1);
             st.flowOk = (pipe.flowTried && !pipe.flow.ok()) ? 0 : 1;
+            st.input = (uint8_t)c.input;
+            st.gameLive = gameLive ? 1 : 0;
             const std::string& nm = statusMsg.empty() ? vidName : statusMsg;
             strncpy(st.name, nm.c_str(), sizeof(st.name) - 1);
             net.sendStatus(st);
@@ -759,6 +829,36 @@ int main(int argc, char** argv) {
         if (mode == Mode::Desktop) {
             bool newFrame = false;
             if (!cap.acquire(0, newFrame)) break;
+            // ---- fonte "jogo": imagem + depth vindos do add-on do ReShade ----
+            if (c.input == 1) {
+                const bool live = gameOk && game.available();
+                if (live != gameLive) {
+                    gameLive = live;
+                    pipe.reset = true;
+                    forceIdr = true;
+                    printf(live ? "Jogo: recebendo imagem e depth do ReShade.\n"
+                                : "Jogo: sem frames do add-on; usando a captura da area de trabalho (IA).\n");
+                }
+                if (!live && clk::now() - lastGameMsg > std::chrono::seconds(10)) {
+                    printf("Jogo: sem conexao - %s\n", gameOk ? game.reason() : "falha ao iniciar o modo jogo.");
+                    lastGameMsg = clk::now();
+                }
+                if (live) {
+                    cudaTextureObject_t ctex = 0, dtex = 0;
+                    if (game.acquire(stream, ctex, dtex)) {
+                        produce(ctex, 0, c.mode2d, c.fps, false, dtex);
+                        cudaStreamSynchronize(stream);  // o add-on reaproveita o slot logo depois
+                        game.release(stream);
+                    }
+                    nextT += period;
+                    auto now = clk::now();
+                    if (nextT > now) std::this_thread::sleep_until(nextT);
+                    else nextT = now;
+                    continue;
+                }
+            } else if (gameLive) {
+                gameLive = false;
+            }
             CU_CHECK(cudaGraphicsMapResources(1, &capRes, stream));
             cudaArray_t arr;
             CU_CHECK(cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0));

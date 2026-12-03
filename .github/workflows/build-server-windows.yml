@@ -2,7 +2,7 @@ name: Build Windows server + ONNX model
 
 on:
   push:
-    paths: ['server/**', 'shared/**', '.github/workflows/build-server-windows.yml']
+    paths: ['server/**', 'shared/**', 'addon/**', '.github/workflows/build-server-windows.yml']
   workflow_dispatch:
 
 jobs:
@@ -18,6 +18,8 @@ jobs:
           git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers server/third_party/nv-codec-headers
           git clone --depth 1 https://github.com/NVIDIA/NVIDIAOpticalFlowSDK server/third_party/nvof
           find server/third_party/nvof -name 'nvOpticalFlow*.h'
+          git clone --depth 1 -b v6.3.0 --filter=blob:none --sparse https://github.com/crosire/reshade addon/third_party/reshade
+          git -C addon/third_party/reshade sparse-checkout set include
 
       - name: FFmpeg (shared)
         shell: bash
@@ -44,12 +46,20 @@ jobs:
           cmake -B build -G "Visual Studio 17 2022" -A x64
           cmake --build build --config Release
 
+      - name: Compilar add-on do ReShade
+        working-directory: addon
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release
+
       - name: Montar pacote
         shell: bash
         run: |
           mkdir pkg
-          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/run_flow.bat server/play_video.bat server/build_engine.bat pkg/
+          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/run_flow.bat server/run_game.bat server/play_video.bat server/build_engine.bat pkg/
           cp server/third_party/ffmpeg/bin/*.dll pkg/
+          mkdir -p pkg/reshade
+          cp addon/build/Release/Depth3D.addon64 addon/Depth3D.fx pkg/reshade/
 
       - uses: actions/upload-artifact@v4
         with:

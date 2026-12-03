@@ -70,3 +70,13 @@ void launchLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int 
 void launchTemporalFlow(const float* raw, const float* histIn, float* histOut, int w, int h,
                         const short2* flow, size_t flowPitch, int fw, int fh,
                         float mn, float mx, float alpha, float cut, cudaStream_t s);
+
+// ---- jogo (add-on do ReShade) ----
+// Depth bruto do jogo -> disparidade (perto = maior). reversed: -1 = automatico, 0 = nao, 1 = sim.
+// stats[0] guarda a media do depth bruto (para detectar Z invertido).
+void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, int reversed, bool flipY, float* stats,
+                         cudaStream_t s);
+// Normaliza para 0..1 com min/max e aplica a curva (expoente < 1 realca o cenario distante).
+void launchNormCurve(float* d, int n, float mn, float mx, float curve, cudaStream_t s);
+// Imagem do jogo (formato 0 RGBA8, 1 BGRA8, 2 RGB10A2, 3 RGBA16F/scRGB) -> canvas BGRA 8 bits.
+void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s);

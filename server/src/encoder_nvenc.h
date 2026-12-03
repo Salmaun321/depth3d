@@ -21,7 +21,7 @@ class AsyncEncoder {
 public:
     static constexpr int kSlots = 3;
     ~AsyncEncoder() { stop(); }
-    bool start(CUcontext ctx, int maxW, int maxH, int mbps, bool tenBit, UdpServer* net);
+    bool start(CUcontext ctx, int maxW, int maxH, int mbps, bool tenBit, int preset, bool intraRefresh, UdpServer* net);
     void stop();
 
     // Laco principal: pega um buffer livre (espera ate timeoutMs), desenha nele e chama submit().
@@ -48,6 +48,8 @@ private:
     UdpServer* net_ = nullptr;
     int mbps_ = 150;
     bool tenBit_ = true;
+    int preset_ = 4;
+    bool intraRefresh_ = false;
     uint8_t* buf_[kSlots] = {};
     cudaEvent_t ready_[kSlots] = {};
     size_t pitch_ = 0;

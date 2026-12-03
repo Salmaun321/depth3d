@@ -425,6 +425,55 @@ __global__ void kTemporalFlow(const float* raw, const float* hin, float* hout, i
     hout[y * w + x] = o;
 }
 
+__global__ void kGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, int reversed, bool flipY, float* stats) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float v = (y + 0.5f) / h;
+    if (flipY) v = 1.f - v;
+    const float raw = tex2D<float>(depth, (x + 0.5f) / w, v);
+    // Z normal: a maior parte da cena (longe) fica perto de 1; Z invertido: perto de 0.
+    const bool rev = reversed < 0 ? (stats[0] < 0.5f) : (reversed == 1);
+    out[(size_t)y * w + x] = rev ? raw : 1.f - raw;
+    if ((x & 63) == 0 && (y & 63) == 0) {
+        const float n = (float)(((w + 63) / 64) * ((h + 63) / 64));
+        atomicAdd(&stats[1], raw / n);
+    }
+}
+
+__global__ void kGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float r, g, b;
+    if (fmt == 2) {
+        const unsigned int v = tex2D<unsigned int>(src, x + 0.5f, y + 0.5f);
+        r = (v & 1023) / 1023.f; g = ((v >> 10) & 1023) / 1023.f; b = ((v >> 20) & 1023) / 1023.f;
+    } else {
+        const float4 c = tex2D<float4>(src, x + 0.5f, y + 0.5f);
+        if (fmt == 1) { r = c.z; g = c.y; b = c.x; } else { r = c.x; g = c.y; b = c.z; }
+        if (fmt == 3) {  // scRGB linear: mesmo tone mapping do desktop HDR
+            float3 t = toneMap(make_float3(fmaxf(r * 0.4f, 0.f), fmaxf(g * 0.4f, 0.f), fmaxf(b * 0.4f, 0.f)));
+            r = srgbEncode(t.x); g = srgbEncode(t.y); b = srgbEncode(t.z);
+        }
+    }
+    surf2Dwrite(make_uchar4((unsigned char)__float2uint_rn(__saturatef(b) * 255.f),
+                            (unsigned char)__float2uint_rn(__saturatef(g) * 255.f),
+                            (unsigned char)__float2uint_rn(__saturatef(r) * 255.f), 255),
+                dst, x * 4, y);
+}
+
+__global__ void kGameStats(float* stats) {  // aplica a media do frame com suavizacao e zera o acumulador
+    stats[0] = stats[2] == 0.f ? stats[1] : stats[0] * 0.95f + stats[1] * 0.05f;
+    stats[2] = 1.f;
+    stats[1] = 0.f;
+}
+
+__global__ void kNormCurve(float* d, int n, float mn, float mx, float curve) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = (fmaxf(d[i], 0.f) - mn) / fmaxf(mx - mn, 1e-6f);
+    d[i] = __powf(fminf(fmaxf(v, 0.f), 1.f), curve);
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -496,4 +545,15 @@ void launchTemporalFlow(const float* raw, const float* histIn, float* histOut, i
                         const short2* flow, size_t flowPitch, int fw, int fh,
                         float mn, float mx, float alpha, float cut, cudaStream_t s) {
     kTemporalFlow<<<grid2(w, h), kBlk, 0, s>>>(raw, histIn, histOut, w, h, flow, flowPitch, fw, fh, mn, mx, alpha, cut);
+}
+void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, int reversed, bool flipY, float* stats,
+                         cudaStream_t s) {
+    kGameDisparity<<<grid2(w, h), kBlk, 0, s>>>(depth, out, w, h, reversed, flipY, stats);
+    kGameStats<<<1, 1, 0, s>>>(stats);
+}
+void launchNormCurve(float* d, int n, float mn, float mx, float curve, cudaStream_t s) {
+    kNormCurve<<<(n + 255) / 256, 256, 0, s>>>(d, n, mn, mx, curve);
+}
+void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s) {
+    kGameColor<<<grid2(w, h), kBlk, 0, s>>>(src, fmt, dst, w, h);
 }

@@ -132,7 +132,7 @@ void UdpServer::submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, in
 void UdpServer::sendChunked(uint8_t type, const void* data, size_t bytes) {
     const int P = kPayload;
     const int n = (int)std::max<size_t>(1, (bytes + P - 1) / P);
-    if (n > 512) return;
+    if (n > 2048) return;
     std::lock_guard<std::mutex> lk(auxMx_);
     // nao acumula panoramas atrasados: o mais novo substitui os que ainda nao sairam
     if (type == PKT_AMBIENT) {

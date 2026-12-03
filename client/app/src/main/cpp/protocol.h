@@ -15,9 +15,10 @@ constexpr int kDefaultH = 2160;
 constexpr int kMaxW = 7680;            // limite do app no Pico
 constexpr int kMaxH = 2160;
 
-// Extensao ambiente: panorama equiretangular (RGB 8 bits) gerado na GPU do PC.
-constexpr int kAmbW = 128;
-constexpr int kAmbH = 64;
+// Extensao ambiente: panorama equiretangular (RGB 8 bits) gerado na GPU do PC, 2:1, de 128x64 a 1024x512.
+constexpr int kAmbMaxW = 1024;
+constexpr int kAmbMaxH = 512;
+inline int ambWidth(int res) { return 128 << (res < 0 ? 0 : (res > 3 ? 3 : res)); }
 
 enum : uint8_t {
     PKT_VIDEO     = 1,   // servidor -> cliente: fatia de um frame HEVC
@@ -46,6 +47,8 @@ enum : uint16_t {
     CMD_RESUME     = 9,   // volta ao video que estava pausado
     CMD_PIC        = 13,  // payload = PicCfg
     CMD_STOP_VIDEO = 14,  // fecha o video e volta a area de trabalho
+    CMD_INPUT_MODE = 15,  // fonte da area de trabalho: 0 = IA (2D->3D), 1 = jogo (depth do ReShade)
+    CMD_GAME_DEPTH = 16,  // jogo: 1 = curva +, 2 = curva -, 3 = alterna depth invertido (auto/sim/nao), 4 = vira o depth
 };
 
 // MONO: mesma imagem nos dois olhos
@@ -82,13 +85,14 @@ struct PicCfg {
     float halfAngX;   // meia abertura angular da tela vista pelo usuario (radianos)
     float halfAngY;
     uint8_t subSize;  // tamanho da legenda (50..200 %)
-    uint8_t pad[3];
+    uint8_t ambRes;   // resolucao do panorama ambiente: 0 = 128x64, 1 = 256x128, 2 = 512x256, 3 = 1024x512
+    uint8_t pad[2];
 };
 
 // Prefixo do panorama ambiente. rect = area util da imagem (sem barras pretas), 0..65535 por olho.
 struct AmbientHdr {
     uint16_t rect[4];  // x0, y0, x1, y1
-    uint16_t w, h;     // 0 = so o retangulo, sem panorama
+    uint16_t w, h;     // tamanho do panorama (0 = so o retangulo)
 };
 
 struct StatusMsg {
@@ -98,7 +102,9 @@ struct StatusMsg {
     uint8_t hasVideo;   // ha um video aberto (pausado se mode == 0)
     int8_t subTrack;    // faixa de legenda ativa (-1 = nenhuma)
     uint8_t flowOk;     // optical flow disponivel no PC
-    uint8_t pad[3];
+    uint8_t input;      // fonte da area de trabalho (0 = IA, 1 = jogo)
+    uint8_t gameLive;   // add-on do ReShade enviando frames
+    uint8_t pad;
     char name[112];     // nome do arquivo (UTF-8) ou mensagem de erro se comecar com '!'
 };
 #pragma pack(pop)
