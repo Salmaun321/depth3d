@@ -133,6 +133,9 @@ bool DesktopCapture::acquire(int timeoutMs, bool& newFrame) {
             const DXGI_FORMAT want = hdr_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
             if (fd.Format == want) printf("Captura em %s OK.\n", hdr_ ? "FP16 (HDR)" : "BGRA 8 bits");
             else printf("AVISO: frame capturado em formato %d; a imagem pode sair preta.\n", (int)fd.Format);
+            if ((int)fd.Width != w_ || (int)fd.Height != h_)
+                printf("AVISO: frame %ux%u diferente da textura %dx%d (escala do Windows?); a imagem pode sair preta.\n",
+                       fd.Width, fd.Height, w_, h_);
             formatChecked_ = true;
         }
         ctx_->CopyResource(clean_.Get(), tex.Get());

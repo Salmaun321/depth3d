@@ -433,6 +433,8 @@ int main(int argc, char** argv) {
            "Player:  Ctrl+Alt+P = play/pause | Ctrl+Alt+PgUp/PgDn = -10 s / +10 s\n"
            "Videos tambem podem ser abertos pelo menu do Pico (pastas de midia).\n\n");
 
+    // Sem isso, com a escala do Windows em 125%, o monitor 3840x2160 aparece como 3072x1728 e a captura sai preta.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     timeBeginPeriod(1);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
