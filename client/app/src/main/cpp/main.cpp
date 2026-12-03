@@ -974,9 +974,14 @@ static void aaTarget(App& s, int& ow, int& oh) {
         const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
         w = std::min(eyeW, std::max(640, (int)(need * factor)));
     }
-    w &= ~1;
+    // Tamanhos reduzidos alinhados a blocos de 64x16: com larguras quebradas (ex.: 3836) o compositor do Pico
+    // mostrava faixas coloridas correndo pela imagem (so acontecia com o anti-aliasing reduzindo a imagem).
+    if (w < eyeW) w = std::max(640, w / 64 * 64);
+    else w &= ~1;
     ow = w;
-    oh = std::min(kH, std::max(2, (int)lrintf((float)w / g.aspect()))) & ~1;
+    oh = std::min(kH, std::max(2, (int)lrintf((float)w / g.aspect())));
+    oh = (w < eyeW) ? std::max(16, (oh + 8) / 16 * 16) : (oh & ~1);
+    oh = std::min(oh, kH);
 }
 
 static void renderToSwapchain(App& s) {
