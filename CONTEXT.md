@@ -102,7 +102,8 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
   - SUB_LIST 7, SUB_SET 8, RESUME 9;
   - INPUT_MODE 10 (0 IA, 1 SBS, 2 OU, 3 jogo);
   - SET_CFG 11 (payload `StreamCfg`);
-  - GLOBE 12 (não usado mais).
+  - GLOBE 12 (não usado mais);
+  - PIC 13 (payload `PicCfg`: ajustes de imagem aplicados no PC).
 - **Flags de vídeo:** KEYFRAME 1, MONO 2, RECOVERY 4, RETRANS 8, H264 16, OU 32, FILE 64, HALF 128. Formato/tamanho são capturados por frame no `submit`.
 - **`StreamCfg`:** disp, conv, curve, swap, autoRate, passthrough, mbps (máximo), curMbps. Os campos `focus` e de LaMa existem mas não são usados.
 
@@ -123,6 +124,7 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
   - **Legendas** (no player).
 - **Extensão ambiente:** camada plana/cilíndrica atrás da tela com as bordas da imagem esticadas e desfocadas (a partir da miniatura 64x36). O globo ambiente foi removido.
 - **Luz de contraste:** clareia o entorno quanto mais escuro o ponto mais escuro da imagem, com a cor oposta à média.
+- **Ajustes de imagem no PC:** brilho, contraste, saturação, gama, nitidez e desfoque da borda são aplicados pelo servidor (`kPost`, antes do NVENC) a partir do `PicCfg` que o Pico manda (`CMD_PIC`, ao mudar e a cada 2 s). O Pico só aplica esses ajustes no vídeo original (passthrough). A transparência da borda suave e das barras continua no Pico.
 - **Sem anti-aliasing:** removido. A imagem é desenhada no tamanho do stream, com uma leitura por pixel.
 - **Nitidez:** CAS numa 2ª passada.
 - **Upscaling:** bicúbico, só com nitidez > 0 e stream abaixo de 5120x1440.
