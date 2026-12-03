@@ -87,11 +87,11 @@ void AsyncEncoder::freeSlot(int slot) {
     cv_.notify_all();
 }
 
-void AsyncEncoder::submit(int slot, cudaStream_t st, int w, int h, int fps, bool mono, bool forceIdr) {
+void AsyncEncoder::submit(int slot, cudaStream_t st, int w, int h, int fps, bool mono, bool forceIdr, uint16_t capMs) {
     cudaEventRecord(ready_[slot], st);
     {
         std::lock_guard<std::mutex> lk(mx_);
-        jobs_.push_back(Job{slot, w, h, fps, mono, forceIdr, nowMs()});
+        jobs_.push_back(Job{slot, w, h, fps, mono, forceIdr, nowMs(), capMs});
     }
     cv_.notify_all();
 }
@@ -330,7 +330,7 @@ void AsyncEncoder::outputLoop() {
                 stMs_ += ms;
                 stBytes_ += (double)au.size();
             }
-            net_->submit(std::move(au), frameId_++, key, f.job.w, f.job.h, f.job.mono);
+            net_->submit(std::move(au), frameId_++, key, f.job.w, f.job.h, f.job.mono, f.job.capMs);
         }
     }
 }

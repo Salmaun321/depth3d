@@ -474,6 +474,65 @@ __global__ void kNormCurve(float* d, int n, float mn, float mx, float curve) {
     d[i] = __powf(fminf(fmaxf(v, 0.f), 1.f), curve);
 }
 
+__global__ void kLumaBGRA(const uint8_t* src, size_t pitch, int div, uint8_t* out, size_t opitch, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const int sx = x * div + div / 2, sy = y * div + div / 2;
+    float acc = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uchar4 c = reinterpret_cast<const uchar4*>(src + (size_t)max(sy - j, 0) * pitch)[max(sx - i, 0)];
+            acc += 0.114f * c.x + 0.587f * c.y + 0.299f * c.z;
+        }
+    out[(size_t)y * opitch + x] = (uint8_t)__float2uint_rn(fminf(acc * 0.25f, 255.f));
+}
+
+__device__ __forceinline__ float4 bilinBGRA(const uint8_t* img, size_t pitch, float x, float y, int x0lim, int x1lim, int h) {
+    x = fminf(fmaxf(x, (float)x0lim), (float)x1lim - 0.001f);
+    y = fminf(fmaxf(y, 0.f), (float)h - 1.001f);
+    int ix = (int)x, iy = (int)y;
+    int ix1 = min(ix + 1, x1lim);
+    float ax = x - ix, ay = y - iy;
+    const uchar4* r0 = reinterpret_cast<const uchar4*>(img + (size_t)iy * pitch);
+    const uchar4* r1 = reinterpret_cast<const uchar4*>(img + (size_t)(iy + 1) * pitch);
+    uchar4 a = r0[ix], b = r0[ix1], c = r1[ix], d = r1[ix1];
+    float w0 = (1 - ax) * (1 - ay), w1 = ax * (1 - ay), w2 = (1 - ax) * ay, w3 = ax * ay;
+    return make_float4(a.x * w0 + b.x * w1 + c.x * w2 + d.x * w3, a.y * w0 + b.y * w1 + c.y * w2 + d.y * w3,
+                       a.z * w0 + b.z * w1 + c.z * w2 + d.z * w3, 255.f);
+}
+
+// m = movimento do anterior para o atual = -fluxo. Pixel p no instante t:
+// anterior em p - t*m = p + t*f, atual em p + (1-t)*m = p - (1-t)*f. Onde os dois discordam (oclusao), usa o mais proximo no tempo.
+__global__ void kFruc(const uint8_t* prev, size_t pp, const uint8_t* cur, size_t cp, uint8_t* out, size_t op, int w, int h,
+                      int eyeW, const short2* flow, size_t fpitch, int fw, int fh, int div, float t) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    // fluxo bilinear na grade (cada vetor cobre 4*div pixels do frame)
+    const float g = 4.f * div;
+    float gx = fminf(fmaxf((x + 0.5f) / g - 0.5f, 0.f), fw - 1.001f), gy = fminf(fmaxf((y + 0.5f) / g - 0.5f, 0.f), fh - 1.001f);
+    int ix = (int)gx, iy = (int)gy;
+    float ax = gx - ix, ay = gy - iy;
+    const short2* r0 = reinterpret_cast<const short2*>(reinterpret_cast<const uint8_t*>(flow) + (size_t)iy * fpitch);
+    const short2* r1 = reinterpret_cast<const short2*>(reinterpret_cast<const uint8_t*>(flow) + (size_t)(iy + 1) * fpitch);
+    short2 a = r0[ix], b = r0[ix + 1], c = r1[ix], d = r1[ix + 1];
+    float fx = ((a.x * (1 - ax) + b.x * ax) * (1 - ay) + (c.x * (1 - ax) + d.x * ax) * ay) * (div / 32.f);
+    float fy = ((a.y * (1 - ax) + b.y * ax) * (1 - ay) + (c.y * (1 - ax) + d.y * ax) * ay) * (div / 32.f);
+    const int e0 = (x / eyeW) * eyeW, e1 = e0 + eyeW - 1;  // nao mistura os olhos
+    float4 A = bilinBGRA(prev, pp, x + t * fx, y + t * fy, e0, e1, h);
+    float4 B = bilinBGRA(cur, cp, x - (1 - t) * fx, y - (1 - t) * fy, e0, e1, h);
+    float diff = fabsf(0.114f * (A.x - B.x) + 0.587f * (A.y - B.y) + 0.299f * (A.z - B.z)) / 255.f;
+    float wb = t;
+    float k = __saturatef((diff - 0.08f) * 6.f);  // discordancia: puxa para o frame mais proximo no tempo
+    wb = wb * (1 - k) + (t < 0.5f ? 0.f : 1.f) * k;
+    float wa = 1.f - wb;
+    uchar4 o = make_uchar4((unsigned char)__float2uint_rn(fminf(A.x * wa + B.x * wb, 255.f)),
+                           (unsigned char)__float2uint_rn(fminf(A.y * wa + B.y * wb, 255.f)),
+                           (unsigned char)__float2uint_rn(fminf(A.z * wa + B.z * wb, 255.f)), 255);
+    reinterpret_cast<uchar4*>(out + (size_t)y * op)[x] = o;
+}
+
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -556,4 +615,11 @@ void launchNormCurve(float* d, int n, float mn, float mx, float curve, cudaStrea
 }
 void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s) {
     kGameColor<<<grid2(w, h), kBlk, 0, s>>>(src, fmt, dst, w, h);
+}
+void launchLumaBGRA(const uint8_t* src, size_t pitch, int div, uint8_t* out, size_t opitch, int w, int h, cudaStream_t s) {
+    kLumaBGRA<<<grid2(w, h), kBlk, 0, s>>>(src, pitch, div, out, opitch, w, h);
+}
+void launchFruc(const uint8_t* prev, size_t pp, const uint8_t* cur, size_t cp, uint8_t* out, size_t op, int w, int h,
+                int eyeW, const short2* flow, size_t fpitch, int fw, int fh, int div, float t, cudaStream_t s) {
+    kFruc<<<grid2(w, h), kBlk, 0, s>>>(prev, pp, cur, cp, out, op, w, h, eyeW, flow, fpitch, fw, fh, div, t);
 }

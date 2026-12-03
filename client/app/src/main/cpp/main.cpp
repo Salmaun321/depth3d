@@ -54,6 +54,7 @@ struct Settings {
     float ambBlur = 0.6f, ambBright = 0.7f;
     int flow = 0, aiEvery = 1, subSize = 100, wifiLL = 1;
     int ambRes = 1;         // 0 = 128x64 ... 3 = 1024x512
+    int fruc = 0, hud = 0;  // interpolacao de frames no PC; mostrar latencia
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -156,6 +157,15 @@ struct App {
     // Ajustes enviados ao PC
     proto::PicCfg picSent{};
     double picSentT = 0;
+
+    // Latencia (captura no PC -> frame pronto para exibir no Pico)
+    double latSum = 0;
+    int latN = 0, latShown = -1, fpsShown = 0, frames = 0;
+    double latT = 0, displayMs = 11.1;
+    XrSwapchain hudSc = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageOpenGLESKHR> hudImgs;
+    static constexpr int kHudW = 900, kHudH = 72;
+    bool hudDirty = true;
 
     // Wi-Fi
     jobject wifiMgr = nullptr, wifiLock = nullptr;
@@ -394,7 +404,8 @@ static bool initXr(App& s) {
         xrEnumerateSwapchainImages(*sc, n, &n, (XrSwapchainImageBaseHeader*)imgs.data());
         return true;
     };
-    if (!mkUiSc(App::kMenuW, App::kMenuH, &s.menuSc, s.menuImgs) || !mkUiSc(App::kBarW, App::kBarH, &s.barSc, s.barImgs))
+    if (!mkUiSc(App::kMenuW, App::kMenuH, &s.menuSc, s.menuImgs) || !mkUiSc(App::kBarW, App::kBarH, &s.barSc, s.barImgs) ||
+        !mkUiSc(App::kHudW, App::kHudH, &s.hudSc, s.hudImgs))
         return false;
     glGenFramebuffers(1, &s.uiFbo);
     s.ui.init();
@@ -510,6 +521,14 @@ static bool updateVideoTexture(App& s) {
     if (s.curEglImage != EGL_NO_IMAGE_KHR) pDestroyImage(s.display, s.curEglImage);
     if (s.curImage) AImage_delete(s.curImage);
     s.curImage = img;
+    int64_t tsNs = 0;
+    uint32_t srv = 0;
+    if (s.rx && AImage_getTimestamp(img, &tsNs) == AMEDIA_OK && s.rx->serverMs(srv)) {
+        const uint16_t cap = (uint16_t)((tsNs / 1000) & 0xffff);
+        const int lat = (uint16_t)((uint16_t)srv - cap);
+        if (lat < 2000) { s.latSum += lat; ++s.latN; }
+    }
+    ++s.frames;
     s.curEglImage = ei;
     return true;
 }
@@ -574,6 +593,8 @@ static void loadSettings(App& s) {
         else if (k == "subSize") t.subSize = (int)clampf(v, 50, 200);
         else if (k == "wifiLL") t.wifiLL = (int)v;
         else if (k == "ambRes") t.ambRes = (int)clampf(v, 0, 3);
+        else if (k == "fruc") t.fruc = (int)v;
+        else if (k == "hud") t.hud = (int)v;
     }
     fclose(f);
 }
@@ -583,9 +604,9 @@ static void saveSettings(App& s) {
     if (!f) return;
     const Settings& t = s.set;
     fprintf(f, "width %f\ndistance %f\ncurve %f\nbg %d\nbright %f\ncontrast %f\nsat %f\ngamma %f\nsharp %f\n"
-               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\n",
+               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nfruc %d\nhud %d\n",
             t.width, t.distance, t.curve, t.bg, t.bright, t.contrast, t.sat, t.gamma, t.sharp, t.bars, t.ambBlur,
-            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes);
+            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.fruc, t.hud);
     fclose(f);
 }
 
@@ -676,6 +697,7 @@ static void sendPic(App& s) {
     p.ambBright = t.ambBright;
     p.subSize = (uint8_t)t.subSize;
     p.ambRes = (uint8_t)t.ambRes;
+    p.fruc = (uint8_t)t.fruc;
     ScreenGeo g = screenGeo(s);
     const float d = t.distance;
     if (s.hasCylinder && t.curve > 0.01f) {
@@ -897,6 +919,10 @@ static std::vector<Item> buildItems(App& s) {
             it.push_back({"IA de profundidade", t.aiEvery == 1 ? "Todo frame" : "A cada " + std::to_string(t.aiEvery) + " frames",
                           [&s](int d) { s.set.aiEvery = std::max(1, std::min(4, s.set.aiEvery + d)); s.settingsDirty = true; }, nullptr,
                           !t.flow});
+            it.push_back({"Interpolação de frames (90 fps)", s.st.flowOk ? (t.fruc ? "Ligada" : "Desligada") : "Indisponível no PC",
+                          [&s](int) { s.set.fruc ^= 1; s.settingsDirty = true; }, [&s] { s.set.fruc ^= 1; s.settingsDirty = true; }});
+            it.push_back({"Mostrar latência", t.hud ? "Sim" : "Não", [&s](int) { s.set.hud ^= 1; s.settingsDirty = true; },
+                          [&s] { s.set.hud ^= 1; s.settingsDirty = true; }});
             it.push_back({"Wi-Fi baixa latência", t.wifiLL ? (s.wifiLock ? (s.wifiLowLatency ? "Ligado" : "Alto desempenho") : "Falhou") : "Desligado",
                           [&s](int) { s.set.wifiLL ^= 1; wifiSet(s, s.set.wifiLL); s.settingsDirty = true; },
                           [&s] { s.set.wifiLL ^= 1; wifiSet(s, s.set.wifiLL); s.settingsDirty = true; }});
@@ -1017,6 +1043,37 @@ static void renderMenu(App& s) {
     u.text(36, H - 28, "A: escolher   B: voltar   « »: ajustar   clique do analógico: fechar", 28, 0xA9B2C0FF, W - 72);
     u.end();
     releaseUi(s.menuSc);
+}
+
+static void renderHud(App& s) {
+    const double t = nowS();
+    if (t - s.latT >= 0.5) {  // media a cada meio segundo
+        const double dt = s.latT > 0 ? t - s.latT : 0.5;
+        s.latShown = s.latN ? (int)lround(s.latSum / s.latN + s.displayMs) : -1;
+        s.fpsShown = (int)lround(s.frames / dt);
+        s.latSum = 0; s.latN = 0; s.frames = 0;
+        s.latT = t;
+        s.hudDirty = true;
+    }
+    if (!s.hudDirty) return;
+    s.hudDirty = false;
+    uint32_t idx;
+    if (!acquireUi(s.hudSc, idx)) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, s.uiFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.hudImgs[idx].image, 0);
+    Ui& u = s.ui;
+    u.begin(s.uiFbo, App::kHudW, App::kHudH, s.srgbSwapchain);
+    u.rect(0, 0, App::kHudW, App::kHudH, 0x000000A0);
+    char b[160];
+    const int rtt = s.rx ? s.rx->rttMs() : -1;
+    if (s.latShown >= 0)
+        snprintf(b, sizeof(b), "Latência: %d ms  |  %d fps  |  ping %d ms", s.latShown, s.fpsShown, rtt);
+    else
+        snprintf(b, sizeof(b), "Latência: medindo...  |  %d fps", s.fpsShown);
+    const uint32_t col = s.latShown < 0 ? 0xFFFFFFFF : (s.latShown <= 40 ? 0x7CFF8AFF : (s.latShown <= 70 ? 0xFFE070FF : 0xFF8070FF));
+    u.text(20, 50, b, 38, col, App::kHudW - 40);
+    u.end();
+    releaseUi(s.hudSc);
 }
 
 static void renderBar(App& s) {
@@ -1188,6 +1245,8 @@ static void renderFrame(App& s) {
     xrBeginFrame(s.session, &fbi);
 
     handleInput(s, fs.predictedDisplayPeriod * 1e-9f);
+    // ate a imagem aparecer: em media meio periodo esperando a tela + 1 periodo do compositor (estimativa)
+    s.displayMs = fs.predictedDisplayPeriod * 1.5e-6;
     pollServer(s);
     sendPic(s);
     if (updateVideoTexture(s)) renderToSwapchain(s);
@@ -1195,8 +1254,9 @@ static void renderFrame(App& s) {
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pviews[2];
     XrCompositionLayerQuad quads[2], barQuad{XR_TYPE_COMPOSITION_LAYER_QUAD}, menuQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerQuad hudQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerCylinderKHR cyls[2];
-    const XrCompositionLayerBaseHeader* layers[6];
+    const XrCompositionLayerBaseHeader* layers[7];
     uint32_t layerCount = 0;
     if (fs.shouldRender) {
         XrViewLocateInfo vli{XR_TYPE_VIEW_LOCATE_INFO};
@@ -1277,6 +1337,20 @@ static void renderFrame(App& s) {
             barQuad.pose.position = {0.f, -sh * 0.5f + bh * 0.5f + sh * 0.04f, -s.set.distance + 0.02f};
             barQuad.size = {bw, bh};
             layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&barQuad;
+        }
+        if (s.set.hud) {  // latencia: acima da tela, a esquerda
+            renderHud(s);
+            const float sw = s.hasContent ? g.width : s.set.width, sh = s.hasContent ? g.height : s.set.width * 0.5625f;
+            const float hw = std::max(0.5f, sw * 0.32f), hh = hw * App::kHudH / App::kHudW;
+            hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            hudQuad.space = s.space;
+            hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            hudQuad.subImage.swapchain = s.hudSc;
+            hudQuad.subImage.imageRect = {{0, 0}, {App::kHudW, App::kHudH}};
+            hudQuad.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+            hudQuad.pose.position = {-sw * 0.5f + hw * 0.5f, sh * 0.5f + hh * 0.7f, -s.set.distance + 0.02f};
+            hudQuad.size = {hw, hh};
+            layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&hudQuad;
         }
         if (s.menuOpen) {
             renderMenu(s);
@@ -1359,6 +1433,7 @@ void android_main(android_app* app) {
     if (s.settingsDirty) saveSettings(s);
     if (s.menuSc) xrDestroySwapchain(s.menuSc);
     if (s.barSc) xrDestroySwapchain(s.barSc);
+    if (s.hudSc) xrDestroySwapchain(s.hudSc);
     if (s.bgSwapchain) xrDestroySwapchain(s.bgSwapchain);
     if (s.swapchain) xrDestroySwapchain(s.swapchain);
     if (s.space) xrDestroySpace(s.space);

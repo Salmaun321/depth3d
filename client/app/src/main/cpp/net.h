@@ -18,7 +18,11 @@ public:
     ~Receiver() { stop(); }
     bool start();
     void stop();
-    bool pop(std::vector<uint8_t>& au, bool& key, int timeoutMs);
+    bool pop(std::vector<uint8_t>& au, bool& key, uint16_t& capMs, int timeoutMs);
+    // Relogio do PC estimado pelo ping (ms); false enquanto nao ha medida.
+    bool serverMs(uint32_t& out) const;
+    int rttMs() const { return rtt_; }
+    int framesReceived() { return framesRx_.exchange(0); }
     void requestIdr();
     bool takeLoss() { return loss_.exchange(false); }
     bool mono() const { return mono_; }
@@ -38,6 +42,7 @@ private:
         uint32_t bytes = 0;
         int dataCount = 0;
         bool key = false;
+        uint16_t capMs = 0;
         int got = 0;
         std::vector<uint8_t> data;
         std::vector<uint8_t> have;
@@ -69,7 +74,13 @@ private:
     uint32_t lastDelivered_ = 0;
     bool anyDelivered_ = false;
 
-    std::deque<std::pair<std::vector<uint8_t>, bool>> q_;
+    struct Au { std::vector<uint8_t> data; bool key; uint16_t capMs; };
+    std::deque<Au> q_;
+    std::atomic<int64_t> offset_{0};   // relogio do PC - relogio do Pico (ms)
+    std::atomic<int> rtt_{-1};
+    std::atomic<int> framesRx_{0};
+    int64_t bestRttT_ = 0;
+    int bestRtt_ = 1 << 30;
     std::mutex qMx_;
     std::condition_variable qCv_;
     std::atomic<int64_t> lastIdrMs_{0};

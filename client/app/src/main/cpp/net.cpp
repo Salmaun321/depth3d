@@ -109,13 +109,20 @@ uint32_t Receiver::status(StatusMsg& out) {
     return statusSeq_;
 }
 
-bool Receiver::pop(std::vector<uint8_t>& au, bool& key, int timeoutMs) {
+bool Receiver::serverMs(uint32_t& out) const {
+    if (rtt_ < 0) return false;
+    out = (uint32_t)(nowMs() + offset_.load());
+    return true;
+}
+
+bool Receiver::pop(std::vector<uint8_t>& au, bool& key, uint16_t& capMs, int timeoutMs) {
     std::unique_lock<std::mutex> lk(qMx_);
     if (!qCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return !q_.empty() || !run_; }))
         return false;
     if (q_.empty()) return false;
-    au = std::move(q_.front().first);
-    key = q_.front().second;
+    au = std::move(q_.front().data);
+    key = q_.front().key;
+    capMs = q_.front().capMs;
     q_.pop_front();
     return true;
 }
@@ -127,6 +134,13 @@ void Receiver::loop() {
         int64_t t = nowMs();
         if (t - lastHello >= 1000) {
             lastHello = t;
+            if (haveServer_) {  // ping para sincronizar os relogios (medicao de latencia)
+                Header pg{};
+                pg.magic = kMagic;
+                pg.type = PKT_PING;
+                pg.frameId = (uint32_t)t;
+                sendto(sock_, &pg, sizeof(pg), 0, (sockaddr*)&server_, sizeof(server_));
+            }
             Header h{};
             h.magic = kMagic;
             h.type = PKT_HELLO;
@@ -178,6 +192,20 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         lastIdrMs_ = 0;
         requestIdr();
     }
+    if (h.type == PKT_PONG) {
+        const int64_t t = nowMs();
+        const int rtt = (int)(uint32_t)((uint32_t)t - h.frameId);
+        if (rtt >= 0 && rtt < 1000) {
+            // fica com a medida de menor ida e volta (a mais precisa), renovada a cada 10 s
+            if (rtt <= bestRtt_ || t - bestRttT_ > 10000) {
+                bestRtt_ = rtt;
+                bestRttT_ = t;
+                offset_ = (int64_t)h.frameBytes + rtt / 2 - (int64_t)(uint32_t)t;
+            }
+            rtt_ = rtt;
+        }
+        return;
+    }
     if (h.type == PKT_AUDIO) {
         if (haveServer_ && h.dataCount > 0 && n >= (int)sizeof(Header) + h.len)
             audio_.push((const int16_t*)(p + sizeof(Header)), h.len / (2 * h.dataCount), h.dataCount, (int)h.frameBytes);
@@ -207,6 +235,7 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         f.parity.resize((f.dataCount + kFecGroup - 1) / kFecGroup);
     }
     if (h.flags & FLAG_KEYFRAME) f.key = true;
+    f.capMs = h.reserved;
     if (h.streamW && h.streamH) { streamW_ = h.streamW; streamH_ = h.streamH; mono_ = (h.flags & FLAG_MONO) != 0; }
     const uint8_t* payload = p + sizeof(Header);
 
@@ -236,6 +265,8 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     if (anyDelivered_ && id != lastDelivered_ + 1) { loss_ = true; requestIdr(); }  // perda irrecuperavel
     std::vector<uint8_t> au(f.data.begin(), f.data.begin() + std::min<size_t>(f.bytes, f.data.size()));
     const bool key = f.key;
+    const uint16_t capMs = f.capMs;
+    ++framesRx_;
     lastDelivered_ = id;
     anyDelivered_ = true;
     while (!pend_.empty() && (int32_t)(id - pend_.begin()->first) >= 0) pend_.erase(pend_.begin());
@@ -247,7 +278,7 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
             loss_ = true;
             requestIdr();
         }
-        q_.emplace_back(std::move(au), key);
+        q_.push_back(Au{std::move(au), key, capMs});
     }
     qCv_.notify_one();
 }

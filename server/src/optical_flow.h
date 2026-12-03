@@ -12,6 +12,8 @@ public:
     // Calcula o fluxo do frame atual (textura da imagem) para o anterior. Retorna o slot do resultado (0..kRing-1)
     // ou -1 se ainda nao ha frame anterior / falhou.
     int run(cudaTextureObject_t tex, cudaStream_t s);
+    // Igual, a partir de um buffer BGRA (w*div x h*div), reduzido por div.
+    int runBGRA(const uint8_t* src, size_t pitch, int div, cudaStream_t s);
     void reset() { havePrev_ = false; }
     bool ok() const { return ok_; }
 
@@ -22,6 +24,7 @@ public:
     int flowH() const { return fh_; }
 
 private:
+    int execute();
     void* fn_ = nullptr;   // NV_OF_CUDA_API_FUNCTION_LIST*
     void* hOf_ = nullptr;
     void* in_[2] = {};

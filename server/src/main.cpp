@@ -21,6 +21,7 @@
 #include "capture.h"
 #include "depth_trt.h"
 #include "encoder_nvenc.h"
+#include "fruc.h"
 #include "game_source.h"
 #include "kernels.h"
 #include "net_udp.h"
@@ -527,6 +528,11 @@ int main(int argc, char** argv) {
     if (!bars.init() || !amb.init()) return 1;
     SubtitleOverlay subs;
 
+    Fruc fruc;
+    int frucW = 0;
+    double frucAcc = 0;
+    uint16_t frucCap = 0;
+    clk::time_point frucNext = clk::now();
     proto::PicCfg pic = defaultPic();
     pic.flow = c.flow ? 1 : 0;
     pic.aiEvery = (uint8_t)c.aiEvery;
@@ -559,7 +565,8 @@ int main(int argc, char** argv) {
     const bool gameOk = capOk && game.init(cap.adapter());
     bool gameLive = false;
     uint32_t lastGameFrame = 0;
-    clk::time_point lastGameSend = clk::now();
+    clk::time_point lastGameSend = clk::now(), lastGameFrameT = clk::now();
+    double gameFps = 60;
     clk::time_point lastGameMsg = clk::now() - std::chrono::seconds(10);
 
     // ---------------- player
@@ -645,8 +652,9 @@ int main(int argc, char** argv) {
     };
 
     // Desenha um frame (2D->3D, copia 2D ou estereo nativo), aplica ajustes/legenda e entrega ao NVENC.
+    // fps = taxa do encoder; srcFps = taxa real da fonte (para a interpolacao); capMs = carimbo da captura.
     auto produce = [&](cudaTextureObject_t texL, cudaTextureObject_t texR, bool mono, int fps, bool player,
-                       cudaTextureObject_t gameDepth = 0) -> bool {
+                       cudaTextureObject_t gameDepth, double srcFps, uint16_t capMs) -> bool {
         auto t0 = clk::now();
         int slot = enc.acquire(200);
         if (slot < 0) return false;
@@ -693,11 +701,41 @@ int main(int argc, char** argv) {
         if (pic.ambient && frameNo % ambEvery == 0) amb.launch(texL, rect, pic, postParams(), stream);
         else if (!pic.ambient && frameNo % std::max(1, fps / 2) == 0) sendRect(net, rect, nullptr);
 
-        enc.submit(slot, stream, ow, H, fps, mono, forceIdr);
-        forceIdr = false;
-        ++frameNo;
         procSum += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         ++procN;
+        // ---- interpolacao de frames ate 90 fps (fonte mais lenta que isso)
+        const bool useFruc = pic.fruc && srcFps > 1 && srcFps < proto::kFrucFps - 2 && fruc.ensure(cuCtx, ow, H, stream);
+        if (useFruc) {
+            if (ow != frucW) { fruc.reset(); frucW = ow; }
+            const auto tick = std::chrono::nanoseconds(1000000000LL / proto::kFrucFps);
+            auto waitTick = [&] {
+                frucNext = std::max(clk::now(), frucNext + tick);
+                std::this_thread::sleep_until(frucNext);
+            };
+            if (fruc.analyze(out, pitch, stream)) {
+                frucAcc += proto::kFrucFps / srcFps;
+                int n = std::max(1, (int)frucAcc);
+                frucAcc -= n;
+                for (int k = 1; k < n; ++k) {
+                    const int s2 = enc.acquire(200);
+                    if (s2 < 0) break;
+                    const float t = (float)k / n;
+                    fruc.interp(out, pitch, t, mono ? ow : W, enc.buffer(s2), enc.pitch(), stream);
+                    waitTick();
+                    enc.submit(s2, stream, ow, H, proto::kFrucFps, mono, false,
+                               (uint16_t)(frucCap + (int)lroundf((uint16_t)(capMs - frucCap) * t)));
+                }
+                waitTick();
+            }
+            fruc.storePrev(out, pitch, stream);
+            frucCap = capMs;
+            enc.submit(slot, stream, ow, H, proto::kFrucFps, mono, forceIdr, capMs);
+        } else {
+            if (frucW) { fruc.reset(); frucW = 0; }
+            enc.submit(slot, stream, ow, H, fps, mono, forceIdr, capMs);
+        }
+        forceIdr = false;
+        ++frameNo;
         return true;
     };
 
@@ -829,9 +867,9 @@ int main(int argc, char** argv) {
                 const int idr = net.takeIdrCount();
                 char idrTxt[48] = "";
                 if (idr) snprintf(idrTxt, sizeof(idrTxt), " | PERDAS: %d pedido(s) de keyframe", idr);
-                printf("%d fps | preparo %.1f ms | NVENC %.1f ms | %.0f Mbps%s%s%s\n", frames, procN ? procSum / procN : 0.0,
+                printf("%d fps | preparo %.1f ms | NVENC %.1f ms | %.0f Mbps%s%s%s%s%s\n", frames, procN ? procSum / procN : 0.0,
                        encMs / frames, bytes * 8 / 1e6, pic.flow && pipe.flow.ok() && !gameLive ? " | flow" : "",
-                       gameLive ? " | jogo" : "", extra, idrTxt);
+                       gameLive ? (game.hasFence() ? " | jogo (fence)" : " | jogo") : "", frucW ? " | interpolado" : "", extra, idrTxt);
             }
             procSum = 0; procN = 0;
             statT = clk::now();
@@ -859,13 +897,20 @@ int main(int argc, char** argv) {
                     const auto t0 = clk::now();
                     while (game.frameCounter() == lastGameFrame && clk::now() - t0 < std::chrono::milliseconds(50))
                         SwitchToThread();
+                    if (game.frameCounter() != lastGameFrame) {
+                        const auto tn = clk::now();
+                        const double dt = std::chrono::duration<double>(tn - lastGameFrameT).count();
+                        if (dt > 0.002 && dt < 0.2) gameFps += 0.1 * (1.0 / dt - gameFps);  // fps real do jogo
+                        lastGameFrameT = tn;
+                    }
                     lastGameFrame = game.frameCounter();
+                    const uint16_t gameCap = (uint16_t)nowMs32();
                     // jogo mais rapido que o --fps: nao passa do limite (o encoder foi configurado para --fps)
                     if (clk::now() - lastGameSend < period * 9 / 10) continue;
                     lastGameSend = clk::now();
                     cudaTextureObject_t ctex = 0, dtex = 0;
                     if (game.acquire(stream, ctex, dtex)) {
-                        produce(ctex, 0, c.mode2d, c.fps, false, dtex);
+                        produce(ctex, 0, c.mode2d, c.fps, false, dtex, std::min<double>(c.fps, gameFps), gameCap);
                         cudaStreamSynchronize(stream);  // o add-on reaproveita o slot logo depois
                         game.release(stream);
                     }
@@ -877,6 +922,7 @@ int main(int argc, char** argv) {
             }
             bool newFrame = false;
             if (!cap.acquire(0, newFrame)) break;
+            const uint16_t deskCap = (uint16_t)nowMs32();
             CU_CHECK(cudaGraphicsMapResources(1, &capRes, stream));
             cudaArray_t arr;
             CU_CHECK(cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0));
@@ -901,7 +947,7 @@ int main(int argc, char** argv) {
                 cudaDestroySurfaceObject(surf);
             }
             cudaTextureObject_t tex = cap.hdr() ? sdrTex : makeTexture(arr, true);
-            const bool ok = produce(tex, 0, c.mode2d, c.fps, false);
+            const bool ok = produce(tex, 0, c.mode2d, c.fps, false, 0, c.fps, deskCap);
             if (!cap.hdr()) cudaDestroyTextureObject(tex);
             if (hdrTex) cudaDestroyTextureObject(hdrTex);
             cudaGraphicsUnmapResources(1, &capRes, stream);  // D3D espera a GPU terminar de ler
@@ -915,7 +961,7 @@ int main(int argc, char** argv) {
         }
 
         // =============================================================== PLAYER
-        const double delay = c.audioDelayMs / 1000.0;
+        const double delay = c.audioDelayMs / 1000.0 + (pic.fruc && vid->fps() < proto::kFrucFps - 2 ? 1.0 / vid->fps() : 0.0);
         auto pumpAudio = [&] {
             VideoSource::AudioChunk ch;
             while (vid->popAudio(position() - delay, ch))
@@ -970,7 +1016,7 @@ int main(int argc, char** argv) {
         if (!paused && position() - pts > 2.0 / vfps) continue;
 
         const bool stereo = vid->stereo();
-        produce(vid->texLeft(), stereo ? vid->texRight() : 0, c.mode2d, vfps, true);
+        produce(vid->texLeft(), stereo ? vid->texRight() : 0, c.mode2d, vfps, true, 0, vid->fps(), (uint16_t)nowMs32());
     }
 
     loopback.stop();

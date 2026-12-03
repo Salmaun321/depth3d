@@ -102,9 +102,10 @@ void Decoder::drain() {
 void Decoder::run() {
     std::vector<uint8_t> au;
     bool key = false;
-    int64_t pts = 0;
+    uint16_t capMs = 0;
+    int64_t seq = 0;
     while (run_) {
-        if (!rx_->pop(au, key, 20)) {
+        if (!rx_->pop(au, key, capMs, 20)) {
             if (codec_) drain();
             continue;
         }
@@ -130,8 +131,8 @@ void Decoder::run() {
             size_t n = std::min(cap, au.size());
             if (n < au.size()) LOG("Buffer de entrada pequeno (%zu < %zu)", cap, au.size());
             memcpy(p, au.data(), n);
-            AMediaCodec_queueInputBuffer(codec_, ib, 0, n, pts, 0);
-            pts += 16666;
+            // pts carrega o carimbo de captura do PC (16 bits baixos) para medir a latencia na exibicao
+            AMediaCodec_queueInputBuffer(codec_, ib, 0, n, (++seq << 16) | capMs, 0);
         } else {
             needKey_ = true;
             rx_->requestIdr();

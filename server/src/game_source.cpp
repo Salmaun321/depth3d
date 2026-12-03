@@ -19,6 +19,7 @@ void GameSource::closeTextures() {
         im = Imported{};
     };
     for (int i = 0; i < gameshare::kSlots; ++i) { freeOne(color_[i]); freeOne(depth_[i]); }
+    if (sem_) { cudaDestroyExternalSemaphore(sem_); sem_ = nullptr; }
     if (canvasTex_) cudaDestroyTextureObject(canvasTex_);
     if (canvasSurf_) cudaDestroySurfaceObject(canvasSurf_);
     if (canvas_) cudaFreeArray(canvas_);
@@ -108,6 +109,17 @@ bool GameSource::openTextures() {
     for (int i = 0; i < gameshare::kSlots && ok; ++i)
         ok = import(sh_->color[i], sh_->colorFormat, w_, h_, false, color_[i], "imagem", i) &&
              import(sh_->depth[i], sh_->depthFormat, dw_, dh_, true, depth_[i], "depth", i);
+    if (ok && sh_->reserved[7]) {
+        const uint64_t fh = (uint64_t)sh_->reserved[2] | ((uint64_t)sh_->reserved[3] << 32);
+        HANDLE mine = nullptr;
+        if (fh && DuplicateHandle(proc_, (HANDLE)(uintptr_t)fh, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            cudaExternalSemaphoreHandleDesc sd{};
+            sd.type = sh_->api == 0xc000 ? cudaExternalSemaphoreHandleTypeD3D12Fence : cudaExternalSemaphoreHandleTypeD3D11Fence;
+            sd.handle.win32.handle = mine;
+            if (cudaImportExternalSemaphore(&sem_, &sd) != cudaSuccess) { sem_ = nullptr; cudaGetLastError(); }
+            CloseHandle(mine);
+        }
+    }
     CloseHandle(proc_);
     proc_ = nullptr;
     if (ok) {
@@ -136,8 +148,8 @@ bool GameSource::openTextures() {
     generation_ = sh_->generation;
     open_ = true;
     static const char* kinds[] = {"RGBA8", "BGRA8", "RGB10A2", "RGBA16F (HDR)"};
-    printf("Jogo conectado (%s): imagem %dx%d %s, depth %dx%d\n", sh_->api == 0xc000 ? "D3D12" : sh_->api == 0xb000 ? "D3D11" : "outra API",
-           w_, h_, kinds[colorFmt_], dw_, dh_);
+    printf("Jogo conectado (%s%s): imagem %dx%d %s, depth %dx%d\n", sh_->api == 0xc000 ? "D3D12" : sh_->api == 0xb000 ? "D3D11" : "outra API",
+           sem_ ? ", fence: frame mais novo" : ", sem fence: 1 frame de atraso (atualize o add-on)", w_, h_, kinds[colorFmt_], dw_, dh_);
     return true;
 }
 
@@ -185,7 +197,17 @@ bool GameSource::available() {
 
 bool GameSource::acquire(cudaStream_t s, cudaTextureObject_t& color, cudaTextureObject_t& depth) {
     if (!open_) return false;
-    const uint32_t slot = (sh_->latest + gameshare::kSlots - 1) % gameshare::kSlots;  // ja copiado pelo jogo
+    if (sem_ && !sh_->reserved[7]) { cudaDestroyExternalSemaphore(sem_); sem_ = nullptr; }
+    uint32_t slot;
+    if (sem_) {
+        // frame mais novo: a GPU do CUDA espera o fence do jogo (copia desse slot terminada)
+        slot = sh_->latest % gameshare::kSlots;
+        cudaExternalSemaphoreWaitParams wp{};
+        wp.params.fence.value = sh_->reserved[4 + slot];
+        cudaWaitExternalSemaphoresAsync(&sem_, &wp, 1, s);
+    } else {
+        slot = (sh_->latest + gameshare::kSlots - 1) % gameshare::kSlots;  // ja copiado pelo jogo
+    }
     launchGameColor(color_[slot].tex, colorFmt_, canvasSurf_, w_, h_, s);
     color = canvasTex_;
     depth = depth_[slot].tex;

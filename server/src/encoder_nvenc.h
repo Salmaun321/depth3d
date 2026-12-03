@@ -29,14 +29,14 @@ public:
     uint8_t* buffer(int slot) const { return buf_[slot]; }
     size_t pitch() const { return pitch_; }
     // Marca o fim do desenho no stream CUDA e entrega o buffer ao codificador (nao bloqueia).
-    void submit(int slot, cudaStream_t st, int w, int h, int fps, bool mono, bool forceIdr);
+    void submit(int slot, cudaStream_t st, int w, int h, int fps, bool mono, bool forceIdr, uint16_t capMs = 0);
     void release(int slot);  // devolve sem codificar
 
     // Estatisticas (somadas desde a ultima leitura)
     void takeStats(int& frames, double& encMs, double& bytes);
 
 private:
-    struct Job { int slot; int w, h, fps; bool mono, idr; double tSubmit; };
+    struct Job { int slot; int w, h, fps; bool mono, idr; double tSubmit; uint16_t capMs; };
     struct InFlight { Job job; NV_ENC_INPUT_PTR mapped; };
     void encodeLoop();
     void outputLoop();

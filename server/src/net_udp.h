@@ -15,6 +15,14 @@
 // Servidor UDP: descobre o Pico pelo HELLO dele, envia frames fatiados com
 // paridade XOR (FEC) e espalha o envio para nao estourar o Wi-Fi.
 // Pacotes auxiliares (ambiente, listagens) sao intercalados entre os grupos de video, nunca em rajada.
+// Relogio do PC em ms (QueryPerformanceCounter), usado nos carimbos de captura e no ping.
+inline uint32_t nowMs32() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint32_t)(t.QuadPart * 1000 / f.QuadPart);
+}
+
 class UdpServer {
 public:
     ~UdpServer() { stop(); }
@@ -35,10 +43,10 @@ public:
     bool popCmd(Cmd& c);
     bool takePic(proto::PicCfg& p);
 
-    void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, int w, int h, bool mono);
+    void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, int w, int h, bool mono, uint16_t capMs);
 
 private:
-    struct Item { std::vector<uint8_t> data; uint32_t id; bool key; uint16_t w, h; bool mono; };
+    struct Item { std::vector<uint8_t> data; uint32_t id; bool key; uint16_t w, h; bool mono; uint16_t capMs; };
     void recvLoop();
     void sendLoop();
     void sendFrame(const Item& it);

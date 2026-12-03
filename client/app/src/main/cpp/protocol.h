@@ -18,6 +18,7 @@ constexpr int kMaxH = 2160;
 // Extensao ambiente: panorama equiretangular (RGB 8 bits) gerado na GPU do PC, 2:1, de 128x64 a 1024x512.
 constexpr int kAmbMaxW = 1024;
 constexpr int kAmbMaxH = 512;
+constexpr int kFrucFps = 90;  // alvo da interpolacao de frames
 inline int ambWidth(int res) { return 128 << (res < 0 ? 0 : (res > 3 ? 3 : res)); }
 
 enum : uint8_t {
@@ -31,6 +32,8 @@ enum : uint8_t {
     PKT_STATUS    = 22,  // servidor -> cliente: StatusMsg (4x por segundo)
     PKT_LIST      = 23,  // servidor -> cliente: listagem de pasta, texto UTF-8 (em fatias)
     PKT_SUBTRACKS = 25,  // servidor -> cliente: faixas de legenda, texto UTF-8 (em fatias)
+    PKT_PING      = 30,  // cliente -> servidor: frameId = relogio do Pico (ms)
+    PKT_PONG      = 31,  // servidor -> cliente: frameId = eco, frameBytes = relogio do PC (ms)
 };
 
 // Pacotes "em fatias" (AMBIENT, LIST, SUBTRACKS): frameId = sequencia, idx = fatia, dataCount = n de fatias,
@@ -66,7 +69,7 @@ struct Header {
     uint16_t len;         // bytes validos de payload neste pacote
     uint16_t streamW;     // resolucao do stream SBS (o Pico se adapta sozinho)
     uint16_t streamH;
-    uint16_t reserved;
+    uint16_t reserved;    // VIDEO/PARITY: relogio do PC (ms, 16 bits) na captura do frame -> medicao de latencia
 };
 
 // Ajustes enviados pelo Pico (ao mudar e a cada 2 s). Aplicados pela GPU do PC antes do NVENC.
@@ -86,7 +89,8 @@ struct PicCfg {
     float halfAngY;
     uint8_t subSize;  // tamanho da legenda (50..200 %)
     uint8_t ambRes;   // resolucao do panorama ambiente: 0 = 128x64, 1 = 256x128, 2 = 512x256, 3 = 1024x512
-    uint8_t pad[2];
+    uint8_t fruc;     // 1 = interpolar frames (NVIDIA Optical Flow) ate 90 fps quando a fonte for mais lenta
+    uint8_t pad;
 };
 
 // Prefixo do panorama ambiente. rect = area util da imagem (sem barras pretas), 0..65535 por olho.

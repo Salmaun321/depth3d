@@ -80,3 +80,9 @@ void launchGameDisparity(cudaTextureObject_t depth, float* out, int w, int h, in
 void launchNormCurve(float* d, int n, float mn, float mx, float curve, cudaStream_t s);
 // Imagem do jogo (formato 0 RGBA8, 1 BGRA8, 2 RGB10A2, 3 RGBA16F/scRGB) -> canvas BGRA 8 bits.
 void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s);
+
+// ---- interpolacao de frames (FRUC) ----
+void launchLumaBGRA(const uint8_t* src, size_t pitch, int div, uint8_t* out, size_t opitch, int w, int h, cudaStream_t s);
+// Frame intermediario no instante t (0 = anterior, 1 = atual) com o fluxo atual->anterior (grade 4x4, em px/div).
+void launchFruc(const uint8_t* prev, size_t pp, const uint8_t* cur, size_t cp, uint8_t* out, size_t op, int w, int h,
+                int eyeW, const short2* flow, size_t fpitch, int fw, int fh, int div, float t, cudaStream_t s);

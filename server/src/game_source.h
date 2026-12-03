@@ -43,6 +43,10 @@ private:
     int w_ = 0, h_ = 0, dw_ = 0, dh_ = 0, colorFmt_ = 0;
     HANDLE proc_ = nullptr;
     Imported color_[gameshare::kSlots], depth_[gameshare::kSlots];
+    cudaExternalSemaphore_t sem_ = nullptr;  // fence do jogo (le o frame mais novo)
+public:
+    bool hasFence() const { return sem_ != nullptr; }
+private:
     cudaArray_t canvas_ = nullptr;
     cudaSurfaceObject_t canvasSurf_ = 0;
     cudaTextureObject_t canvasTex_ = 0;

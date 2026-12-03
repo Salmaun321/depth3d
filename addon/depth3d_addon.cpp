@@ -22,6 +22,8 @@ struct State {
     resource_desc cdesc{}, ddesc{};
     bool ok = false;
     uint32_t frame = 0, generation = 0;
+    fence fnc = {};       // sinalizado pela GPU do jogo quando a copia do slot termina
+    uint64_t fenceValue = 0;
 };
 static State g;
 
@@ -35,6 +37,8 @@ static void destroyCopies(effect_runtime* rt) {
         g.depth[i] = {};
         if (g_sh) { g_sh->color[i] = 0; g_sh->depth[i] = 0; }
     }
+    if (g.fnc.handle) { g.dev->destroy_fence(g.fnc); g.fnc = {}; }
+    if (g_sh) g_sh->reserved[7] = 0;
     g.ok = false;
 }
 
@@ -72,6 +76,20 @@ static bool ensureCopies(effect_runtime* rt, device* dev, const resource_desc& c
     g_sh->depthHeight = dd.texture.height;
     g_sh->depthFormat = (uint32_t)format_to_typeless(dd.texture.format);
     g_sh->api = (uint32_t)dev->get_api();
+    // Fence compartilhado: o servidor espera na GPU a copia do frame mais novo terminar e le esse frame
+    // (sem ele, le o frame anterior por seguranca = 1 frame a mais de atraso).
+    g_sh->reserved[7] = 0;
+    if (dev->check_capability(device_caps::shared_fence_nt_handle)) {
+        void* fh = nullptr;
+        if (dev->create_fence(0, fence_flags::shared | fence_flags::shared_nt_handle, &g.fnc, &fh) && fh) {
+            g.fenceValue = 0;
+            g_sh->reserved[2] = (uint32_t)((uint64_t)(uintptr_t)fh & 0xffffffffu);
+            g_sh->reserved[3] = (uint32_t)((uint64_t)(uintptr_t)fh >> 32);
+            g_sh->reserved[7] = 1;
+        } else {
+            g.fnc = {};
+        }
+    }
     g_sh->pid = GetCurrentProcessId();
     g_sh->generation = ++g.generation;
     g_sh->magic = gameshare::kMagic;
@@ -128,6 +146,13 @@ static void onFinishEffects(effect_runtime* rt, command_list* cmd, resource_view
     cmd->barrier(g.color[slot], resource_usage::copy_dest, resource_usage::general);
     cmd->barrier(g.depth[slot], resource_usage::copy_dest, resource_usage::general);
 
+    if (g.fnc.handle) {
+        command_queue* q = rt->get_command_queue();
+        q->flush_immediate_command_list();
+        if (q->signal(g.fnc, ++g.fenceValue)) g_sh->reserved[4 + slot] = (uint32_t)g.fenceValue;
+        else g_sh->reserved[7] = 0;
+    }
+    MemoryBarrier();
     g.frame++;
     g_sh->latest = slot;
     g_sh->frame = g.frame;

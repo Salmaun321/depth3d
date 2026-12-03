@@ -79,6 +79,13 @@ void UdpServer::recvLoop() {
                     hasClient_ = true;
                     idrReq_ = true;
                 }
+            } else if (h.type == PKT_PING) {
+                Header r{};
+                r.magic = kMagic;
+                r.type = PKT_PONG;
+                r.frameId = h.frameId;
+                r.frameBytes = nowMs32();
+                sendto(sock_, (const char*)&r, sizeof(r), 0, (sockaddr*)&from, sizeof(from));
             } else if (h.type == PKT_IDR_REQ) {
                 idrReq_ = true;
                 ++idrCount_;
@@ -121,10 +128,10 @@ bool UdpServer::takePic(PicCfg& p) {
     return true;
 }
 
-void UdpServer::submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, int w, int h, bool mono) {
+void UdpServer::submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, int w, int h, bool mono, uint16_t capMs) {
     {
         std::lock_guard<std::mutex> lk(qMx_);
-        q_.push_back(Item{std::move(au), frameId, key, (uint16_t)w, (uint16_t)h, mono});
+        q_.push_back(Item{std::move(au), frameId, key, (uint16_t)w, (uint16_t)h, mono, capMs});
         while (q_.size() > 6) q_.pop_front();  // rede travada: nao acumula atraso
     }
     qCv_.notify_one();
@@ -249,7 +256,7 @@ void UdpServer::sendFrame(const Item& it) {
             h->len = (uint16_t)len;
             h->streamW = sw;
             h->streamH = sh;
-            h->reserved = 0;
+            h->reserved = it.capMs;
             memcpy(pkt.data() + sizeof(Header), au.data() + off, len);
             const uint8_t* src = au.data() + off;
             for (int k = 0; k < len; ++k) parity[k] ^= src[k];
