@@ -331,16 +331,17 @@ static bool initGl(App& s) {
                 hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
             }
             if (uK < 0.99) return bicubic(uv, lo, hi);
+            // Pre-filtro em caixa com leituras bilineares (cada uma ja mistura 2x2 texels): 2x2 leituras ate
+            // reduzir 2x, 3x3 ate 3x. Antes eram 16 leituras por pixel, pesado demais para a GPU do Pico.
+            int n = uK <= 2.0 ? 2 : (uK <= 3.0 ? 3 : 4);
+            float step = uK / float(n);
             vec3 acc = vec3(0.0);
-            float ws = 0.0;
-            for (int j = 0; j < 4; ++j)
-                for (int i = 0; i < 4; ++i) {
-                    vec2 o = (vec2(float(i), float(j)) - 1.5) * (uK * 0.25);
-                    float w = (2.0 - abs(float(i) - 1.5)) * (2.0 - abs(float(j) - 1.5));
-                    acc += texture(uTex, clamp(uv + o * uTexel, lo, hi)).rgb * w;
-                    ws += w;
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < n; ++i) {
+                    vec2 o = (vec2(float(i), float(j)) - 0.5 * float(n - 1)) * step;
+                    acc += texture(uTex, clamp(uv + o * uTexel, lo, hi)).rgb;
                 }
-            return acc / ws;
+            return acc / float(n * n);
         }
         in vec2 vUv;
         in vec2 vEye;
@@ -1047,6 +1048,13 @@ static void renderToSwapchain(App& s) {
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
+    // So entrega a imagem ao compositor depois que a GPU terminou de desenha-la: entregue antes, o compositor
+    // podia mostrar a imagem pela metade (faixas horizontais correndo para baixo com o anti-aliasing ligado).
+    {
+        GLsync done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glClientWaitSync(done, GL_SYNC_FLUSH_COMMANDS_BIT, 40000000ull);
+        glDeleteSync(done);
+    }
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(s.swapchain, &ri);
     if (s.curFence) glDeleteSync(s.curFence);
