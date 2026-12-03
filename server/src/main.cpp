@@ -203,14 +203,20 @@ struct Pipeline {
     }
 
     float* gameStats = nullptr;
+    float* gameLo = nullptr;
     // 3D a partir do depth real do jogo (add-on do ReShade): sem IA.
     void convertGame(cudaTextureObject_t color, cudaTextureObject_t depthTex, const Config& c, uint8_t* dst,
                      size_t pitch, cudaStream_t st) {
         if (!gameStats) { cudaMalloc(&gameStats, 4 * sizeof(float)); cudaMemsetAsync(gameStats, 0, 4 * sizeof(float), st); }
-        launchGameDisparity(depthTex, depthHi, W, H, c.depthReversed, c.depthFlip, gameStats, st);
-        updateMinMax(depthHi, W * H, st);
+        // Mesmo caminho da IA: depth em baixa resolucao + upsample guiado pela imagem (bordas alinhadas e
+        // suaves). O depth cru em resolucao cheia tem bordas duras na arma (muito perto) e gerava riscos.
+        const int lw = depth.outW(), lh = depth.outH(), ln = lw * lh;
+        if (!gameLo) cudaMalloc(&gameLo, (size_t)ln * sizeof(float));
+        launchGameDisparity(depthTex, gameLo, lw, lh, c.depthReversed, c.depthFlip, gameStats, st);
+        updateMinMax(gameLo, ln, st);
         reset = false;
-        launchNormCurve(depthHi, W * H, emaMin, emaMax, c.depthCurve, st);
+        launchNormCurve(gameLo, ln, emaMin, emaMax, c.depthCurve, st);
+        launchUpsample(gameLo, lw, lh, color, depthHi, W, H, st);
         cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
         launchWarp(color, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
         launchFill(zbuf, W, H, dst, pitch, (int)c.maxDisp + 4, st);
