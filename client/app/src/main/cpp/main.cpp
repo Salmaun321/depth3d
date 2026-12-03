@@ -148,7 +148,7 @@ struct App {
     float ambCropShown = -1.f;
     std::vector<uint8_t> ambRgb;
     GLint locVidUvMax = -1, locVidGamma = -1;
-    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1, locVidFeather = -1, locVidEyeAspect = -1;
+    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1, locVidFeather = -1, locVidEyeAspect = -1, locVidSharp1 = -1;
     GLuint sharpProg = 0, midTex = 0, midFbo = 0;
     int midW = 0, midH = 0;
     GLint locShSharp = -1, locShEyeW = -1, locShMono = -1, locShLin = -1, locShSize = -1;
@@ -267,6 +267,7 @@ static bool initGl(App& s) {
         uniform vec2 uScale;
         uniform vec2 uUvMax;  // area valida da textura (recorte)
         uniform float uFeather;    // borda suave: largura em alturas do olho (0 = desligada)
+        uniform float uSharp1;     // nitidez na mesma passada (sem ampliacao): 0 = desligada
         uniform float uEyeAspect;  // largura/altura de exibicao do olho
         // Catmull-Rom com 9 leituras bilineares (ampliacao mais nitida que o bilinear)
         vec3 bicubic(vec2 uv, vec2 lo, vec2 hi) {
@@ -331,6 +332,27 @@ static bool initGl(App& s) {
                 uv = vec2(e.x, uFlip ? 1.0 - iy : iy) * uScale;
             }
             vec3 c = fetchAA(uv, eye);
+            if (uSharp1 > 0.0) {
+                // Nitidez adaptativa (estilo AMD CAS) na mesma passada: vizinhos a 1 texel, limitados ao olho atual.
+                vec2 lo, hi;
+                if (uOu) {
+                    float y0 = uFlip ? 0.5 - eye * 0.5 : eye * 0.5;
+                    lo = vec2(0.0, y0 * uUvMax.y); hi = vec2(uUvMax.x, (y0 + 0.5) * uUvMax.y);
+                } else {
+                    lo = vec2(uSbs ? eye * 0.5 * uUvMax.x : 0.0, 0.0);
+                    hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y);
+                }
+                lo += uTexel * 0.5; hi -= uTexel * 0.5;
+                vec3 nb = texture(uTex, clamp(uv + vec2(0.0, uTexel.y), lo, hi)).rgb;
+                vec3 nh = texture(uTex, clamp(uv - vec2(0.0, uTexel.y), lo, hi)).rgb;
+                vec3 nd = texture(uTex, clamp(uv - vec2(uTexel.x, 0.0), lo, hi)).rgb;
+                vec3 nf = texture(uTex, clamp(uv + vec2(uTexel.x, 0.0), lo, hi)).rgb;
+                vec3 mn = min(min(min(nd, c), min(nf, nb)), nh);
+                vec3 mx = max(max(max(nd, c), max(nf, nb)), nh);
+                vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+                vec3 w = amp * (-1.0 / mix(8.0, 4.0, uSharp1));
+                c = clamp((c + (nb + nd + nf + nh) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+            }
             float alpha = 1.0;
             if (uFeather > 0.0) {
                 // Borda suave: perto da borda da area util a imagem e desfocada (mais quanto mais perto)
@@ -385,6 +407,7 @@ static bool initGl(App& s) {
     s.locVidEyeClamp = glGetUniformLocation(s.program, "uSbs");
     s.locVidOu = glGetUniformLocation(s.program, "uOu");
     s.locVidFeather = glGetUniformLocation(s.program, "uFeather");
+    s.locVidSharp1 = glGetUniformLocation(s.program, "uSharp1");
     s.locVidEyeAspect = glGetUniformLocation(s.program, "uEyeAspect");
 
     // Nitidez adaptativa (no estilo do AMD CAS): realca detalhes de baixo contraste e quase nao mexe
@@ -805,8 +828,10 @@ static void renderToSwapchain(App& s) {
     s.outEyeW = ow;
     s.outH = oh;
     const int fullW = monoNow ? ow : ow * 2;
-    // Com nitidez: 1a passada numa textura intermediaria, 2a passada (nitidez) no swapchain.
-    const bool sharpOn = s.set.sharp > 0.01f && s.sharpProg;
+    // Nitidez: sem ampliacao vai na mesma passada (barato); so com ampliacao usa a 2a passada no tamanho final.
+    const float kRed = std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh));
+    const bool upscaling = kRed < 0.99f;
+    const bool sharpOn = s.set.sharp > 0.01f && s.sharpProg && upscaling;
     if (sharpOn && (fullW > s.midW || oh > s.midH)) {
         if (!s.midTex) { glGenTextures(1, &s.midTex); glGenFramebuffers(1, &s.midFbo); }
         s.midW = std::max(s.midW, fullW);
@@ -836,6 +861,7 @@ static void renderToSwapchain(App& s) {
     glUniform1f(s.locVidK, std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh)));
     glUniform1i(s.locVidOu, g.ou ? 1 : 0);
     glUniform1f(s.locVidFeather, s.set.feather * 0.06f);
+    glUniform1f(s.locVidSharp1, (!upscaling && s.set.sharp > 0.01f) ? s.set.sharp : 0.f);
     glUniform1f(s.locVidEyeAspect, g.aspect());
     glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
     glUniform1i(s.locVidEyeClamp, monoNow ? 0 : 1);
