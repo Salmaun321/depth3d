@@ -14,7 +14,8 @@
     } while (0)
 
 bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool tenBit, int presetNum,
-                        const std::vector<CUdeviceptr>& inputs, size_t pitch, int eyes) {
+                        const std::vector<CUdeviceptr>& inputs, size_t pitch, int eyes, bool focusMap) {
+    focusOk_ = focusMap;
     w_ = w; h_ = h; pitch_ = pitch; fps_ = fps; mbps_ = mbps;
     HMODULE lib = LoadLibraryA("nvEncodeAPI64.dll");  // vem com o driver NVIDIA
     if (!lib) { printf("nvEncodeAPI64.dll nao encontrada (driver NVIDIA).\n"); return false; }
@@ -54,7 +55,9 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     cfg.rcParams.enableAQ = 1;                        // AQ espacial: menos blocos em areas lisas
     cfg.rcParams.aqStrength = 0;                      // automatico
     cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-    cfg.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;     // permite o mapa "mais bits no centro"
+    // Mapa "mais bits no centro" so quando pedido: com ele o NVENC deixava de dividir o frame entre os 2 chips
+    // (o tempo de codificacao dobrava e 7680x2160 caia para ~47 fps).
+    if (focusMap) cfg.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
 
     NV_ENC_CONFIG_HEVC& hc = cfg.encodeCodecConfig.hevcConfig;
     hc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -65,8 +68,6 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     hc.chromaFormatIDC = 1;
     hc.level = NV_ENC_LEVEL_AUTOSELECT;
     hc.tier = NV_ENC_TIER_HEVC_HIGH;
-    hc.maxCUSize = NV_ENC_HEVC_CUSIZE_32x32;  // o mapa de QP e por bloco de 32x32
-    hc.minCUSize = NV_ENC_HEVC_CUSIZE_8x8;
     if (tenBit) {
         // Requer Video Codec SDK 12.2+: entrada 8 bits, codificacao 10 bits (menos banding).
         hc.inputBitDepth = NV_ENC_BIT_DEPTH_8;

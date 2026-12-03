@@ -10,7 +10,8 @@ class NvencEncoder {
 public:
     ~NvencEncoder();
     bool init(CUcontext ctx, int w, int h, int fps, int mbps, bool tenBit, int preset,
-              const std::vector<CUdeviceptr>& inputs, size_t pitch, int eyes);
+              const std::vector<CUdeviceptr>& inputs, size_t pitch, int eyes, bool focusMap);
+    bool focusEnabled() const { return focusOk_; }
     bool setBitrate(int mbps);
     int bitrate() const { return mbps_; }
     void setFocus(bool on) { focus_ = on; }  // mais bits no centro de cada olho

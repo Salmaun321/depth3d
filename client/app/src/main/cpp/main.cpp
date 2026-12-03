@@ -141,6 +141,7 @@ struct App {
     double lastWifiPoll = 0, lastHud = 0;
     int wifiLink = 0, wifiRssi = 0, wifiFreq = 0;
     bool wifiConnected = false, wifiSeen = false;
+    double wifiHeldCheck = 0;
     int wifiReconnSeen = 0;
     // Legenda atual
     struct SubRect { float x, y, w, h; GLuint tex; };
@@ -1166,8 +1167,9 @@ static void wifiReacquire(App& s, const char* why) {
 static void wifiPoll(App& s) {
     if (!s.wifiMgr) return;
     JNIEnv* env = s.env;
-    // lock solto (app pausado, sistema) ou reconexao com o servidor: reativa
-    if (s.wifiLock) {
+    // lock solto (app pausado, sistema): pega de novo (sem soltar/pegar quando ja esta ativo)
+    if (s.wifiLock && nowS() - s.wifiHeldCheck > 10.0) {
+        s.wifiHeldCheck = nowS();
         jclass lc = env->GetObjectClass(s.wifiLock);
         jmethodID held = env->GetMethodID(lc, "isHeld", "()Z");
         if (jniOk(env) && held && !env->CallBooleanMethod(s.wifiLock, held)) wifiReacquire(s, "lock tinha sido solto");

@@ -66,7 +66,7 @@ struct Config {
     int depthReversed = -1;  // jogo: -1 automatico, 0 normal, 1 invertido
     bool depthFlip = false;  // jogo: depth de cabeca para baixo
     float depthCurve = 0.5f; // jogo: < 1 realca o cenario distante (o mais perto costuma ser a arma/maos)
-    bool focus = true;       // mais bits no centro de cada olho (mapa de QP do NVENC)
+    bool focus = false;      // mais bits no centro de cada olho (mapa de QP do NVENC; custa a divisao entre os 2 chips)
     bool autoRate = true;    // bitrate automatico (ate --mbps) conforme o que o Pico aguenta
     bool passthrough = true; // player: manda o video original quando o Pico consegue decodificar
     bool outpaint = true;    // globo ambiente preenchido pela IA (LaMa), quando o Pico usa o globo
@@ -104,6 +104,7 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--ai-every") c.aiEvery = std::max(1, atoi(next()));
         else if (a == "--no-flow") c.flow = false;
         else if (a == "--no-focus") c.focus = false;
+        else if (a == "--focus") c.focus = true;
         else if (a == "--no-auto-rate" || a == "--fixed-rate") c.autoRate = false;
         else if (a == "--no-passthrough") c.passthrough = false;
         else if (a == "--no-outpaint") c.outpaint = false;
@@ -466,7 +467,7 @@ struct EncoderHolder {
         enc.reset();
         enc = std::make_unique<NvencEncoder>();
         if (!enc->init(ctx, ew, eh, efps, mbps > 0 ? mbps : c.mbps, c.tenBit, c.preset,
-                       {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch, mono ? 1 : 2))
+                       {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch, mono ? 1 : 2, c.focus))
             return false;
         w = ew; h = eh; fps = efps;
         net.setStreamSize(ew, eh);
@@ -754,6 +755,7 @@ int main() {
                 j = encTh.q.front();
                 encTh.q.pop_front();
             }
+            if (enc.enc && enc.enc->focusEnabled() != c.focus) enc.reinit = true;  // liga/desliga o mapa: recria o NVENC
             if (!enc.ensure(cuCtx, c, pipe, net, j.mono ? W : OW, H, j.fps, j.mono, rate.cur.load())) {
                 std::lock_guard<std::mutex> lk(encTh.mx);
                 encTh.failed = true;
@@ -794,6 +796,7 @@ int main() {
     auto lastAmb = clk::now();
     // sample: area da textura de onde tirar as cores; content: area util da tela (para o Pico)
     uint32_t opSeq = 0;
+    auto opSending = std::make_shared<std::atomic<bool>>(false);
     std::vector<uint8_t> opRgb;
     // aspect = largura/altura da area util em pixels (0 = calcula pelo retangulo r dentro do olho do stream)
     auto sendAmbientEx = [&](cudaTextureObject_t tex, const float sample[4], const float r[4], float aspect = 0.f) {
@@ -816,13 +819,17 @@ int main() {
             aspect /= std::max(0.5f, 1.f - 2.f * crop);
             float orect[4];
             const float frac = 0.8f - 0.5f * c.lamaArea / 100.f;  // 0 -> imagem ocupa 80% da tela gerada, 100 -> 30%
-            if (op->tick(tex, area, aspect, frac, 1000 / std::max(2, c.lamaHz), stream, opRgb, orect)) {
+            if (op->tick(tex, area, aspect, frac, 1000 / std::max(2, c.lamaHz), stream, opRgb, orect) && !opSending->load()) {
                 std::string blob((const char*)orect, sizeof(orect));
                 const uint32_t side = (uint32_t)op->outSize();
                 blob.append((const char*)&side, sizeof(side));
                 blob.append((const char*)opRgb.data(), opRgb.size());
                 const uint32_t id = ++opSeq;
-                std::thread([&net, id, blob = std::move(blob)] { net.sendChunks(proto::PKT_OUTPAINT, id, blob); }).detach();
+                opSending->store(true);  // um envio por vez (o anterior ainda espalhando pacotes = pula este)
+                std::thread([&net, id, opSending, blob = std::move(blob)] {
+                    net.sendChunks(proto::PKT_OUTPAINT, id, blob);
+                    opSending->store(false);
+                }).detach();
             }
         }
     };

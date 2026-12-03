@@ -18,7 +18,7 @@ void launchOpPost(const float* out, float scale, float* hist, uint8_t* rgb, int 
 namespace {
 class OpLogger : public ILogger {
     void log(Severity s, const char* msg) noexcept override {
-        if (s <= Severity::kWARNING) printf("[TensorRT/LaMa] %s\n", msg);
+        if (s <= Severity::kERROR) printf("[TensorRT/LaMa] %s\n", msg);
     }
 } gOpLogger;
 

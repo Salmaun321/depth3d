@@ -345,6 +345,7 @@ void Receiver::resetStream(const char* why) {
         q_.clear();
     }
     lastIdrMs_ = 0;
+    waitKey_ = true;  // o decodificador ainda tem as referencias do stream antigo: so recomeca num keyframe
     reconnects_++;
 }
 
@@ -488,7 +489,13 @@ void Receiver::service() {
     // primeiro frame: comeca pelo menor completo
     if (!anyDelivered_) {
         for (auto& kv : pend_)
-            if (kv.second.got == kv.second.dataCount) { lastDelivered_ = kv.first - 1; anyDelivered_ = true; break; }
+            if (kv.second.got == kv.second.dataCount && (!waitKey_ || kv.second.key)) {
+                lastDelivered_ = kv.first - 1;
+                anyDelivered_ = true;
+                waitKey_ = false;
+                break;
+            }
+        if (!anyDelivered_ && waitKey_ && pend_.size() > 120) pend_.erase(pend_.begin());  // nao acumula sem fim
         if (!anyDelivered_) return;
     }
     for (;;) {

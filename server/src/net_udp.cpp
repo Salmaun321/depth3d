@@ -335,7 +335,9 @@ void UdpServer::sendChunks(uint8_t type, uint32_t id, const std::string& text) {
         memcpy(pkt.data(), &h, sizeof(h));
         if (len) memcpy(pkt.data() + sizeof(h), text.data() + off, len);
         sendto(sock_, (const char*)pkt.data(), (int)sizeof(h) + len, 0, (sockaddr*)&to, sizeof(to));
-        if ((i & 15) == 15) Sleep(1);
+        // espalha no tempo: blocos grandes (tela do LaMa) em rajada causavam perda de pacotes do video
+        if (count > 64) { if ((i & 3) == 3) Sleep(1); }
+        else if ((i & 15) == 15) Sleep(1);
     }
 }
 

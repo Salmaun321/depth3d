@@ -96,6 +96,7 @@ private:
     sockaddr_in server_{};
     std::atomic<bool> haveServer_{false};
     int64_t lastSrvRxUs_ = 0;
+    bool waitKey_ = false;
     std::atomic<int> reconnects_{0};
     void resetStream(const char* why);
 
