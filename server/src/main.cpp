@@ -616,6 +616,7 @@ int main() {
     CU_CHECK(cudaMallocHost(&ambHost, proto::kAmbW * proto::kAmbH * 3));
     auto lastAmb = clk::now();
     // sample: area da textura de onde tirar as cores; content: area util da tela (para o Pico)
+    float postRect[4] = {0, 0, 1, 1};  // area util no olho (atualizada junto com o ambiente)
     auto sendAmbientEx = [&](cudaTextureObject_t tex, const float sample[4], const float r[4], float aspect = 0.f) {
         if (clk::now() - lastAmb < std::chrono::milliseconds(33)) return;
         lastAmb = clk::now();
@@ -628,7 +629,6 @@ int main() {
         for (int i = 0; i < 4; ++i) postRect[i] = r[i];
     };
     auto sendAmbient = [&](cudaTextureObject_t tex, const float r[4]) { sendAmbientEx(tex, r, r); };
-    float postRect[4] = {0, 0, 1, 1};  // area util no olho (atualizada junto com o ambiente)
 
     // Entrega o buffer preparado ao NVENC (em outra thread) e segue.
     auto encodeAndSend = [&](int buf, bool mono, int fps, double procMs, uint16_t capMs) -> bool {
