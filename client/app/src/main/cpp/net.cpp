@@ -53,14 +53,60 @@ void Receiver::requestIdr() {
     sendto(sock_, &h, sizeof(h), 0, (sockaddr*)&server_, sizeof(server_));
 }
 
-void Receiver::sendCommand(uint16_t cmd, int32_t arg) {
+void Receiver::sendCommand(uint16_t cmd, int32_t arg, const void* payload, int len) {
     if (!haveServer_) return;
+    if (len < 0 || len > 1400) len = 0;
+    uint8_t pkt[sizeof(Header) + 1400];
     Header h{};
     h.magic = kMagic;
     h.type = PKT_CMD;
     h.idx = cmd;
     h.frameId = (uint32_t)arg;
-    sendto(sock_, &h, sizeof(h), 0, (sockaddr*)&server_, sizeof(server_));
+    h.len = (uint16_t)len;
+    memcpy(pkt, &h, sizeof(h));
+    if (len) memcpy(pkt + sizeof(h), payload, len);
+    sendto(sock_, pkt, sizeof(h) + len, 0, (sockaddr*)&server_, sizeof(server_));
+}
+
+void Receiver::onChunk(Chunked& c, const Header& h, const uint8_t* payload) {
+    if (h.dataCount == 0 || h.idx >= h.dataCount || h.frameBytes > (uint32_t)h.dataCount * kPayload) return;
+    if (c.seq != h.frameId || c.count != h.dataCount) {
+        c.seq = h.frameId;
+        c.count = h.dataCount;
+        c.got = 0;
+        c.data.assign(h.frameBytes, 0);
+        c.have.assign(h.dataCount, 0);
+    }
+    if (c.have[h.idx]) return;
+    const size_t off = (size_t)h.idx * kPayload;
+    const size_t n = std::min<size_t>(h.len, c.data.size() > off ? c.data.size() - off : 0);
+    if (n) memcpy(c.data.data() + off, payload, n);
+    c.have[h.idx] = 1;
+    if (++c.got == c.count) {
+        c.done = c.data;
+        c.doneSeq = c.seq;
+    }
+}
+
+uint32_t Receiver::ambient(std::vector<uint8_t>& out) {
+    std::lock_guard<std::mutex> lk(auxMx_);
+    out = amb_.done;
+    return amb_.doneSeq;
+}
+uint32_t Receiver::listing(std::string& out) {
+    std::lock_guard<std::mutex> lk(auxMx_);
+    out.assign(list_.done.begin(), list_.done.end());
+    return list_.doneSeq;
+}
+uint32_t Receiver::subTracks(std::string& out) {
+    std::lock_guard<std::mutex> lk(auxMx_);
+    out.assign(subs_.done.begin(), subs_.done.end());
+    return subs_.doneSeq;
+}
+uint32_t Receiver::status(StatusMsg& out) {
+    std::lock_guard<std::mutex> lk(auxMx_);
+    out = status_;
+    return statusSeq_;
 }
 
 bool Receiver::pop(std::vector<uint8_t>& au, bool& key, int timeoutMs) {
@@ -123,12 +169,6 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     Header h;
     memcpy(&h, p, sizeof(h));
     if (h.magic != kMagic) return;
-    if (h.type == PKT_AUDIO) {
-        if (haveServer_ && h.dataCount > 0 && n >= (int)sizeof(Header) + h.len)
-            audio_.push((const int16_t*)(p + sizeof(Header)), h.len / (2 * h.dataCount), h.dataCount, (int)h.frameBytes);
-        return;
-    }
-    if (h.type != PKT_VIDEO && h.type != PKT_PARITY) return;
     if (!haveServer_) {
         server_ = from;
         haveServer_ = true;
@@ -138,6 +178,23 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         lastIdrMs_ = 0;
         requestIdr();
     }
+    if (h.type == PKT_AUDIO) {
+        if (haveServer_ && h.dataCount > 0 && n >= (int)sizeof(Header) + h.len)
+            audio_.push((const int16_t*)(p + sizeof(Header)), h.len / (2 * h.dataCount), h.dataCount, (int)h.frameBytes);
+        return;
+    }
+    if (h.type == PKT_AMBIENT || h.type == PKT_LIST || h.type == PKT_SUBTRACKS || h.type == PKT_STATUS) {
+        if (n < (int)sizeof(Header) + h.len) return;
+        std::lock_guard<std::mutex> lk(auxMx_);
+        const uint8_t* pl = p + sizeof(Header);
+        if (h.type == PKT_STATUS) {
+            if (h.len >= sizeof(StatusMsg)) { memcpy(&status_, pl, sizeof(StatusMsg)); ++statusSeq_; }
+        } else {
+            onChunk(h.type == PKT_AMBIENT ? amb_ : (h.type == PKT_LIST ? list_ : subs_), h, pl);
+        }
+        return;
+    }
+    if (h.type != PKT_VIDEO && h.type != PKT_PARITY) return;
     if (anyDelivered_ && (int32_t)(h.frameId - lastDelivered_) <= 0) return;
     if (h.dataCount == 0 || h.len > kPayload || n < (int)sizeof(Header) + h.len) return;
 

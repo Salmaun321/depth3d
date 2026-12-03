@@ -6,9 +6,11 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include "audio.h"
+#include "protocol.h"
 
 // Recebe os pacotes UDP, remonta os frames HEVC e recupera perdas com a paridade XOR.
 class Receiver {
@@ -20,7 +22,14 @@ public:
     void requestIdr();
     bool takeLoss() { return loss_.exchange(false); }
     bool mono() const { return mono_; }
-    void sendCommand(uint16_t cmd, int32_t arg = 0);
+    void sendCommand(uint16_t cmd, int32_t arg = 0, const void* payload = nullptr, int len = 0);
+    bool connected() const { return haveServer_; }
+
+    // Dados auxiliares do servidor (cada um com numero de sequencia; 0 = nada recebido ainda).
+    uint32_t ambient(std::vector<uint8_t>& out);    // AmbientHdr + RGB
+    uint32_t listing(std::string& out);
+    uint32_t subTracks(std::string& out);
+    uint32_t status(proto::StatusMsg& out);
     int streamW() const { return streamW_; }
     int streamH() const { return streamH_; }
 
@@ -37,6 +46,18 @@ private:
     void loop();
     void onPacket(const uint8_t* p, int n, const sockaddr_in& from);
     void tryRecover(Pending& f, int g);
+    struct Chunked {  // montagem de dados em fatias
+        uint32_t seq = 0;
+        int count = 0, got = 0;
+        std::vector<uint8_t> data, have;
+        std::vector<uint8_t> done;
+        uint32_t doneSeq = 0;
+    };
+    void onChunk(Chunked& c, const proto::Header& h, const uint8_t* payload);
+    std::mutex auxMx_;
+    Chunked amb_, list_, subs_;
+    proto::StatusMsg status_{};
+    uint32_t statusSeq_ = 0;
 
     int sock_ = -1;
     std::thread th_;

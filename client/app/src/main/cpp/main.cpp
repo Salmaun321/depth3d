@@ -16,14 +16,18 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 #include "decoder.h"
 #include "net.h"
 #include "protocol.h"
+#include "ui.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Depth3D", __VA_ARGS__)
 #define XR(x)                                                                \
@@ -34,26 +38,28 @@
 
 constexpr bool kFlipVertical = false;  // inverta se a imagem aparecer de cabeca para baixo
 
-// ---- Ajustes da tela virtual (controlados pelos controles e salvos no headset) ----
-// Direito: analogico cima/baixo = zoom | esquerda/direita = curvatura | A = cor de fundo | B = resetar
+// ---- Controles ----
+// Direito: analogico cima/baixo = tamanho | esquerda/direita = curvatura | A = fundo | B = resetar a tela
+//          clique do analogico = menu
 // Esquerdo: analogico cima/baixo = distancia | esquerda/direita = -10 s / +10 s (player)
-//           X = play/pause (player) | Y = alternar 2D/3D
+//           X = play/pause | Y = 2D/3D | clique do analogico = area de trabalho <-> video
 struct Settings {
     float width = 3.2f;     // largura da tela em metros
     float distance = 2.0f;  // distancia em metros
     float curve = 0.0f;     // 0 = plana, 1 = curvatura maxima (120 graus)
-    int bg = 0;             // indice em kBgColors
+    int bg = 2;             // 0 = preto, 1 = cinza, 2 = extensao ambiente
+    // ajustes de imagem (aplicados pela GPU do PC)
+    float bright = 0.f, contrast = 1.f, sat = 1.f, gamma = 1.f, sharp = 0.f;
+    int bars = -1;          // -1 = automatico, 0 = desligado, 1..40 = %
+    float ambBlur = 0.6f, ambBright = 0.7f;
+    int flow = 0, aiEvery = 1, subSize = 100, wifiLL = 1;
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
-    {0.06f, 0.06f, 0.07f},  // cinza escuro
-    {0.18f, 0.18f, 0.20f},  // cinza
-    {0.02f, 0.03f, 0.10f},  // azul noite
-    {0.08f, 0.02f, 0.10f},  // roxo escuro
-    {0.02f, 0.08f, 0.05f},  // verde escuro
-    {0.85f, 0.85f, 0.85f},  // branco suave
+    {0.12f, 0.12f, 0.13f},  // cinza
 };
-constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
+constexpr int kNumBg = 3;
+static const char* kBgNames[] = {"Preto", "Cinza", "Extensão ambiente"};
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
 
 constexpr int kW = proto::kMaxW, kH = proto::kMaxH;  // tamanho maximo do swapchain
@@ -99,6 +105,59 @@ struct App {
     std::vector<XrSwapchainImageOpenGLESKHR> bgImages;
     GLuint bgFbo = 0;
     int bgRendered = -1;
+    static constexpr int kBgEye = 512;  // resolucao por olho da esfera ambiente (imagem desfocada)
+
+    // Interface: menu e barra de andamento (camadas quad com transparencia)
+    JNIEnv* env = nullptr;
+    Ui ui;
+    XrSwapchain menuSc = XR_NULL_HANDLE, barSc = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageOpenGLESKHR> menuImgs, barImgs;
+    GLuint uiFbo = 0;
+    static constexpr int kMenuW = 1024, kMenuH = 1024, kBarW = 1280, kBarH = 120;
+    XrAction actClickR = XR_NULL_HANDLE, actClickL = XR_NULL_HANDLE;
+    bool prevClickR = false, prevClickL = false;
+
+    // Extensao ambiente
+    GLuint ambProg = 0, ambTex = 0;
+    GLint locAmbTan = -1, locAmbQ = -1;
+    bool ambValid = false;
+    uint32_t ambSeq = 0;
+    float contentRect[4] = {0, 0, 1, 1};
+
+    // Estado do servidor
+    proto::StatusMsg st{};
+    uint32_t stSeq = 0;
+    double stTime = 0;
+    std::vector<std::string> subNames;
+    uint32_t subSeq = 0;
+
+    // Barra de andamento
+    double barUntil = 0, lastPos = -1, lastPosT = 0;
+    int lastMode = -1, lastPaused = -1;
+    std::string toast;
+    double toastUntil = 0;
+
+    // Menu
+    bool menuOpen = false;
+    int page = 0, sel = 0, scroll = 0;
+    std::vector<int> pageStack, selStack;
+    double navT = 0, adjT = 0;
+    int navDir = 0, adjDir = 0;
+    bool prevMA = false, prevMB = false;
+    // Navegador de arquivos
+    struct Entry { char type; std::string label, path, info; };
+    std::vector<Entry> entries;
+    std::string browsePath;
+    uint32_t listSeq = 0, listWait = 0;
+    bool browseLoading = false;
+
+    // Ajustes enviados ao PC
+    proto::PicCfg picSent{};
+    double picSentT = 0;
+
+    // Wi-Fi
+    jobject wifiMgr = nullptr, wifiLock = nullptr;
+    bool wifiLowLatency = false;
 
     AImageReader* reader = nullptr;
     Decoder* dec = nullptr;
@@ -176,6 +235,37 @@ static bool initGl(App& s) {
     s.locFlip = glGetUniformLocation(s.program, "uFlip");
     s.locScale = glGetUniformLocation(s.program, "uScale");
     glGenVertexArrays(1, &s.vao);
+
+    // Esfera ambiente: para cada pixel do olho, direcao no mundo -> coordenada do panorama equiretangular.
+    const char* avs = R"(#version 320 es
+        out vec2 vNdc;
+        void main() {
+            vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+            vNdc = p * 2.0 - 1.0;
+            gl_Position = vec4(vNdc, 0.0, 1.0);
+        })";
+    const char* afs = R"(#version 320 es
+        precision highp float;
+        uniform sampler2D uPano;
+        uniform vec4 uTan;  // tan esquerda, direita, baixo, cima
+        uniform vec4 uQ;    // orientacao do olho (quaternion x,y,z,w)
+        in vec2 vNdc;
+        out vec4 oColor;
+        vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+        void main() {
+            vec2 t = vec2(mix(uTan.x, uTan.y, vNdc.x * 0.5 + 0.5), mix(uTan.z, uTan.w, vNdc.y * 0.5 + 0.5));
+            vec3 d = normalize(qrot(uQ, vec3(t, -1.0)));
+            float lon = atan(d.x, -d.z);
+            float lat = asin(clamp(d.y, -1.0, 1.0));
+            vec2 uv = vec2(lon * 0.15915494 + 0.5, 0.5 - lat * 0.31830989);
+            oColor = vec4(texture(uPano, uv).rgb, 1.0);
+        })";
+    s.ambProg = glCreateProgram();
+    glAttachShader(s.ambProg, compile(GL_VERTEX_SHADER, avs));
+    glAttachShader(s.ambProg, compile(GL_FRAGMENT_SHADER, afs));
+    glLinkProgram(s.ambProg);
+    s.locAmbTan = glGetUniformLocation(s.ambProg, "uTan");
+    s.locAmbQ = glGetUniformLocation(s.ambProg, "uQ");
 
     glGenTextures(1, &s.extTex);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
@@ -281,14 +371,31 @@ static bool initXr(App& s) {
 
     // Fundo: swapchain minusculo (64x64 por olho) preenchido com a cor escolhida.
     XrSwapchainCreateInfo bgc = swc;
-    bgc.width = 128;
-    bgc.height = 64;
+    bgc.width = 2 * App::kBgEye;
+    bgc.height = App::kBgEye;
     XR(xrCreateSwapchain(s.session, &bgc, &s.bgSwapchain));
     uint32_t nb = 0;
     xrEnumerateSwapchainImages(s.bgSwapchain, 0, &nb, nullptr);
     s.bgImages.assign(nb, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
     xrEnumerateSwapchainImages(s.bgSwapchain, nb, &nb, (XrSwapchainImageBaseHeader*)s.bgImages.data());
     glGenFramebuffers(1, &s.bgFbo);
+
+    // Interface (menu e barra de andamento)
+    auto mkUiSc = [&](int w, int h, XrSwapchain* sc, std::vector<XrSwapchainImageOpenGLESKHR>& imgs) {
+        XrSwapchainCreateInfo c = swc;
+        c.width = w;
+        c.height = h;
+        if (XR_FAILED(xrCreateSwapchain(s.session, &c, sc))) return false;
+        uint32_t n = 0;
+        xrEnumerateSwapchainImages(*sc, 0, &n, nullptr);
+        imgs.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+        xrEnumerateSwapchainImages(*sc, n, &n, (XrSwapchainImageBaseHeader*)imgs.data());
+        return true;
+    };
+    if (!mkUiSc(App::kMenuW, App::kMenuH, &s.menuSc, s.menuImgs) || !mkUiSc(App::kBarW, App::kBarH, &s.barSc, s.barImgs))
+        return false;
+    glGenFramebuffers(1, &s.uiFbo);
+    s.ui.init();
 
     // Acoes dos controles.
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -308,6 +415,8 @@ static bool initXr(App& s) {
     mkAction("botao_b", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actB);
     mkAction("botao_x", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actX);
     mkAction("botao_y", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actY);
+    mkAction("clique_r", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actClickR);
+    mkAction("clique_l", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actClickL);
     auto path = [&](const char* str) { XrPath p = XR_NULL_PATH; xrStringToPath(s.instance, str, &p); return p; };
     const XrActionSuggestedBinding binds[] = {
         {s.actStickR, path("/user/hand/right/input/thumbstick")},
@@ -316,6 +425,8 @@ static bool initXr(App& s) {
         {s.actB, path("/user/hand/right/input/b/click")},
         {s.actX, path("/user/hand/left/input/x/click")},
         {s.actY, path("/user/hand/left/input/y/click")},
+        {s.actClickR, path("/user/hand/right/input/thumbstick/click")},
+        {s.actClickL, path("/user/hand/left/input/thumbstick/click")},
     };
     for (const char* prof : {"/interaction_profiles/bytedance/pico4_controller",
                              "/interaction_profiles/oculus/touch_controller"}) {
@@ -428,22 +539,507 @@ static void renderToSwapchain(App& s) {
     s.hasContent = true;
 }
 
+// ---------------------------------------------------------------- configuracoes salvas
+
+static double nowS() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+
 static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
-    Settings t;
-    if (fscanf(f, "%f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg) == 4 && t.bg >= 0 && t.bg < kNumBg) s.set = t;
+    Settings& t = s.set;
+    char key[64];
+    float v;
+    while (fscanf(f, "%63s %f", key, &v) == 2) {
+        std::string k = key;
+        if (k == "width") t.width = clampf(v, 0.8f, 12.f);
+        else if (k == "distance") t.distance = clampf(v, 0.6f, 8.f);
+        else if (k == "curve") t.curve = clampf(v, 0.f, 1.f);
+        else if (k == "bg") t.bg = (int)clampf(v, 0, kNumBg - 1);
+        else if (k == "bright") t.bright = v;
+        else if (k == "contrast") t.contrast = v;
+        else if (k == "sat") t.sat = v;
+        else if (k == "gamma") t.gamma = v;
+        else if (k == "sharp") t.sharp = v;
+        else if (k == "bars") t.bars = (int)v;
+        else if (k == "ambBlur") t.ambBlur = v;
+        else if (k == "ambBright") t.ambBright = v;
+        else if (k == "flow") t.flow = (int)v;
+        else if (k == "aiEvery") t.aiEvery = (int)clampf(v, 1, 4);
+        else if (k == "subSize") t.subSize = (int)clampf(v, 50, 200);
+        else if (k == "wifiLL") t.wifiLL = (int)v;
+    }
     fclose(f);
 }
 
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d\n", s.set.width, s.set.distance, s.set.curve, s.set.bg);
+    const Settings& t = s.set;
+    fprintf(f, "width %f\ndistance %f\ncurve %f\nbg %d\nbright %f\ncontrast %f\nsat %f\ngamma %f\nsharp %f\n"
+               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\n",
+            t.width, t.distance, t.curve, t.bg, t.bright, t.contrast, t.sat, t.gamma, t.sharp, t.bars, t.ambBlur,
+            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL);
     fclose(f);
 }
 
-static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+// ---------------------------------------------------------------- Wi-Fi de baixa latencia (WifiManager via JNI)
+
+static bool jniOk(JNIEnv* env) {
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+    return true;
+}
+
+static void wifiSet(App& s, bool on) {
+    JNIEnv* env = s.env;
+    if (!on) {
+        if (s.wifiLock) {
+            jclass lc = env->GetObjectClass(s.wifiLock);
+            jmethodID rel = env->GetMethodID(lc, "release", "()V");
+            if (rel) env->CallVoidMethod(s.wifiLock, rel);
+            jniOk(env);
+            env->DeleteGlobalRef(s.wifiLock);
+            s.wifiLock = nullptr;
+            LOG("Wi-Fi: modo normal");
+        }
+        return;
+    }
+    if (s.wifiLock) return;
+    if (!s.wifiMgr) {
+        jobject act = s.app->activity->clazz;
+        jclass actCls = env->GetObjectClass(act);
+        jmethodID gss = env->GetMethodID(actCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+        jstring name = env->NewStringUTF("wifi");
+        jobject wm = gss ? env->CallObjectMethod(act, gss, name) : nullptr;
+        env->DeleteLocalRef(name);
+        if (!jniOk(env) || !wm) { LOG("Wi-Fi: WifiManager indisponivel"); return; }
+        s.wifiMgr = env->NewGlobalRef(wm);
+    }
+    jclass wmCls = env->GetObjectClass(s.wifiMgr);
+    jmethodID cwl = env->GetMethodID(wmCls, "createWifiLock", "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;");
+    if (!jniOk(env) || !cwl) return;
+    jstring tag = env->NewStringUTF("Depth3D");
+    jobject lock = env->CallObjectMethod(s.wifiMgr, cwl, 4 /* WIFI_MODE_FULL_LOW_LATENCY */, tag);
+    s.wifiLowLatency = jniOk(env) && lock;
+    if (!s.wifiLowLatency) {
+        lock = env->CallObjectMethod(s.wifiMgr, cwl, 3 /* WIFI_MODE_FULL_HIGH_PERF */, tag);
+        if (!jniOk(env)) lock = nullptr;
+    }
+    env->DeleteLocalRef(tag);
+    if (!lock) return;
+    jclass lc = env->GetObjectClass(lock);
+    jmethodID acq = env->GetMethodID(lc, "acquire", "()V");
+    if (acq) env->CallVoidMethod(lock, acq);
+    if (jniOk(env)) s.wifiLock = env->NewGlobalRef(lock);
+    LOG("Wi-Fi: modo %s", s.wifiLock ? (s.wifiLowLatency ? "baixa latencia" : "alto desempenho") : "normal");
+}
+
+// ---------------------------------------------------------------- tela (tamanho, recorte das barras)
+
+struct ScreenGeo {
+    int eyeW, cx, cy, cw, ch;  // recorte por olho, em pixels do stream
+    float width, height;       // metros
+};
+static ScreenGeo screenGeo(App& s) {
+    ScreenGeo g{};
+    const bool mono = s.dec->mono();
+    g.eyeW = mono ? s.vidW : s.vidW / 2;
+    const float* r = s.contentRect;
+    g.cx = (int)lroundf(r[0] * g.eyeW);
+    g.cy = (int)lroundf(r[1] * s.vidH);
+    g.cw = std::max(16, (int)lroundf((r[2] - r[0]) * g.eyeW));
+    g.ch = std::max(16, (int)lroundf((r[3] - r[1]) * s.vidH));
+    g.cw = std::min(g.cw, g.eyeW - g.cx);
+    g.ch = std::min(g.ch, s.vidH - g.cy);
+    g.width = s.set.width;
+    g.height = s.set.width * g.ch / (float)g.cw;
+    return g;
+}
+
+// Envia os ajustes ao PC quando mudam e a cada 2 s (o PC aplica na GPU antes do NVENC).
+static void sendPic(App& s) {
+    if (!s.rx) return;
+    proto::PicCfg p{};
+    const Settings& t = s.set;
+    p.bright = t.bright; p.contrast = t.contrast; p.sat = t.sat; p.gamma = t.gamma; p.sharp = t.sharp;
+    p.bars = (int8_t)t.bars;
+    p.ambient = t.bg == 2 ? 1 : 0;
+    p.flow = (uint8_t)t.flow;
+    p.aiEvery = (uint8_t)t.aiEvery;
+    p.ambBlur = t.ambBlur;
+    p.ambBright = t.ambBright;
+    p.subSize = (uint8_t)t.subSize;
+    ScreenGeo g = screenGeo(s);
+    const float d = t.distance;
+    if (s.hasCylinder && t.curve > 0.01f) {
+        const float th = t.curve * kMaxCurveRad, R = g.width / th, cz = R - d;
+        p.halfAngX = atan2f(R * sinf(th * 0.5f), R * cosf(th * 0.5f) - cz);
+    } else {
+        p.halfAngX = atanf(g.width * 0.5f / d);
+    }
+    p.halfAngY = atanf(g.height * 0.5f / d);
+    const double t0 = nowS();
+    if (memcmp(&p, &s.picSent, sizeof(p)) == 0 && t0 - s.picSentT < 2.0) return;
+    s.rx->sendCommand(proto::CMD_PIC, 0, &p, sizeof(p));
+    s.picSent = p;
+    s.picSentT = t0;
+}
+
+// ---------------------------------------------------------------- dados do servidor
+
+static void fmtTime(double sec, char* b) {
+    int t = (int)std::max(0.0, sec);
+    if (t >= 3600) sprintf(b, "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
+    else sprintf(b, "%d:%02d", t / 60, t % 60);
+}
+
+static void showBar(App& s, double secs) { s.barUntil = std::max(s.barUntil, nowS() + secs); }
+
+static void pollServer(App& s) {
+    if (!s.rx) return;
+    const double t = nowS();
+    proto::StatusMsg st;
+    uint32_t q = s.rx->status(st);
+    if (q != s.stSeq) {
+        s.stSeq = q;
+        s.stTime = t;
+        st.name[sizeof(st.name) - 1] = 0;
+        if (st.name[0] == '!' && strcmp(st.name, s.st.name) != 0) { s.toast = st.name + 1; s.toastUntil = t + 5; showBar(s, 5); }
+        // barra: inicio do video, pausa/play e pulos de tempo
+        if (st.mode == 1 && st.hasVideo) {
+            if (s.lastMode != 1) showBar(s, 5);
+            if (s.lastPaused >= 0 && (int)st.paused != s.lastPaused) showBar(s, 4);
+            if (s.lastPos >= 0 && !st.paused) {
+                double expect = s.lastPos + (t - s.lastPosT);
+                if (fabs(st.pos - expect) > 2.0) showBar(s, 4);
+            }
+        }
+        s.lastMode = st.mode;
+        s.lastPaused = st.paused;
+        s.lastPos = st.pos;
+        s.lastPosT = t;
+        s.st = st;
+    }
+    std::string txt;
+    q = s.rx->subTracks(txt);
+    if (q != s.subSeq) {
+        s.subSeq = q;
+        s.subNames.clear();
+        size_t a = 0, b;
+        while ((b = txt.find('\n', a)) != std::string::npos) { s.subNames.push_back(txt.substr(a, b - a)); a = b + 1; }
+    }
+    q = s.rx->listing(txt);
+    if (q != s.listSeq) {
+        s.listSeq = q;
+        s.browseLoading = false;
+        s.entries.clear();
+        size_t a = 0, b;
+        bool first = true;
+        while ((b = txt.find('\n', a)) != std::string::npos) {
+            std::string line = txt.substr(a, b - a);
+            a = b + 1;
+            if (first) { s.browsePath = line; first = false; continue; }
+            if (line.empty()) continue;
+            if (line[0] == '!') { s.entries.push_back({'!', line.substr(1), "", ""}); continue; }
+            std::vector<std::string> f;
+            size_t x = 0, y;
+            while ((y = line.find('\t', x)) != std::string::npos) { f.push_back(line.substr(x, y - x)); x = y + 1; }
+            f.push_back(line.substr(x));
+            if (f.size() >= 3) s.entries.push_back({f[0][0], f[1], f[2], f.size() > 3 ? f[3] : ""});
+        }
+        if (s.menuOpen && s.page == 5) { s.sel = 0; s.scroll = 0; }
+    }
+    std::vector<uint8_t> amb;
+    q = s.rx->ambient(amb);
+    if (q != s.ambSeq && amb.size() >= sizeof(proto::AmbientHdr)) {
+        s.ambSeq = q;
+        proto::AmbientHdr h;
+        memcpy(&h, amb.data(), sizeof(h));
+        float r[4] = {h.rect[0] / 65535.f, h.rect[1] / 65535.f, h.rect[2] / 65535.f, h.rect[3] / 65535.f};
+        if (r[2] - r[0] > 0.2f && r[3] - r[1] > 0.2f) memcpy(s.contentRect, r, sizeof(r));
+        if (h.w == proto::kAmbW && h.h == proto::kAmbH && amb.size() >= sizeof(h) + (size_t)h.w * h.h * 3) {
+            if (!s.ambTex) {
+                glGenTextures(1, &s.ambTex);
+                glBindTexture(GL_TEXTURE_2D, s.ambTex);
+                glTexStorage2D(GL_TEXTURE_2D, 1, s.srgbSwapchain ? GL_SRGB8 : GL_RGB8, proto::kAmbW, proto::kAmbH);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            glBindTexture(GL_TEXTURE_2D, s.ambTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, proto::kAmbW, proto::kAmbH, GL_RGB, GL_UNSIGNED_BYTE,
+                            amb.data() + sizeof(h));
+            s.ambValid = true;
+        }
+    }
+    if (s.set.bars == 0) { s.contentRect[0] = s.contentRect[1] = 0; s.contentRect[2] = s.contentRect[3] = 1; }
+}
+
+// ---------------------------------------------------------------- menu
+
+enum Page { P_MAIN, P_IMAGE, P_AMBIENT, P_SUBS, P_PERF, P_BROWSER };
+static const char* kPageTitles[] = {"Depth3D", "Ajustes de imagem", "Extensão ambiente", "Legendas", "Desempenho e rede",
+                                    "Arquivos de mídia"};
+
+struct Item {
+    std::string label, value;
+    std::function<void(int)> adjust;   // esquerda/direita
+    std::function<void()> activate;    // A
+    bool dim = false;
+};
+
+static void openPage(App& s, int p) {
+    s.pageStack.push_back(s.page);
+    s.selStack.push_back(s.sel);
+    s.page = p;
+    s.sel = 0;
+    s.scroll = 0;
+}
+static void back(App& s) {
+    if (s.pageStack.empty()) { s.menuOpen = false; return; }
+    s.page = s.pageStack.back();
+    s.sel = s.selStack.back();
+    s.pageStack.pop_back();
+    s.selStack.pop_back();
+    s.scroll = 0;
+}
+static void browse(App& s, const std::string& path) {
+    if (!s.rx) return;
+    s.rx->sendCommand(proto::CMD_LIST, 0, path.data(), (int)path.size());
+    s.browseLoading = true;
+}
+
+static std::string pct(float v) { char b[16]; sprintf(b, "%+d%%", (int)lroundf(v * 100)); return b; }
+static std::string num(float v) { char b[16]; sprintf(b, "%.2f", v); return b; }
+
+static std::vector<Item> buildItems(App& s) {
+    std::vector<Item> it;
+    Settings& t = s.set;
+    auto slider = [&](const char* name, float* v, float mn, float mx, float step, std::function<std::string(float)> fmt) {
+        it.push_back({name, fmt(*v), [=, &s](int d) { *v = clampf(*v + d * step, mn, mx); s.settingsDirty = true; }, nullptr});
+    };
+    const bool video = s.st.hasVideo != 0;
+    switch (s.page) {
+        case P_MAIN:
+            it.push_back({"Arquivos de mídia", "»", nullptr, [&s] { openPage(s, P_BROWSER); if (s.entries.empty()) browse(s, ""); }});
+            if (s.st.mode == 1)
+                it.push_back({"Ir para a área de trabalho", "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_DESKTOP); s.menuOpen = false; }});
+            else if (video)
+                it.push_back({"Voltar ao vídeo", "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_RESUME); s.menuOpen = false; }});
+            if (video)
+                it.push_back({"Fechar o vídeo", "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_STOP_VIDEO); }});
+            it.push_back({"Ajustes de imagem", "»", nullptr, [&s] { openPage(s, P_IMAGE); }});
+            it.push_back({"Extensão ambiente", "»", nullptr, [&s] { openPage(s, P_AMBIENT); }});
+            if (video) it.push_back({"Legendas", "»", nullptr, [&s] { openPage(s, P_SUBS); }});
+            it.push_back({"Desempenho e rede", "»", nullptr, [&s] { openPage(s, P_PERF); }});
+            it.push_back({"Fechar menu", "", nullptr, [&s] { s.menuOpen = false; }});
+            break;
+        case P_IMAGE: {
+            slider("Brilho", &t.bright, -0.5f, 0.5f, 0.02f, pct);
+            slider("Contraste", &t.contrast, 0.5f, 1.5f, 0.02f, [](float v) { return pct(v - 1); });
+            slider("Saturação", &t.sat, 0.f, 2.f, 0.05f, [](float v) { return pct(v - 1); });
+            slider("Gama", &t.gamma, 0.5f, 2.f, 0.05f, num);
+            slider("Nitidez", &t.sharp, 0.f, 1.f, 0.05f, [](float v) { return v < 0.01f ? std::string("Desligada") : pct(v).substr(1); });
+            std::string bv = t.bars < 0 ? "Automático" : (t.bars == 0 ? "Desligado" : "Cortar " + std::to_string(t.bars) + "%");
+            it.push_back({"Barras pretas", bv, [&s](int d) {
+                int& b = s.set.bars;
+                b = std::max(-1, std::min(40, b + d * (b >= 1 && b + d >= 1 ? 2 : 1)));
+                if (b == 2 && d < 0) b = 1;
+                s.settingsDirty = true;
+            }, nullptr});
+            it.push_back({"Restaurar padrões", "", nullptr, [&s] {
+                Settings d;
+                s.set.bright = d.bright; s.set.contrast = d.contrast; s.set.sat = d.sat; s.set.gamma = d.gamma;
+                s.set.sharp = d.sharp; s.set.bars = d.bars;
+                s.settingsDirty = true;
+            }});
+            break;
+        }
+        case P_AMBIENT:
+            it.push_back({"Fundo (botão A)", kBgNames[t.bg], [&s](int d) { s.set.bg = (s.set.bg + d + kNumBg) % kNumBg; s.settingsDirty = true; }, nullptr});
+            slider("Intensidade", &t.ambBright, 0.f, 1.5f, 0.05f, [](float v) { return pct(v).substr(1); });
+            slider("Desfoque", &t.ambBlur, 0.f, 1.f, 0.05f, [](float v) { return pct(v).substr(1); });
+            break;
+        case P_SUBS:
+            it.push_back({"Desligadas", s.st.subTrack < 0 ? "(ativa)" : "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_SUB_SET, -1); }});
+            for (int i = 0; i < (int)s.subNames.size(); ++i)
+                it.push_back({s.subNames[i], s.st.subTrack == i ? "(ativa)" : "", nullptr, [&s, i] { s.rx->sendCommand(proto::CMD_SUB_SET, i); }});
+            it.push_back({"Tamanho", std::to_string(t.subSize) + "%", [&s](int d) {
+                s.set.subSize = std::max(50, std::min(200, s.set.subSize + d * 10)); s.settingsDirty = true; }, nullptr});
+            break;
+        case P_PERF:
+            it.push_back({"NVIDIA Optical Flow", s.st.flowOk ? (t.flow ? "Ligado" : "Desligado") : "Indisponível no PC",
+                          [&s](int) { s.set.flow ^= 1; s.settingsDirty = true; }, [&s] { s.set.flow ^= 1; s.settingsDirty = true; }});
+            it.push_back({"IA de profundidade", t.aiEvery == 1 ? "Todo frame" : "A cada " + std::to_string(t.aiEvery) + " frames",
+                          [&s](int d) { s.set.aiEvery = std::max(1, std::min(4, s.set.aiEvery + d)); s.settingsDirty = true; }, nullptr,
+                          !t.flow});
+            it.push_back({"Wi-Fi baixa latência", t.wifiLL ? (s.wifiLock ? (s.wifiLowLatency ? "Ligado" : "Alto desempenho") : "Falhou") : "Desligado",
+                          [&s](int) { s.set.wifiLL ^= 1; wifiSet(s, s.set.wifiLL); s.settingsDirty = true; },
+                          [&s] { s.set.wifiLL ^= 1; wifiSet(s, s.set.wifiLL); s.settingsDirty = true; }});
+            break;
+        case P_BROWSER:
+            if (s.browseLoading && s.entries.empty()) { it.push_back({"Carregando...", "", nullptr, nullptr, true}); break; }
+            if (!s.rx || !s.rx->connected()) { it.push_back({"Sem conexão com o PC", "", nullptr, nullptr, true}); break; }
+            for (auto& e : s.entries) {
+                Item x;
+                if (e.type == 'U') { x.label = "«  Voltar"; x.activate = [&s, p = e.path] { browse(s, p); }; }
+                else if (e.type == 'D') { x.label = "»  " + e.label; x.activate = [&s, p = e.path] { browse(s, p); }; }
+                else if (e.type == 'F') {
+                    x.label = e.label;
+                    int mb = atoi(e.info.c_str());
+                    char b[32];
+                    if (mb >= 1024) sprintf(b, "%.1f GB", mb / 1024.0); else sprintf(b, "%d MB", mb);
+                    x.value = b;
+                    x.activate = [&s, p = e.path] {
+                        s.rx->sendCommand(proto::CMD_OPEN, 0, p.data(), (int)p.size());
+                        s.menuOpen = false;
+                    };
+                } else { x.label = e.label; x.dim = true; }
+                it.push_back(std::move(x));
+            }
+            if (it.empty()) it.push_back({"Pasta vazia", "", nullptr, nullptr, true});
+            break;
+    }
+    return it;
+}
+
+static constexpr int kRowH = 64, kRows = 12, kListY = 150;
+
+static void menuInput(App& s, const XrVector2f& r, const XrVector2f& l, bool a, bool b) {
+    const double t = nowS();
+    std::vector<Item> items = buildItems(s);
+    if (items.empty()) return;
+    s.sel = std::max(0, std::min((int)items.size() - 1, s.sel));
+    // cima/baixo com repeticao (qualquer analogico)
+    float vy = fabsf(r.y) > fabsf(l.y) ? r.y : l.y;
+    int nd = vy > 0.6f ? -1 : (vy < -0.6f ? 1 : 0);
+    if (nd != 0 && (nd != s.navDir || t >= s.navT)) {
+        s.navT = t + (nd != s.navDir ? 0.35 : 0.09);
+        s.sel = (s.sel + nd + (int)items.size()) % (int)items.size();
+    }
+    s.navDir = nd;
+    float vx = fabsf(r.x) > fabsf(l.x) ? r.x : l.x;
+    int ad = vx > 0.6f ? 1 : (vx < -0.6f ? -1 : 0);
+    if (ad != 0 && (ad != s.adjDir || t >= s.adjT)) {
+        s.adjT = t + (ad != s.adjDir ? 0.35 : 0.07);
+        Item& it = items[s.sel];
+        if (it.adjust && !it.dim) it.adjust(ad);
+        else if (ad > 0 && it.activate && !it.adjust && it.value == "»") it.activate();
+    }
+    s.adjDir = ad;
+    if (a && !s.prevMA) {
+        Item& it = items[s.sel];
+        if (it.activate && !it.dim) it.activate();
+    }
+    if (b && !s.prevMB) {
+        if (s.page == P_BROWSER && !s.entries.empty() && s.entries[0].type == 'U' && !s.browsePath.empty())
+            browse(s, s.entries[0].path);
+        else back(s);
+    }
+    s.prevMA = a;
+    s.prevMB = b;
+    if (s.sel < s.scroll) s.scroll = s.sel;
+    if (s.sel >= s.scroll + kRows) s.scroll = s.sel - kRows + 1;
+}
+
+static bool acquireUi(XrSwapchain sc, uint32_t& idx) {
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(sc, &ai, &idx))) return false;
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(sc, &wi);
+    return true;
+}
+static void releaseUi(XrSwapchain sc) {
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(sc, &ri);
+}
+
+static void renderMenu(App& s) {
+    uint32_t idx;
+    if (!acquireUi(s.menuSc, idx)) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, s.uiFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.menuImgs[idx].image, 0);
+    Ui& u = s.ui;
+    u.begin(s.uiFbo, App::kMenuW, App::kMenuH, s.srgbSwapchain);
+    const float W = App::kMenuW, H = App::kMenuH;
+    u.rect(0, 0, W, H, 0x101418E8);
+    u.rect(0, 0, W, 110, 0x1B2A3AF0);
+    std::string title = kPageTitles[s.page];
+    if (s.page == P_BROWSER && !s.browsePath.empty()) title = s.browsePath;
+    u.text(36, 72, title, 44, 0xFFFFFFFF, W - 72);
+    std::vector<Item> items = buildItems(s);
+    for (int i = s.scroll; i < (int)items.size() && i < s.scroll + kRows; ++i) {
+        const float y = kListY + (i - s.scroll) * kRowH;
+        const Item& it = items[i];
+        if (i == s.sel) u.rect(16, y, W - 32, kRowH - 6, 0x2F6FD0FF);
+        const uint32_t col = it.dim ? 0x8A8F99FF : 0xF2F4F8FF;
+        float vw = it.value.empty() ? 0 : u.textWidth(it.value, 34);
+        u.text(40, y + 44, it.label, 36, col, W - 120 - vw);
+        if (!it.value.empty()) {
+            if (it.adjust && i == s.sel) {
+                u.text(W - 76 - vw - 34, y + 44, "«", 36, 0xFFFFFFC0);
+                u.text(W - 60, y + 44, "»", 36, 0xFFFFFFC0);
+            }
+            u.text(W - 76 - vw + (it.adjust && i == s.sel ? 0 : 20), y + 44, it.value, 34, col);
+        }
+    }
+    if ((int)items.size() > kRows) {  // barra de rolagem
+        const float total = kRows * kRowH, h = total * kRows / items.size();
+        const float y = kListY + total * s.scroll / items.size();
+        u.rect(W - 10, y, 6, h, 0xFFFFFF60);
+    }
+    u.rect(0, H - 80, W, 80, 0x0C0F12F0);
+    u.text(36, H - 28, "A: escolher   B: voltar   « »: ajustar   clique do analógico: fechar", 28, 0xA9B2C0FF, W - 72);
+    u.end();
+    releaseUi(s.menuSc);
+}
+
+static void renderBar(App& s) {
+    uint32_t idx;
+    if (!acquireUi(s.barSc, idx)) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, s.uiFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.barImgs[idx].image, 0);
+    Ui& u = s.ui;
+    const float W = App::kBarW, H = App::kBarH;
+    u.begin(s.uiFbo, App::kBarW, App::kBarH, s.srgbSwapchain);
+    u.rect(0, 0, W, H, 0x000000B8);
+    const double t = nowS();
+    if (!s.toast.empty() && t < s.toastUntil) {
+        u.text(30, 72, s.toast, 40, 0xFFB0A0FF, W - 60);
+    } else {
+        // posicao estimada entre os status (4x por segundo) para a barra andar suave
+        double pos = s.st.pos + (s.st.paused ? 0.0 : std::min(1.0, t - s.stTime));
+        double dur = std::max(0.1, (double)s.st.dur);
+        if (s.st.paused) {  // icone de pausa
+            u.rect(30, 26, 12, 40, 0xFFFFFFFF);
+            u.rect(52, 26, 12, 40, 0xFFFFFFFF);
+        } else {
+            u.tri(32, 24, 32, 68, 68, 46, 0xFFFFFFFF);
+        }
+        char a[16], b[16];
+        fmtTime(pos, a);
+        fmtTime(dur, b);
+        std::string tm = std::string(a) + " / " + b;
+        float tw = u.textWidth(tm, 34);
+        u.text(W - 30 - tw, 60, tm, 34, 0xFFFFFFFF);
+        u.text(96, 60, s.st.name, 34, 0xE0E4EAFF, W - 160 - tw);
+        const float bx = 30, by = 88, bw = W - 60, bh = 10;
+        u.rect(bx, by, bw, bh, 0xFFFFFF40);
+        float f = (float)std::min(1.0, std::max(0.0, pos / dur));
+        u.rect(bx, by, bw * f, bh, 0x3D8BFFFF);
+        u.rect(bx + bw * f - 4, by - 6, 8, bh + 12, 0xFFFFFFFF);
+    }
+    u.end();
+    releaseUi(s.barSc);
+}
+
+// ---------------------------------------------------------------- controles
 
 static void handleInput(App& s, float dt) {
     XrActiveActionSet aas{s.actionSet, XR_NULL_PATH};
@@ -472,44 +1068,97 @@ static void handleInput(App& s, float dt) {
 
     const XrVector2f r = vec(s.actStickR), l = vec(s.actStickL);
     const bool a = btn(s.actA), b = btn(s.actB), x = btn(s.actX), y = btn(s.actY);
+    const bool cr = btn(s.actClickR), cl = btn(s.actClickL);
+    if (cr && !s.prevClickR) {
+        s.menuOpen = !s.menuOpen;
+        if (s.menuOpen) { s.page = P_MAIN; s.sel = 0; s.scroll = 0; s.pageStack.clear(); s.selStack.clear(); }
+        s.prevMA = a;  // nao dispara o A que ja estava apertado
+        s.prevMB = b;
+        s.navDir = s.adjDir = 2;
+    }
+    if (cl && !s.prevClickL && s.rx) {  // area de trabalho <-> video
+        if (s.st.mode == 1) s.rx->sendCommand(proto::CMD_DESKTOP);
+        else if (s.st.hasVideo) s.rx->sendCommand(proto::CMD_RESUME);
+    }
+    s.prevClickR = cr;
+    s.prevClickL = cl;
+
+    if (x && !s.prevX && s.rx) { s.rx->sendCommand(proto::CMD_PLAY_PAUSE); showBar(s, 4); }
     if (y && !s.prevY && s.rx) s.rx->sendCommand(proto::CMD_TOGGLE_2D);
-    if (x && !s.prevX && s.rx) s.rx->sendCommand(proto::CMD_PLAY_PAUSE);
     s.prevX = x;
     s.prevY = y;
+
+    if (s.menuOpen) {
+        menuInput(s, r, l, a, b);
+        s.prevA = a;
+        s.prevB = b;
+        if (s.settingsDirty) { saveSettings(s); s.settingsDirty = false; }
+        return;
+    }
     // analogico esquerdo para os lados: pula 10 s (um pulo por empurrao)
-    if (fabsf(l.x) > 0.7f && s.seekArmed && s.rx) { s.rx->sendCommand(proto::CMD_SEEK, l.x > 0 ? 10 : -10); s.seekArmed = false; }
+    if (fabsf(l.x) > 0.7f && s.seekArmed && s.rx) {
+        s.rx->sendCommand(proto::CMD_SEEK, l.x > 0 ? 10 : -10);
+        s.seekArmed = false;
+        showBar(s, 4);
+    }
     if (fabsf(l.x) < 0.3f) s.seekArmed = true;
     bool moving = false;
     if (r.y != 0) { s.set.width = clampf(s.set.width * expf(r.y * dt * 0.9f), 0.8f, 12.f); moving = true; }
     if (r.x != 0 && s.hasCylinder) { s.set.curve = clampf(s.set.curve + r.x * dt * 0.5f, 0.f, 1.f); moving = true; }
     if (l.y != 0) { s.set.distance = clampf(s.set.distance - l.y * dt * 1.2f, 0.6f, 8.f); moving = true; }
     if (a && !s.prevA) { s.set.bg = (s.set.bg + 1) % kNumBg; s.settingsDirty = true; }
-    if (b && !s.prevB) { s.set = Settings{}; s.settingsDirty = true; }
+    if (b && !s.prevB) {
+        Settings d;
+        s.set.width = d.width; s.set.distance = d.distance; s.set.curve = d.curve;
+        s.settingsDirty = true;
+    }
     s.prevA = a;
     s.prevB = b;
     if (moving) s.settingsDirty = true;
     else if (s.settingsDirty) { saveSettings(s); s.settingsDirty = false; }  // salva ao soltar
 }
 
-static void renderBackground(App& s) {
-    if (s.bgRendered == s.set.bg) return;
+// ---------------------------------------------------------------- fundo (cor solida ou esfera ambiente)
+
+static bool renderBackground(App& s, const XrView* views) {
+    const bool ambient = s.set.bg == 2 && s.ambValid && s.ambTex;
+    if (!ambient && s.bgRendered == s.set.bg) return true;
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    if (XR_FAILED(xrAcquireSwapchainImage(s.bgSwapchain, &ai, &idx))) return;
+    if (XR_FAILED(xrAcquireSwapchainImage(s.bgSwapchain, &ai, &idx))) return false;
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
     xrWaitSwapchainImage(s.bgSwapchain, &wi);
     glBindFramebuffer(GL_FRAMEBUFFER, s.bgFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.bgImages[idx].image, 0);
-    glViewport(0, 0, 128, 64);
-    const float* c = kBgColors[s.set.bg];
-    auto lin = [&](float v) { return s.srgbSwapchain ? powf(v, 2.2f) : v; };
-    glClearColor(lin(c[0]), lin(c[1]), lin(c[2]), 1.f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_BLEND);
+    if (ambient) {
+        glUseProgram(s.ambProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s.ambTex);
+        glBindVertexArray(s.vao);
+        for (int e = 0; e < 2; ++e) {
+            glViewport(e * App::kBgEye, 0, App::kBgEye, App::kBgEye);
+            const XrFovf& f = views[e].fov;
+            glUniform4f(s.locAmbTan, tanf(f.angleLeft), tanf(f.angleRight), tanf(f.angleDown), tanf(f.angleUp));
+            const XrQuaternionf& q = views[e].pose.orientation;
+            glUniform4f(s.locAmbQ, q.x, q.y, q.z, q.w);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        s.bgRendered = -1;
+    } else {
+        const int bi = s.set.bg < 2 ? s.set.bg : 0;
+        glViewport(0, 0, 2 * App::kBgEye, App::kBgEye);
+        const float* c = kBgColors[bi];
+        auto lin = [&](float v) { return s.srgbSwapchain ? powf(v, 2.2f) : v; };
+        glClearColor(lin(c[0]), lin(c[1]), lin(c[2]), 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        s.bgRendered = s.set.bg;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(s.bgSwapchain, &ri);
-    s.bgRendered = s.set.bg;
+    return true;
 }
 
 static void renderFrame(App& s) {
@@ -520,17 +1169,17 @@ static void renderFrame(App& s) {
     xrBeginFrame(s.session, &fbi);
 
     handleInput(s, fs.predictedDisplayPeriod * 1e-9f);
-    renderBackground(s);
+    pollServer(s);
+    sendPic(s);
     if (updateVideoTexture(s)) renderToSwapchain(s);
 
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pviews[2];
-    XrCompositionLayerQuad quads[2];
+    XrCompositionLayerQuad quads[2], barQuad{XR_TYPE_COMPOSITION_LAYER_QUAD}, menuQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerCylinderKHR cyls[2];
-    const XrCompositionLayerBaseHeader* layers[3];
+    const XrCompositionLayerBaseHeader* layers[6];
     uint32_t layerCount = 0;
     if (fs.shouldRender) {
-        // Fundo colorido (camada de projecao que cobre toda a visao).
         XrViewLocateInfo vli{XR_TYPE_VIEW_LOCATE_INFO};
         vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         vli.displayTime = fs.predictedDisplayTime;
@@ -538,13 +1187,13 @@ static void renderFrame(App& s) {
         XrViewState vs{XR_TYPE_VIEW_STATE};
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
         uint32_t nv = 0;
-        if (s.bgRendered >= 0 && XR_SUCCEEDED(xrLocateViews(s.session, &vli, &vs, 2, &nv, views)) && nv == 2) {
+        if (XR_SUCCEEDED(xrLocateViews(s.session, &vli, &vs, 2, &nv, views)) && nv == 2 && renderBackground(s, views)) {
             for (int e = 0; e < 2; ++e) {
                 pviews[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 pviews[e].pose = views[e].pose;
                 pviews[e].fov = views[e].fov;
                 pviews[e].subImage.swapchain = s.bgSwapchain;
-                pviews[e].subImage.imageRect = {{e * 64, 0}, {64, 64}};
+                pviews[e].subImage.imageRect = {{e * App::kBgEye, 0}, {App::kBgEye, App::kBgEye}};
             }
             proj.space = s.space;
             proj.viewCount = 2;
@@ -552,21 +1201,21 @@ static void renderFrame(App& s) {
             layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&proj;
         }
 
+        ScreenGeo g{};
         if (s.hasContent) {
+            g = screenGeo(s);
             const bool mono = s.dec->mono();  // 2D: a imagem inteira vai para os dois olhos
-            const int eyeW = mono ? s.vidW : s.vidW / 2;
-            const float height = s.set.width * s.vidH / (float)eyeW;
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
             for (int eye = 0; eye < 2; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
-                sub.imageRect.offset = {mono ? 0 : eye * eyeW, 0};
-                sub.imageRect.extent = {eyeW, s.vidH};
+                sub.imageRect.offset = {(mono ? 0 : eye * g.eyeW) + g.cx, g.cy};
+                sub.imageRect.extent = {g.cw, g.ch};
                 const XrEyeVisibility vis = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 if (curved) {
                     // Arco de comprimento = largura; o ponto central fica na distancia escolhida.
                     const float angle = s.set.curve * kMaxCurveRad;
-                    const float radius = s.set.width / angle;
+                    const float radius = g.width / angle;
                     XrCompositionLayerCylinderKHR& c = cyls[eye];
                     c = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
                     c.space = s.space;
@@ -576,7 +1225,7 @@ static void renderFrame(App& s) {
                     c.pose.position = {0.f, 0.f, radius - s.set.distance};
                     c.radius = radius;
                     c.centralAngle = angle;
-                    c.aspectRatio = s.set.width / height;
+                    c.aspectRatio = g.width / g.height;
                     layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&c;
                 } else {
                     XrCompositionLayerQuad& q = quads[eye];
@@ -586,10 +1235,42 @@ static void renderFrame(App& s) {
                     q.subImage = sub;
                     q.pose.orientation = {0.f, 0.f, 0.f, 1.f};
                     q.pose.position = {0.f, 0.f, -s.set.distance};
-                    q.size = {s.set.width, height};
+                    q.size = {g.width, g.height};
                     layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&q;
                 }
             }
+        }
+
+        // Barra de andamento: na parte de baixo da tela, um pouco a frente dela
+        const double t = nowS();
+        const bool barOn = (s.st.mode == 1 && s.st.hasVideo && (s.st.paused || t < s.barUntil)) ||
+                           (!s.toast.empty() && t < s.toastUntil);
+        if (barOn && !s.menuOpen) {
+            renderBar(s);
+            const float sw = s.hasContent ? g.width : s.set.width, sh = s.hasContent ? g.height : s.set.width * 0.5625f;
+            const float bw = sw * 0.62f, bh = bw * App::kBarH / App::kBarW;
+            barQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            barQuad.space = s.space;
+            barQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            barQuad.subImage.swapchain = s.barSc;
+            barQuad.subImage.imageRect = {{0, 0}, {App::kBarW, App::kBarH}};
+            barQuad.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+            barQuad.pose.position = {0.f, -sh * 0.5f + bh * 0.5f + sh * 0.04f, -s.set.distance + 0.02f};
+            barQuad.size = {bw, bh};
+            layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&barQuad;
+        }
+        if (s.menuOpen) {
+            renderMenu(s);
+            menuQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            menuQuad.space = s.space;
+            menuQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            menuQuad.subImage.swapchain = s.menuSc;
+            menuQuad.subImage.imageRect = {{0, 0}, {App::kMenuW, App::kMenuH}};
+            menuQuad.pose.orientation = {0.f, 0.f, 0.f, 1.f};
+            const float md = std::min(1.3f, s.set.distance - 0.1f);
+            menuQuad.pose.position = {0.f, -0.05f, -md};
+            menuQuad.size = {md * 0.7f, md * 0.7f};
+            layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&menuQuad;
         }
     }
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
@@ -619,8 +1300,9 @@ void android_main(android_app* app) {
     app->onAppCmd = onAppCmd;
     JNIEnv* env = nullptr;
     app->activity->vm->AttachCurrentThread(&env, nullptr);
+    s.env = env;
 
-    s.settingsPath = std::string(app->activity->internalDataPath) + "/settings.txt";
+    s.settingsPath = std::string(app->activity->internalDataPath) + "/settings2.txt";
     loadSettings(s);
     if (!initXr(s)) {
         LOG("Falha ao iniciar OpenXR");
@@ -628,6 +1310,7 @@ void android_main(android_app* app) {
         app->activity->vm->DetachCurrentThread();
         return;
     }
+    if (s.set.wifiLL) wifiSet(s, true);
 
     Receiver rx;
     rx.start();
@@ -651,9 +1334,12 @@ void android_main(android_app* app) {
 
     dec.stop();
     rx.stop();
+    wifiSet(s, false);
     if (s.curEglImage != EGL_NO_IMAGE_KHR) pDestroyImage(s.display, s.curEglImage);
     if (s.curImage) AImage_delete(s.curImage);
     if (s.settingsDirty) saveSettings(s);
+    if (s.menuSc) xrDestroySwapchain(s.menuSc);
+    if (s.barSc) xrDestroySwapchain(s.barSc);
     if (s.bgSwapchain) xrDestroySwapchain(s.bgSwapchain);
     if (s.swapchain) xrDestroySwapchain(s.swapchain);
     if (s.space) xrDestroySpace(s.space);
