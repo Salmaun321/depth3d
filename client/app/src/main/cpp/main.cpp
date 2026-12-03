@@ -140,6 +140,8 @@ struct App {
     bool lowLatencyWifi = false;
     double lastWifiPoll = 0, lastHud = 0;
     int wifiLink = 0, wifiRssi = 0, wifiFreq = 0;
+    bool wifiConnected = false, wifiSeen = false;
+    int wifiReconnSeen = 0;
     // Legenda atual
     struct SubRect { float x, y, w, h; GLuint tex; };
     std::vector<SubRect> subRects;
@@ -1145,9 +1147,36 @@ static void wifiInit(App& s) {
     LOG("Wi-Fi: modo %s", s.wifiLock ? (s.lowLatencyWifi ? "baixa latencia" : "alto desempenho") : "normal");
 }
 
+// Reaplica o modo de baixa latencia (o Android pode descartar o efeito depois de uma queda/reconexao do Wi-Fi).
+static void wifiReacquire(App& s, const char* why) {
+    if (!s.wifiLock) return;
+    JNIEnv* env = s.env;
+    jclass lc = env->GetObjectClass(s.wifiLock);
+    jmethodID held = env->GetMethodID(lc, "isHeld", "()Z");
+    jmethodID rel = env->GetMethodID(lc, "release", "()V");
+    jmethodID acq = env->GetMethodID(lc, "acquire", "()V");
+    if (!jniOk(env) || !held || !rel || !acq) return;
+    if (env->CallBooleanMethod(s.wifiLock, held)) env->CallVoidMethod(s.wifiLock, rel);
+    jniOk(env);
+    env->CallVoidMethod(s.wifiLock, acq);
+    jniOk(env);
+    LOG("Wi-Fi: modo %s reativado (%s)", s.lowLatencyWifi ? "baixa latencia" : "alto desempenho", why);
+}
+
 static void wifiPoll(App& s) {
     if (!s.wifiMgr) return;
     JNIEnv* env = s.env;
+    // lock solto (app pausado, sistema) ou reconexao com o servidor: reativa
+    if (s.wifiLock) {
+        jclass lc = env->GetObjectClass(s.wifiLock);
+        jmethodID held = env->GetMethodID(lc, "isHeld", "()Z");
+        if (jniOk(env) && held && !env->CallBooleanMethod(s.wifiLock, held)) wifiReacquire(s, "lock tinha sido solto");
+        jniOk(env);
+    }
+    if (s.rx && s.rx->reconnects() != s.wifiReconnSeen) {
+        s.wifiReconnSeen = s.rx->reconnects();
+        wifiReacquire(s, "reconexao com o PC");
+    }
     jclass wmCls = env->GetObjectClass(s.wifiMgr);
     jmethodID gci = env->GetMethodID(wmCls, "getConnectionInfo", "()Landroid/net/wifi/WifiInfo;");
     jobject info = jniOk(env) && gci ? env->CallObjectMethod(s.wifiMgr, gci) : nullptr;
@@ -1161,6 +1190,10 @@ static void wifiPoll(App& s) {
     s.wifiLink = geti("getLinkSpeed");
     s.wifiRssi = geti("getRssi");
     s.wifiFreq = geti("getFrequency");
+    const bool connected = geti("getNetworkId") != -1 && s.wifiLink > 0;
+    if (connected && !s.wifiConnected && s.wifiSeen) wifiReacquire(s, "Wi-Fi reconectado");
+    s.wifiConnected = connected;
+    s.wifiSeen = true;
     env->DeleteLocalRef(info);
     if (s.rx) s.rx->setWifi(s.wifiLink, s.wifiRssi, s.wifiFreq);
 }
@@ -2301,7 +2334,7 @@ static void renderFrame(App& s) {
     s.picDirty = false;
     updateBar(s);
     pollSubtitle(s);
-    if (nowS() - s.lastWifiPoll > 2.0) { s.lastWifiPoll = nowS(); wifiPoll(s); }
+    if (nowS() - s.lastWifiPoll > 1.0) { s.lastWifiPoll = nowS(); wifiPoll(s); }
     renderHud(s);
     if (!s.lastPlayer && s.subVisible) { freeSubRects(s); s.subLines.clear(); s.subDirty = true; }
     renderSubtitle(s);

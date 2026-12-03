@@ -29,8 +29,10 @@
 #include "optical_flow.h"
 #include "game_source.h"
 #include "outpaint.h"
+#include "tray.h"
 #include <condition_variable>
 #include <functional>
+#include <fstream>
 #include <deque>
 #include <mutex>
 #include <atomic>
@@ -134,10 +136,75 @@ static bool keyPressed(int vk) {
     return hit;
 }
 
+// Bandeja do Windows (lancador): comandos do menu chegam aqui pelo handleKeys
+static Tray* gTray = nullptr;
+static std::atomic<bool> gRestart{false};  // trocar resolucao: o servidor se reinicia sozinho
+static std::atomic<bool> gInPlayer{false};
+static std::atomic<int> gRateCur{0};
+
 struct Commands { bool quit = false, toggle2d = false, playPause = false, cfgChanged = false, passChanged = false; int seek = 0; };
 
 static Commands handleKeys(Config& c, UdpServer& net) {
     Commands cmd;
+    if (gTray) {
+        static const char* kInputNames[4] = {"2d", "sbs", "ou", "game"};
+        TrayCmd tc;
+        while (gTray->pop(tc)) {
+            switch (tc.type) {
+                case TrayCmd::Input:
+                    net.cmdInputMode = tc.a;
+                    iniSet("input", kInputNames[tc.a & 3]);
+                    break;
+                case TrayCmd::Toggle2D: cmd.toggle2d = true; break;
+                case TrayCmd::Resolution: {
+                    char r[32];
+                    snprintf(r, sizeof(r), "%dx%d", tc.a, tc.b);
+                    iniSet("res", r);
+                    iniSet("fps", std::to_string(tc.c));
+                    printf("Resolucao: %s @ %d fps - reiniciando o stream...\n", r, tc.c);
+                    gRestart = true;
+                    cmd.quit = true;
+                    break;
+                }
+                case TrayCmd::Mbps:
+                    c.mbps = tc.a;
+                    iniSet("mbps", std::to_string(tc.a));
+                    printf("Bitrate: %s %d Mbps\n", c.autoRate ? "automatico, ate" : "fixo em", c.mbps);
+                    cmd.cfgChanged = true;
+                    break;
+                case TrayCmd::AutoRate:
+                    c.autoRate = tc.a != 0;
+                    iniSet("fixed-rate", c.autoRate ? "0" : "1");
+                    printf("Bitrate: %s %d Mbps\n", c.autoRate ? "automatico, ate" : "fixo em", c.mbps);
+                    cmd.cfgChanged = true;
+                    break;
+                case TrayCmd::OpenFile: net.requestOpen(tc.path); break;
+                case TrayCmd::Desktop: net.cmdDesktop++; break;
+                case TrayCmd::PlayPause: cmd.playPause = true; break;
+                case TrayCmd::Quit: cmd.quit = true; break;
+            }
+        }
+        static ULONGLONG lastSt = 0;
+        static bool prevConn = false;
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastSt > 500) {
+            lastSt = now;
+            TrayState st;
+            st.connected = net.hasClient();
+            st.player = gInPlayer;
+            st.mode2d = c.mode2d;
+            st.input = c.input;
+            st.w = c.streamW; st.h = c.streamH; st.fps = c.fps;
+            st.mbps = c.mbps;
+            st.curMbps = gRateCur;
+            st.autoRate = c.autoRate;
+            gTray->setState(st);
+            if (st.connected != prevConn) {
+                gTray->notify(L"Depth3D", st.connected ? L"Pico conectado" : L"Pico desconectado - aguardando reconexão");
+                prevConn = st.connected;
+            }
+        }
+    }
     bool changed = true;
     if (keyPressed(VK_UP)) c.maxDisp += 5.f;
     else if (keyPressed(VK_DOWN)) c.maxDisp = std::max(0.f, c.maxDisp - 5.f);
@@ -510,6 +577,14 @@ static std::string toUtf8(const wchar_t* w) {
     return s;
 }
 
+static std::wstring toWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
 static std::string baseName(const std::string& p) {
     size_t k = p.find_last_of("/\\");
     return k == std::string::npos ? p : p.substr(k + 1);
@@ -519,12 +594,56 @@ enum class Next { Quit, Desktop, Open };
 
 int main() {
     SetConsoleOutputCP(CP_UTF8);
+    SetConsoleTitleW(L"Depth3D Server");
+    // Lancador: roda da pasta do programa, com o TensorRT do depth3d.ini (sem precisar de .bat)
+    SetCurrentDirectoryW(exeDir().c_str());
+    if (GetFileAttributesW((exeDir() + L"\\depth3d.ini").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        // primeira vez: cria o depth3d.ini com os valores dos .bat antigos
+        std::string trt = "H:\\down\\TensorRT-10.16.1.11";
+        if (const char* e = getenv("TRT")) trt = e;
+        std::ofstream f(exeDir() + L"\\depth3d.ini");
+        f << "; Configuracao do Depth3D. O menu do icone na bandeja grava aqui.\r\n"
+             "; Cada linha chave=valor equivale a opcao --chave valor (ex.: media=D:\\Filmes, pode repetir).\r\n"
+             "trt=" << trt << "\r\n"
+             "monitor=0\r\nres=7680x2160\r\nfps=60\r\nmbps=150\r\nstart_hidden=0\r\n";
+    }
+    {
+        const std::string trt = iniGet("trt");
+        if (!trt.empty()) {
+            const std::wstring t = toWide(trt);
+            SetDllDirectoryW((t + L"\\lib").c_str());
+            std::vector<wchar_t> old(32768);
+            const DWORD n = GetEnvironmentVariableW(L"PATH", old.data(), (DWORD)old.size());
+            const std::wstring path = t + L"\\lib;" + t + L"\\bin;" + std::wstring(old.data(), n);
+            SetEnvironmentVariableW(L"PATH", path.c_str());
+        }
+    }
     int wargc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-    std::vector<std::string> args;
-    for (int i = 0; i < wargc; ++i) args.push_back(toUtf8(wargv[i]));
+    std::vector<std::string> cmdArgs;
+    for (int i = 0; i < wargc; ++i) cmdArgs.push_back(toUtf8(wargv[i]));
     LocalFree(wargv);
+    // depth3d.ini primeiro; o que vier na linha de comando (ex.: .bat antigos) tem prioridade
+    std::vector<std::string> args;
+    args.push_back(cmdArgs.empty() ? std::string("depth3d_server") : cmdArgs[0]);
+    for (auto& a : iniArgs()) args.push_back(a);
+    for (size_t i = 1; i < cmdArgs.size(); ++i) args.push_back(cmdArgs[i]);
     Config c = parseArgs((int)args.size(), args);
+    const bool hidden = iniGet("start_hidden") == "1" ||
+                        std::find(cmdArgs.begin(), cmdArgs.end(), std::string("--hidden")) != cmdArgs.end();
+
+    // Uma instancia so (ao trocar de resolucao, a nova espera a anterior terminar)
+    HANDLE instance = CreateMutexW(nullptr, TRUE, L"Local\\Depth3DServer");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (WaitForSingleObject(instance, 15000) == WAIT_TIMEOUT) {
+            MessageBoxW(nullptr, L"O Depth3D já está rodando (veja o ícone na bandeja do Windows).", L"Depth3D", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+    }
+    if (hidden) ShowWindow(GetConsoleWindow(), SW_HIDE);
+    Tray tray;
+    tray.start();
+    gTray = &tray;
 
     // Pastas de midia: Videos do usuario + as passadas com --media
     {
@@ -781,6 +900,7 @@ int main() {
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
             rate.update(c, net);
             stats.target = c.autoRate ? rate.cur.load() : 0;
+            gRateCur = rate.cur.load();
             syncCfg(cmd.cfgChanged);
             {
                 const int im = net.cmdInputMode.exchange(-1);
@@ -900,6 +1020,8 @@ int main() {
         net.sendChunks(proto::PKT_SUB, 0, std::string((const char*)&none, sizeof(none)));
     };
     auto runPlayer = [&](const std::string& file) -> Next {
+        gInPlayer = true;
+        struct InPlayerGuard { ~InPlayerGuard() { gInPlayer = false; } } inPlayerGuard;
         VideoSource vid;
         const double seekTo = startPos;
         const int subWanted = startSub;
@@ -1035,6 +1157,7 @@ int main() {
             if (net.hasClient()) {
                 rate.update(c, net);
                 stats.target = (c.autoRate && !pass) ? rate.cur.load() : 0;
+                gRateCur = pass ? 0 : rate.cur.load();
                 syncCfg(cmd.cfgChanged);
             }
             if (cmd.toggle2d || cmd.passChanged) {
@@ -1191,5 +1314,29 @@ int main() {
     cudaGraphicsUnregisterResource(capRes);
     timeEndPeriod(1);
     WSACleanup();
+    gTray = nullptr;
+    tray.stop();
+    if (gRestart) {
+        // relanca com os mesmos argumentos, menos resolucao/fps (agora vem do depth3d.ini)
+        std::wstring cl;
+        wchar_t self[MAX_PATH * 4];
+        GetModuleFileNameW(nullptr, self, (DWORD)(sizeof(self) / sizeof(self[0])));
+        cl = L"\"" + std::wstring(self) + L"\"";
+        for (size_t i = 1; i < cmdArgs.size(); ++i) {
+            if ((cmdArgs[i] == "--res" || cmdArgs[i] == "--fps") && i + 1 < cmdArgs.size()) { ++i; continue; }
+            cl += L" \"" + toWide(cmdArgs[i]) + L"\"";
+        }
+        HWND con = GetConsoleWindow();
+        if (con && !IsWindowVisible(con) && std::find(cmdArgs.begin(), cmdArgs.end(), std::string("--hidden")) == cmdArgs.end())
+            cl += L" --hidden";
+        ReleaseMutex(instance);
+        CloseHandle(instance);
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, &cl[0], nullptr, nullptr, FALSE, 0, nullptr, exeDir().c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
     return 0;
 }
