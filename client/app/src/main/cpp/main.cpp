@@ -1430,40 +1430,9 @@ static void pollCfg(App& s) {
     if (s.br.open && s.br.s3d) s.br.dirty = true;
 }
 
-static constexpr int kS3dRows = 10;  // 9 ajustes + restaurar
-static const int kLamaSizes[4] = {256, 384, 512, 768};
-static void lamaInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
-    auto& b = s.br;
-    if (bEdge) { b.lamaPage = false; b.dirty = true; return; }
-    auto rep = [&](int dir, int& lastDir, float& t) {
-        int m = 0;
-        if (dir != lastDir) { m = dir; t = 0.35f; lastDir = dir; }
-        else if (dir != 0 && (t -= dt) <= 0) { m = dir; t = 0.07f; }
-        return m;
-    };
-    const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.lamaSel = std::min(std::max(b.lamaSel + v, 0), 3); b.dirty = true; }
-    const int h = rep(rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0), b.picRepeatDir, b.picRepeatT);
-    const bool tap = h != 0 && b.picRepeatT > 0.3f;  // um toque (sem repeticao)
-    auto& c = s.cfg;
-    bool changed = false;
-    switch (b.lamaSel) {
-        case 0: if (aEdge || tap) { c.outpaint = !c.outpaint; changed = true; } break;
-        case 1: if (tap) {  // proxima resolucao disponivel no PC
-            int cur = 0;
-            for (int i = 0; i < 4; ++i) if (kLamaSizes[i] == c.lamaSize) cur = i;
-            for (int i = cur + h; i >= 0 && i < 4; i += h)
-                if (c.outpaintOk >> i & 1) { c.lamaSize = (uint16_t)kLamaSizes[i]; changed = true; break; }
-        } break;
-        case 2: if (h) { c.lamaHz = (uint8_t)std::min(15, std::max(2, (int)c.lamaHz + h)); changed = true; } break;
-        case 3: if (h) { c.lamaArea = (uint8_t)std::min(100, std::max(0, (int)c.lamaArea + h * 5)); changed = true; } break;
-    }
-    if (changed) { sendCfg(s); b.dirty = true; }
-}
-
+static constexpr int kS3dRows = 9;  // 8 ajustes + restaurar
 static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
     auto& b = s.br;
-    if (b.lamaPage) { lamaInput(s, rx, ry, aEdge, bEdge, dt); return; }
     if (bEdge) { b.s3d = false; b.dirty = true; return; }
     if (!s.cfgValid) return;
     auto rep = [&](int dir, int& lastDir, float& t) {
@@ -1488,60 +1457,13 @@ static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         case 5: if (flip) { c.autoRate = !c.autoRate; changed = true; } break;
         case 6: if (h) { c.mbps = (uint16_t)std::min(300, std::max(30, (int)c.mbps + h * 10)); changed = true; } break;
         case 7: if (flip) { c.passthrough = !c.passthrough; changed = true; } break;
-        case 8: if (aEdge || (h != 0 && b.picRepeatT > 0.3f)) { b.lamaPage = true; b.lamaSel = 0; b.dirty = true; } break;
-        case 9: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
+        case 8: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
     }
     if (changed) { sendCfg(s); b.dirty = true; }
 }
 
-static void renderLama(App& s, Ui& ui, int W, int H) {
-    auto& b = s.br;
-    const auto& c = s.cfg;
-    ui.text(40, 60, "Globo ambiente com IA (LaMa)", 42, 0xFFFFFFFF);
-    char res[64], hz[24], area[24];
-    // a imagem enviada ao Pico acompanha a resolucao do modelo: 256->128, 384->256, 512->384, 768->512
-    const int sent = c.lamaSize <= 256 ? 128 : (c.lamaSize <= 384 ? 256 : (c.lamaSize <= 512 ? 384 : 512));
-    if (!c.outpaintOk) snprintf(res, sizeof(res), "nenhuma (rode build_lama.bat no PC)");
-    else if (c.lamaActive != c.lamaSize) snprintf(res, sizeof(res), "%d (envia %d)  ·  carregando...", c.lamaSize, sent);
-    else snprintf(res, sizeof(res), "IA %d  ·  envia %d x %d", c.lamaSize, sent, sent);
-    snprintf(hz, sizeof(hz), "%d por segundo", c.lamaHz);
-    snprintf(area, sizeof(area), "%d%%", c.lamaArea);
-    int idx = 0;
-    for (int i = 0; i < 4; ++i) if (kLamaSizes[i] == c.lamaSize) idx = i;
-    for (int i = 0; i < 4; ++i) {
-        float y = 130 + i * 110;
-        if (i == b.lamaSel) ui.rect(20, y - 16, W - 40, 96, 0x3D6DE0FF);
-        if (i == 0) {
-            ui.text(60, y + 40, "Preencher o globo com a IA", 36, 0xFFFFFFFF);
-            const bool on = c.outpaint != 0;
-            ui.rect(W - 160, y + 14, 90, 40, on ? 0x55C27AFF : 0x5A5F6BFF);
-            ui.rect(on ? W - 110 : W - 156, y + 18, 36, 32, 0xFFFFFFFF);
-            continue;
-        }
-        const char* names[4] = {"", "Resolução do modelo", "Frequência", "Área inventada em volta da imagem"};
-        const char* txt = i == 1 ? res : (i == 2 ? hz : area);
-        const float val = i == 1 ? idx / 3.f : (i == 2 ? (c.lamaHz - 2) / 13.f : c.lamaArea / 100.f);
-        const float def = i == 1 ? 2 / 3.f : (i == 2 ? 8 / 13.f : 0.6f);
-        ui.text(60, y + 30, names[i], 36, 0xFFFFFFFF);
-        const float pw = ui.textWidth(txt, 32);
-        ui.text(W - 60 - pw, y + 30, txt, 32, 0xFFFFFFFF);
-        const float x0 = 60, tw = W - 120;
-        ui.rect(x0, y + 56, tw, 8, 0xFFFFFF40);
-        if (i == 1) for (int k = 0; k < 4; ++k)  // marcas: resolucoes geradas no PC
-            ui.rect(x0 + tw * k / 3.f - 3, y + 50, 6, 20, (c.outpaintOk >> k & 1) ? 0xFFFFFFC0 : 0xFFFFFF30);
-        else ui.rect(x0 + tw * def - 2, y + 49, 4, 22, 0xFFFFFF80);
-        ui.rect(x0 + tw * val - 8, y + 46, 16, 28, 0xFFFFFFFF);
-    }
-    ui.text(60, 600, "Menor resolução / frequência = mais leve para a GPU. Mais área = a IA inventa mais em volta.", 30,
-            0xAEB4C0FF, W - 120);
-    ui.text(60, 645, "Só roda com o fundo em Globo ambiente (botão A).", 30, 0xAEB4C0FF, W - 120);
-    ui.rect(0, H - 70, W, 70, 0x23262EFF);
-    ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  A liga/desliga  ·  B volta", 28, 0xAEB4C0FF, W - 80);
-}
-
 static void renderS3d(App& s, Ui& ui, int W, int H) {
     auto& b = s.br;
-    if (b.lamaPage && s.cfgValid) { renderLama(s, ui, W, H); return; }
     ui.text(40, 60, "Ajustes 3D e stream", 42, 0xFFFFFFFF);
     if (!s.cfgValid) {
         ui.text(60, 180, "Aguardando os valores do servidor...", 36, 0xC8CCD6FF);
@@ -1566,7 +1488,6 @@ static void renderS3d(App& s, Ui& ui, int W, int H) {
         {"Bitrate automático", 1, (float)c.autoRate, 0, c.autoRate ? "Ligado" : "Desligado"},
         {c.autoRate ? "Bitrate máximo" : "Bitrate", 0, (c.mbps - 30) / 270.f, (150 - 30) / 270.f, cur},
         {"Player: vídeo original (sem recodificar)", 1, (float)c.passthrough, 0, c.passthrough ? "Ligado" : "Desligado"},
-        {"Globo ambiente com IA (LaMa)  ›", 3, (float)c.outpaint, 0, c.outpaint ? "Ligado" : "Desligado"},
         {"Restaurar 3D padrão (A)", 2, 0, 0, ""},
     };
     for (int i = 0; i < kS3dRows; ++i) {
@@ -2173,30 +2094,7 @@ static void screenHalfAngles(const App& s, float& ha, float& va, float* edgeDist
 }
 
 static void updateEquirect(App& s) {
-    // Globo com IA: avisa o servidor (1x por segundo ou ao mudar) e recebe a tela gerada
-    if (s.rx) {
-        const int arg = bgGlobe(s.set.bg) ? 1 + 2 * (int)lrintf(s.set.barCrop * 10000.f) : 0;
-        if (arg != s.globeCmdSent || nowS() - s.globeCmdT > 1.0) {
-            s.rx->sendCommand(proto::CMD_GLOBE, arg);
-            s.globeCmdSent = arg;
-            s.globeCmdT = nowS();
-        }
-        std::vector<uint8_t> rgb;
-        float r[4];
-        int side = 0;
-        if (s.rx->takeOutpaint(rgb, r, side)) {
-            glBindTexture(GL_TEXTURE_2D, s.opTex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, side, side, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
-            memcpy(s.opRect, r, sizeof(r));
-            s.opValid = true;
-            s.opTime = nowS();
-            s.eqDirty = true;
-        }
-    }
     if (!bgGlobe(s.set.bg) || !s.ambValid || !s.eqProg) return;
-    const bool useOp = s.opValid && nowS() - s.opTime < 2.0 && s.cfgValid && s.cfg.outpaint && s.cfg.outpaintOk;
-    if (useOp != s.eqUsedOp) { s.eqUsedOp = useOp; s.eqDirty = true; }
     float ha, va;
     screenHalfAngles(s, ha, va);
     const bool withCmp = s.set.bg == kBgGlobeCmp;
