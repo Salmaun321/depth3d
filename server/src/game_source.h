@@ -19,6 +19,7 @@ public:
     bool acquire(cudaStream_t s, cudaTextureObject_t& color, cudaTextureObject_t& depth);
     void release(cudaStream_t) {}
     const char* reason();
+    uint32_t frameCounter() const { return sh_ ? sh_->frame : 0; }
     int width() const { return w_; }
     int height() const { return h_; }
 

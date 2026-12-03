@@ -81,6 +81,7 @@ void UdpServer::recvLoop() {
                 }
             } else if (h.type == PKT_IDR_REQ) {
                 idrReq_ = true;
+                ++idrCount_;
             } else if (h.type == PKT_CMD) {
                 const int plen = std::min<int>(h.len, n - (int)sizeof(Header));
                 const char* pl = (const char*)buf.data() + sizeof(Header);

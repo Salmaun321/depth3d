@@ -22,6 +22,7 @@ public:
     void stop();
     bool hasClient() const { return hasClient_; }
     bool takeIdrRequest() { return idrReq_.exchange(false); }
+    int takeIdrCount() { return idrCount_.exchange(0); }  // pedidos de keyframe do Pico (perdas)
     void requestIdr() { idrReq_ = true; }
     // Envia um bloco de audio PCM s16 intercalado (thread-safe).
     void sendAudio(const int16_t* samples, int frames, int channels, int rate);
@@ -49,6 +50,7 @@ private:
     std::mutex clientMx_;
     std::atomic<bool> hasClient_{false}, idrReq_{false}, run_{false};
     std::atomic<unsigned long long> lastHelloMs_{0};
+    std::atomic<int> idrCount_{0};
 
     std::deque<Item> q_;
     std::mutex qMx_;

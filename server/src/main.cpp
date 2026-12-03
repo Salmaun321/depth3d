@@ -552,6 +552,8 @@ int main(int argc, char** argv) {
     GameSource game;
     const bool gameOk = capOk && game.init(cap.adapter());
     bool gameLive = false;
+    uint32_t lastGameFrame = 0;
+    clk::time_point lastGameSend = clk::now();
     clk::time_point lastGameMsg = clk::now() - std::chrono::seconds(10);
 
     // ---------------- player
@@ -818,8 +820,12 @@ int main(int argc, char** argv) {
                     fmtTime(vid->duration(), b);
                     snprintf(extra, sizeof(extra), " | %s / %s", a, b);
                 }
-                printf("%d fps | preparo %.1f ms | NVENC %.1f ms | %.0f Mbps%s%s\n", frames, procN ? procSum / procN : 0.0,
-                       encMs / frames, bytes * 8 / 1e6, pic.flow && pipe.flow.ok() ? " | flow" : "", extra);
+                const int idr = net.takeIdrCount();
+                char idrTxt[48] = "";
+                if (idr) snprintf(idrTxt, sizeof(idrTxt), " | PERDAS: %d pedido(s) de keyframe", idr);
+                printf("%d fps | preparo %.1f ms | NVENC %.1f ms | %.0f Mbps%s%s%s\n", frames, procN ? procSum / procN : 0.0,
+                       encMs / frames, bytes * 8 / 1e6, pic.flow && pipe.flow.ok() && !gameLive ? " | flow" : "",
+                       gameLive ? " | jogo" : "", extra, idrTxt);
             }
             procSum = 0; procN = 0;
             statT = clk::now();
@@ -827,8 +833,6 @@ int main(int argc, char** argv) {
 
         // =============================================================== AREA DE TRABALHO
         if (mode == Mode::Desktop) {
-            bool newFrame = false;
-            if (!cap.acquire(0, newFrame)) break;
             // ---- fonte "jogo": imagem + depth vindos do add-on do ReShade ----
             if (c.input == 1) {
                 const bool live = gameOk && game.available();
@@ -844,21 +848,29 @@ int main(int argc, char** argv) {
                     lastGameMsg = clk::now();
                 }
                 if (live) {
+                    // Sincronizado com o jogo: cada frame novo do jogo vira exatamente um frame do stream
+                    // (sem o relogio proprio, que repetia/pulava frames e dava travadas).
+                    const auto t0 = clk::now();
+                    while (game.frameCounter() == lastGameFrame && clk::now() - t0 < std::chrono::milliseconds(50))
+                        SwitchToThread();
+                    lastGameFrame = game.frameCounter();
+                    // jogo mais rapido que o --fps: nao passa do limite (o encoder foi configurado para --fps)
+                    if (clk::now() - lastGameSend < period * 9 / 10) continue;
+                    lastGameSend = clk::now();
                     cudaTextureObject_t ctex = 0, dtex = 0;
                     if (game.acquire(stream, ctex, dtex)) {
                         produce(ctex, 0, c.mode2d, c.fps, false, dtex);
                         cudaStreamSynchronize(stream);  // o add-on reaproveita o slot logo depois
                         game.release(stream);
                     }
-                    nextT += period;
-                    auto now = clk::now();
-                    if (nextT > now) std::this_thread::sleep_until(nextT);
-                    else nextT = now;
+                    nextT = clk::now();
                     continue;
                 }
             } else if (gameLive) {
                 gameLive = false;
             }
+            bool newFrame = false;
+            if (!cap.acquire(0, newFrame)) break;
             CU_CHECK(cudaGraphicsMapResources(1, &capRes, stream));
             cudaArray_t arr;
             CU_CHECK(cudaGraphicsSubResourceGetMappedArray(&arr, capRes, 0, 0));
