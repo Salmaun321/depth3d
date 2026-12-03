@@ -41,7 +41,7 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
     - **Configuração:** P4, CBR, VBV de ~2 frames, AQ espacial, sem intra refresh, DPB 6, `splitEncodeMode = TWO_FORCED`.
     - **Bitrate:** `setBitrate()` via `nvEncReconfigureEncoder`.
     - **Recuperação:** `invalidate()` invalida referências após perda.
-    - **Mapa de foco opcional:** `qpMapMode` delta, só quando `--focus`.
+    - **Sem mapa de QP:** o "mais bits no centro" foi removido.
   - `src/net_udp.*`: envio com ritmo (`--link`), FEC XOR a cada 10 pacotes, histórico de 12 frames para NACK, ping/pong, estatísticas do cliente, comandos, navegação de mídia, `sendChunks` (fatias), `StreamCfg` (`takeCfg`/`sendCfg`).
   - `src/video_source.*`: player FFmpeg 8.1 + NVDEC.
     - **Conteúdo:** legendas (PGS/texto/.srt externo), layouts SBS/OU/Half, `contentRect` (barras pela proporção).
@@ -77,7 +77,7 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 
 ## 5. Opções do servidor (linha de comando)
 
-`--monitor N`, `--res WxH`, `--fps N`, `--mbps N` (máximo; padrão do código 180, .bat usam 150), `--8bit`, `--engine arq`, `--disp px` (força 3D, padrão 60), `--conv 0..1` (0,35), `--smooth`, `--swap`, `--link Mbps` (ritmo de envio, 450), `--2d`, `--no-audio`, `--play arq`, `--layout auto|sbs|ou|…`, `--audio-delay ms`, `--loop`, `--media pasta` (repetível), `--preset 1..7` (4), `--ai-every N`, `--no-flow`, `--focus`/`--no-focus` (padrão desligado), `--fixed-rate`/`--no-auto-rate`, `--no-passthrough`, `--input 2d|sbs|ou|game`, `--depth-reversed`, `--depth-flip`, `--depth-curve`.
+`--monitor N`, `--res WxH`, `--fps N`, `--mbps N` (máximo; padrão do código 180, .bat usam 150), `--8bit`, `--engine arq`, `--disp px` (força 3D, padrão 60), `--conv 0..1` (0,35), `--smooth`, `--swap`, `--link Mbps` (ritmo de envio, 450), `--2d`, `--no-audio`, `--play arq`, `--layout auto|sbs|ou|…`, `--audio-delay ms`, `--loop`, `--media pasta` (repetível), `--preset 1..7` (4), `--ai-every N`, `--no-flow`, `--fixed-rate`/`--no-auto-rate`, `--no-passthrough`, `--input 2d|sbs|ou|game`, `--depth-reversed`, `--depth-flip`, `--depth-curve`.
 
 **Atalhos Ctrl+Alt:**
 - setas: força e convergência;
@@ -104,38 +104,39 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
   - SET_CFG 11 (payload `StreamCfg`);
   - GLOBE 12 (não usado mais).
 - **Flags de vídeo:** KEYFRAME 1, MONO 2, RECOVERY 4, RETRANS 8, H264 16, OU 32, FILE 64, HALF 128. Formato/tamanho são capturados por frame no `submit`.
-- **`StreamCfg`:** disp, conv, curve, swap, focus, autoRate, passthrough, mbps (máximo), curMbps. Os campos de LaMa existem mas não são usados.
+- **`StreamCfg`:** disp, conv, curve, swap, autoRate, passthrough, mbps (máximo), curMbps. Os campos `focus` e de LaMa existem mas não são usados.
 
 ## 7. App do Pico — controles e recursos
 
 - **Analógico direito:** cima/baixo = tamanho da tela; esquerda/direita = curvatura.
 - **Analógico esquerdo:** cima/baixo = distância; para os lados = ±10 s no player.
 - **Botões:**
-  - A: fundo (ciclo **preto → cinza 50% → globo ambiente → globo ambiente + contraste**);
+  - A: fundo (ciclo **preto → cinza 50% → extensão ambiente → ambiente + contraste**);
   - B: reseta a tela;
   - X: play/pausa;
   - Y: 2D/3D;
   - clique do analógico: menu/navegador.
 - **Menu:**
   - **mídia da rede** e **fonte da área de trabalho** (IA/SBS/OU/jogo);
-  - **Ajustes de imagem:** brilho, contraste, saturação, gama, anti-aliasing, nitidez (e upscaling), borda suave, luz de contraste, cor de contraste, barras pretas, restaurar;
-  - **Ajustes 3D e stream:** força 3D, convergência, curva de profundidade, inverter olhos, mais bits no centro, bitrate automático, bitrate máximo, vídeo original no player, restaurar 3D;
+  - **Ajustes de imagem:** brilho, contraste, saturação, gama, nitidez (e upscaling), borda suave, luz de contraste, cor de contraste, barras pretas, restaurar;
+  - **Ajustes 3D e stream:** força 3D, convergência, curva de profundidade, inverter olhos, bitrate automático, bitrate máximo, vídeo original no player, restaurar 3D;
   - **Legendas** (no player).
-- **Globo ambiente:** esfera centrada no usuário com raio passando pelas bordas da tela (mesma profundidade e paralaxe da borda). Usa a posição dos olhos, a miniatura 64x36 e os mesmos ajustes de cor da imagem. Textura equirretangular 1024x512 e 512x512 por olho.
+- **Extensão ambiente:** camada plana/cilíndrica atrás da tela com as bordas da imagem esticadas e desfocadas (a partir da miniatura 64x36). O globo ambiente foi removido.
 - **Luz de contraste:** clareia o entorno quanto mais escuro o ponto mais escuro da imagem, com a cor oposta à média.
-- **AA:** pré-filtro ao renderizar em tamanho menor que o stream (`aaTarget`, 16 leituras da textura externa).
+- **Sem anti-aliasing:** removido. A imagem é desenhada no tamanho do stream, com uma leitura por pixel.
 - **Nitidez:** CAS numa 2ª passada.
 - **Upscaling:** bicúbico, só com nitidez > 0 e stream abaixo de 5120x1440.
-- **Configurações salvas:** arquivo de texto com 15 campos (largura, distância, curva, fundo, brilho, contraste, saturação, AA, gama, HUD, boost, cmpColor, barCrop, nitidez, borda suave).
+- **Configurações salvas:** arquivo de texto com 15 campos (largura, distância, curva, fundo, brilho, contraste, saturação, AA (não usado), gama, HUD, boost, cmpColor, barCrop, nitidez, borda suave).
 
 ## 8. Decisões e lições (importante)
 
-- **Mapa de QP "mais bits no centro":** quebra a divisão do frame entre os 2 NVENC (21,7 ms/frame, ~47 fps em 7680x2160). Fica **desligado por padrão**, e `qpMapMode` só é ativado com `--focus`. Não forçar `maxCUSize`.
+- **Mapa de QP "mais bits no centro":** quebrava a divisão do frame entre os 2 NVENC (21,7 ms/frame, ~47 fps em 7680x2160). **Removido.** Não forçar `maxCUSize`.
 - **Intra refresh:** também impede o split encode. Não usar; a recuperação é por NACK + invalidação de referência.
 - **Pacotes grandes fora do vídeo** (ex.: blobs em fatias): espalhar no tempo, porque rajadas causam perda no vídeo.
 - **Decodificador do Pico:** está no limite em 7680x2160@60 a 150 Mbps. O cliente espera o decodificador ocupado em vez de pedir IDR.
 - **5120x1440 @ 90 fps:** ótimo para jogos (~32 ms de latência). 7680x2160 @ 60 fica para desktop e filmes.
 - **LaMa (outpaint do globo):** implementado e **removido a pedido** (pesado demais).
+- **Globo ambiente e anti-aliasing:** removidos a pedido (o globo voltou a ser a extensão ambiente plana).
 - **Lançador na bandeja do Windows** (+ `depth3d.ini`, reconexão automática no Pico, Wi-Fi reativado): **revertido a pedido**. As faixas coloridas começaram junto com essa leva, e a causa não foi confirmada.
 - **SSW, frame generation e VSR:** descartados pelo usuário.
 - **CI:**
@@ -145,16 +146,7 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 
 ## 9. Problemas em aberto
 
-- **Faixas coloridas na imagem principal com AA ligado** (linhas quase horizontais correndo para baixo e piscando cores).
-  - **Quando aparecem:** só quando o AA reduz a imagem abaixo do tamanho do stream (7680x2160: AA ≥ ~10%; 5120x1440: AA ≥ ~55%).
-  - **Quando não aparecem:** com a tela grande a ponto de não haver redução; e nunca no globo nem na captura de tela.
-  - **Tentativas que não resolveram (todas revertidas):**
-    - fence antes de devolver o AImage ao decodificador;
-    - espera da GPU antes de `xrReleaseSwapchainImage`;
-    - AA com 4–9 leituras;
-    - tamanhos alinhados a 64x16;
-    - cópia RGBA do frame antes das leituras múltiplas.
-  - **Próximo passo:** testar se a build atual (sem o lançador) ainda mostra as faixas. Se sim, comparar com uma build bem anterior para achar o commit que introduziu.
+- **Faixas coloridas com o AA:** apareciam só quando o anti-aliasing reduzia a imagem abaixo do tamanho do stream. Causa não confirmada; o AA foi removido.
 - **Ideias oferecidas e ainda não feitas:**
   - lançador só no PC, sem mexer no app;
   - display a 72 Hz com stream a 72 fps (24 fps de filme encaixa 3x);

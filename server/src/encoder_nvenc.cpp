@@ -14,8 +14,7 @@
     } while (0)
 
 bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool tenBit, int presetNum,
-                        const std::vector<CUdeviceptr>& inputs, size_t pitch, int eyes, bool focusMap) {
-    focusOk_ = focusMap;
+                        const std::vector<CUdeviceptr>& inputs, size_t pitch) {
     w_ = w; h_ = h; pitch_ = pitch; fps_ = fps; mbps_ = mbps;
     HMODULE lib = LoadLibraryA("nvEncodeAPI64.dll");  // vem com o driver NVIDIA
     if (!lib) { printf("nvEncodeAPI64.dll nao encontrada (driver NVIDIA).\n"); return false; }
@@ -55,9 +54,6 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
     cfg.rcParams.enableAQ = 1;                        // AQ espacial: menos blocos em areas lisas
     cfg.rcParams.aqStrength = 0;                      // automatico
     cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-    // Mapa "mais bits no centro" so quando pedido: com ele o NVENC deixava de dividir o frame entre os 2 chips
-    // (o tempo de codificacao dobrava e 7680x2160 caia para ~47 fps).
-    if (focusMap) cfg.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
 
     NV_ENC_CONFIG_HEVC& hc = cfg.encodeCodecConfig.hevcConfig;
     hc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -116,30 +112,9 @@ bool NvencEncoder::init(CUcontext ctx, int w, int h, int fps, int mbps, bool ten
         reg_.push_back(rr.registeredResource);
     }
 
-    buildFocusMap(eyes);
     printf("NVENC HEVC %s %dx%d @ %d fps, %d Mbps CBR, preset P%d, %d chip(s) NVENC%s\n", tenBit ? "Main10" : "Main", w, h,
            fps, mbps, presetNum, engines, engines > 1 ? " (frame dividido entre eles)" : "");
     return true;
-}
-
-// Mapa de QP por bloco de 32x32: o centro de cada olho fica como esta e a qualidade cai aos poucos
-// para as bordas (+QP = menos bits). Em CBR o total e o mesmo, entao o que sai da periferia vai para o centro.
-void NvencEncoder::buildFocusMap(int eyes) {
-    const int bw = (w_ + 31) / 32, bh = (h_ + 31) / 32;
-    focusMap_.assign((size_t)bw * bh, 0);
-    eyes = eyes < 1 ? 1 : eyes;
-    const float eyeW = (float)w_ / eyes;
-    for (int by = 0; by < bh; ++by)
-        for (int bx = 0; bx < bw; ++bx) {
-            const float px = (bx + 0.5f) * 32.f, py = (by + 0.5f) * 32.f;
-            const float ex = fmodf(px, eyeW);
-            const float dx = (ex - eyeW * 0.5f) / (eyeW * 0.5f);
-            const float dy = (py - h_ * 0.5f) / (h_ * 0.5f);
-            const float r = sqrtf(dx * dx + dy * dy);  // 0 no centro, 1 no meio da borda, ~1,41 nos cantos
-            float t = (r - 0.55f) / 0.75f;
-            t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
-            focusMap_[(size_t)by * bw + bx] = (int8_t)lrintf(t * t * 7.f);  // ate +7 QP nos cantos
-        }
 }
 
 // Muda o bitrate sem recriar o codificador (sem IDR).
@@ -180,18 +155,7 @@ bool NvencEncoder::encode(int buf, uint64_t frameId, bool forceIdr, std::vector<
     pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pp.inputTimeStamp = frameId;
     if (forceIdr) pp.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-    if (focus_ && focusOk_ && !focusMap_.empty()) {
-        pp.qpDeltaMap = focusMap_.data();
-        pp.qpDeltaMapSize = (uint32_t)focusMap_.size();
-    }
     NVENCSTATUS st = fn_.nvEncEncodePicture(enc_, &pp);
-    if (st != NV_ENC_SUCCESS && pp.qpDeltaMap) {  // driver nao aceitou o mapa: segue sem ele
-        printf("NVENC: mapa de foco nao suportado (%d); desligado.\n", st);
-        focusOk_ = false;
-        pp.qpDeltaMap = nullptr;
-        pp.qpDeltaMapSize = 0;
-        st = fn_.nvEncEncodePicture(enc_, &pp);
-    }
     if (st != NV_ENC_SUCCESS) {
         fn_.nvEncUnmapInputResource(enc_, mr.mappedResource);
         printf("nvEncEncodePicture erro %d\n", st);

@@ -63,7 +63,6 @@ struct Config {
     int depthReversed = -1;  // jogo: -1 automatico, 0 normal, 1 invertido
     bool depthFlip = false;  // jogo: depth de cabeca para baixo
     float depthCurve = 0.5f; // jogo: < 1 realca o cenario distante (o mais perto costuma ser a arma/maos)
-    bool focus = false;      // mais bits no centro de cada olho (mapa de QP do NVENC; custa a divisao entre os 2 chips)
     bool autoRate = true;    // bitrate automatico (ate --mbps) conforme o que o Pico aguenta
     bool passthrough = true; // player: manda o video original quando o Pico consegue decodificar
 };
@@ -96,8 +95,6 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--preset") c.preset = atoi(next());
         else if (a == "--ai-every") c.aiEvery = std::max(1, atoi(next()));
         else if (a == "--no-flow") c.flow = false;
-        else if (a == "--no-focus") c.focus = false;
-        else if (a == "--focus") c.focus = true;
         else if (a == "--no-auto-rate" || a == "--fixed-rate") c.autoRate = false;
         else if (a == "--no-passthrough") c.passthrough = false;
         else if (a == "--input") {
@@ -143,12 +140,11 @@ static Commands handleKeys(Config& c, UdpServer& net) {
         auto fin = [](float v, float lo, float hi, float def) { return std::isfinite(v) ? std::min(hi, std::max(lo, v)) : def; };
         const bool passOld = c.passthrough;
         const int mbpsOld = c.mbps;
-        const bool autoOld = c.autoRate, focusOld = c.focus;
+        const bool autoOld = c.autoRate;
         c.maxDisp = fin(sc.disp, 0.f, 200.f, c.maxDisp);
         c.conv = fin(sc.conv, 0.f, 1.f, c.conv);
         c.depthCurve = fin(sc.curve, 0.1f, 2.f, c.depthCurve);
         c.swapEyes = sc.swap != 0;
-        c.focus = sc.focus != 0;
         c.autoRate = sc.autoRate != 0;
         c.passthrough = sc.passthrough != 0;
         if (sc.mbps >= 20 && sc.mbps <= 500) c.mbps = sc.mbps;
@@ -157,7 +153,6 @@ static Commands handleKeys(Config& c, UdpServer& net) {
         changed = true;
         if (c.mbps != mbpsOld || c.autoRate != autoOld)
             printf("Bitrate: %s %d Mbps\n", c.autoRate ? "automatico, ate" : "fixo em", c.mbps);
-        if (c.focus != focusOld) printf("Mais bits no centro: %s\n", c.focus ? "ligado" : "desligado");
         if (cmd.passChanged) printf("Video original no player: %s\n", c.passthrough ? "ligado" : "desligado");
     }
     if (changed) {
@@ -386,7 +381,7 @@ struct EncoderHolder {
         enc.reset();
         enc = std::make_unique<NvencEncoder>();
         if (!enc->init(ctx, ew, eh, efps, mbps > 0 ? mbps : c.mbps, c.tenBit, c.preset,
-                       {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch, mono ? 1 : 2, c.focus))
+                       {(CUdeviceptr)p.out[0], (CUdeviceptr)p.out[1]}, p.pitch))
             return false;
         w = ew; h = eh; fps = efps;
         net.setStreamSize(ew, eh);
@@ -580,7 +575,6 @@ int main() {
                 j = encTh.q.front();
                 encTh.q.pop_front();
             }
-            if (enc.enc && enc.enc->focusEnabled() != c.focus) enc.reinit = true;  // liga/desliga o mapa: recria o NVENC
             if (!enc.ensure(cuCtx, c, pipe, net, j.mono ? W : OW, H, j.fps, j.mono, rate.cur.load())) {
                 std::lock_guard<std::mutex> lk(encTh.mx);
                 encTh.failed = true;
@@ -596,7 +590,6 @@ int main() {
             }
             const bool idr = net.takeIdrRequest() | forceIdr.exchange(false);
             if (rate.cur > 0 && rate.cur != enc.enc->bitrate()) enc.enc->setBitrate(rate.cur);
-            enc.enc->setFocus(c.focus);
             auto t0 = clk::now();
             bool key = false;
             if (!enc.enc->encode(j.buf, j.frameId, idr, au, key)) {
@@ -647,7 +640,7 @@ int main() {
         lastCfg = clk::now();
         proto::StreamCfg sc{};
         sc.disp = c.maxDisp; sc.conv = c.conv; sc.curve = c.depthCurve;
-        sc.swap = c.swapEyes; sc.focus = c.focus; sc.autoRate = c.autoRate; sc.passthrough = c.passthrough;
+        sc.swap = c.swapEyes; sc.autoRate = c.autoRate; sc.passthrough = c.passthrough;
         sc.mbps = (uint16_t)c.mbps;
         sc.curMbps = passActive ? 0 : (uint16_t)std::max(0, rate.cur.load());
         net.sendCfg(sc);

@@ -67,19 +67,14 @@ constexpr int kNumBg = sizeof(kBgColors) / sizeof(kBgColors[0]);
 constexpr int kBgAmbient = kNumBg;       // botao A: extensao ambiente das bordas
 constexpr int kBgContrast = kNumBg + 1;  // botao A: luz de contraste (compensa o preto do display)
 constexpr int kBgAmbCmp = kNumBg + 2;    // botao A: extensao ambiente + luz de contraste
-constexpr int kBgGlobe = kNumBg + 3;     // botao A: globo ambiente (a extensao envolve tudo em volta)
-constexpr int kBgGlobeCmp = kNumBg + 4;  // botao A: globo ambiente + luz de contraste
 constexpr int kNumBgStates = kNumBg + 5;
 static inline bool bgAmbient(int bg) { return bg == kBgAmbient || bg == kBgAmbCmp; }  // extensao plana/cilindrica
-static inline bool bgGlobe(int bg) { return bg == kBgGlobe || bg == kBgGlobeCmp; }
-static inline bool bgContrast(int bg) { return bg == kBgContrast || bg == kBgAmbCmp || bg == kBgGlobeCmp; }
-// Ciclo do botao A: preto -> cinza 50% -> globo ambiente -> globo ambiente + contraste
-static const int kBgCycle[] = {0, 1, kBgGlobe, kBgGlobeCmp};
+static inline bool bgContrast(int bg) { return bg == kBgContrast || bg == kBgAmbCmp; }
+// Ciclo do botao A: preto -> cinza 50% -> extensao ambiente -> ambiente + contraste
+static const int kBgCycle[] = {0, 1, kBgAmbient, kBgAmbCmp};
 constexpr int kBgCycleN = sizeof(kBgCycle) / sizeof(kBgCycle[0]);
 static inline bool bgAllowed(int bg) { for (int b : kBgCycle) if (b == bg) return true; return false; }
 constexpr float kMaxCurveRad = 2.0944f;  // 120 graus
-constexpr int kEqW = 1024, kEqH = 512;   // textura do globo ambiente (esfera inteira)
-constexpr int kGlobeEye = 512;           // resolucao por olho do globo (o conteudo e desfocado)
 
 constexpr int kW = proto::kMaxW, kH = proto::kMaxH;  // tamanho maximo do swapchain
 
@@ -148,23 +143,6 @@ struct App {
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1, locAmbCmp = -1, locAmbDesat = -1;
-    float cmpAmbShown[3] = {-1, -1, -1};
-    // Globo ambiente: textura equirretangular (esfera inteira) + swapchain de projecao renderizado por olho
-    GLuint eqProg = 0, globeProg = 0, eqTex = 0, eqFbo = 0;
-    GLint locEqAmb = -1, locEqRect = -1, locEqHalf = -1, locEqAspect = -1, locEqCmp = -1, locEqDesat = -1, locEqCrop = -1,
-          locEqAvg = -1, locEqSize = -1, locEqUseOp = -1, locEqOpRect = -1;
-    GLuint opTex = 0;
-    bool opValid = false;
-    float opRect[4] = {0.25f, 0.36f, 0.75f, 0.64f};
-    double opTime = 0, globeCmdT = 0;
-    int globeCmdSent = -1;
-    GLint locGlTan = -1, locGlRot = -1, locGlLin = -1;
-    XrSwapchain globeSc = XR_NULL_HANDLE;
-    std::vector<XrSwapchainImageOpenGLESKHR> globeImages;
-    GLuint globeFbo = 0;
-    bool eqDirty = true, eqValid = false, eqUsedOp = false;
-    float eqSig[8] = {};
-    float ambAvg[3] = {0, 0, 0};
     GLint locAmbCrop = -1;
     float ambCropShown = -1.f;
     std::vector<uint8_t> ambRgb;
@@ -315,7 +293,7 @@ static bool initGl(App& s) {
             return max(r, vec3(0.0));
         }
         vec3 fetchAA(vec2 uv, float eye) {
-            if (uK > 0.99 && uK <= 1.01) return texture(uTex, uv).rgb;
+            if (uK >= 0.99) return texture(uTex, uv).rgb;  // sem ampliacao: leitura direta
             // limita as amostras ao olho atual (nao mistura esquerdo/direito)
             vec2 lo, hi;
             if (uOu) {
@@ -327,16 +305,7 @@ static bool initGl(App& s) {
                 hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
             }
             if (uK < 0.99) return bicubic(uv, lo, hi);
-            vec3 acc = vec3(0.0);
-            float ws = 0.0;
-            for (int j = 0; j < 4; ++j)
-                for (int i = 0; i < 4; ++i) {
-                    vec2 o = (vec2(float(i), float(j)) - 1.5) * (uK * 0.25);
-                    float w = (2.0 - abs(float(i) - 1.5)) * (2.0 - abs(float(j) - 1.5));
-                    acc += texture(uTex, clamp(uv + o * uTexel, lo, hi)).rgb * w;
-                    ws += w;
-                }
-            return acc / ws;
+            return texture(uTex, uv).rgb;
         }
         in vec2 vUv;
         in vec2 vEye;
@@ -510,139 +479,6 @@ static bool initGl(App& s) {
     s.locAmbDesat = glGetUniformLocation(s.ambProg, "uDesat");
     s.locAmbCrop = glGetUniformLocation(s.ambProg, "uCrop");
 
-    // Globo ambiente, passo 1: esfera inteira numa textura equirretangular (coordenadas: x = direcao horizontal,
-    // y = vertical; a tela fica na frente). Mesma extensao das bordas, que vai virando a cor media da imagem
-    // conforme se afasta da tela, ate atras de voce.
-    const char* efs = R"(#version 320 es
-        precision highp float;
-        uniform sampler2D uAmb;
-        uniform vec4 uRect;     // conteudo dentro da tela (0..1)
-        uniform vec2 uHalf;     // meia abertura da tela (radianos): horizontal, vertical
-        uniform float uAspect;  // largura/altura da tela
-        uniform vec3 uCmp;
-        uniform float uDesat;
-        uniform float uCrop;
-        uniform vec3 uAvg;      // cor media da imagem
-        uniform vec2 uSize;
-        uniform sampler2D uOp;  // tela gerada pela IA (LaMa) em volta da imagem
-        uniform bool uUseOp;
-        uniform vec4 uOpRect;   // onde a imagem fica dentro dessa tela
-        out vec4 o;
-        void main() {
-            vec2 t = gl_FragCoord.xy / uSize;
-            float yaw = (t.x - 0.5) * 6.2831853;
-            float pitch = (t.y - 0.5) * 3.1415927;
-            vec2 p = vec2(0.5 + yaw / (2.0 * uHalf.x), 0.5 - pitch / (2.0 * uHalf.y));  // coordenadas da tela
-            vec2 q = (p - uRect.xy) / (uRect.zw - uRect.xy);
-            vec2 outside = max(max(-q, q - 1.0), 0.0) * (uRect.zw - uRect.xy);
-            float d = length(outside * vec2(uAspect, 1.0));
-            float r = min(0.03 + d * 0.35, 0.6);
-            vec3 c = vec3(0.0);
-            for (int j = -2; j <= 2; ++j)
-                for (int i = -2; i <= 2; ++i) {
-                    vec2 m = clamp(q + vec2(float(i), float(j)) * r * 0.5, 0.0, 1.0);
-                    m.y = uCrop + m.y * (1.0 - 2.0 * uCrop);
-                    c += texture(uAmb, m).rgb;
-                }
-            c /= 25.0;
-            float fadeK = 0.9;
-            if (uUseOp) {
-                // perto da imagem: o que a IA inventou (leve desfoque, que cresce com a distancia)
-                vec2 cu = uOpRect.xy + q * (uOpRect.zw - uOpRect.xy);
-                vec2 oc = max(max(-cu, cu - 1.0), 0.0);
-                float wOp = exp(-length(oc) * 10.0);  // some aos poucos fora da tela gerada
-                float rc = 0.004 + d * 0.05;
-                vec3 co = vec3(0.0);
-                for (int j = -1; j <= 1; ++j)
-                    for (int i = -1; i <= 1; ++i)
-                        co += texture(uOp, clamp(cu + vec2(float(i), float(j)) * rc, 0.0, 1.0)).rgb;
-                c = mix(c, co / 9.0, wOp);
-                fadeK = 0.5;
-            }
-            float fade = exp(-d * fadeK);
-            vec3 far = uAvg * 0.6;
-            c = mix(far, c, fade) * mix(0.7, 1.0, fade);  // longe da tela: cor media, um pouco mais escura
-            float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-            c = clamp(mix(c, vec3(y), uDesat) + uCmp, 0.0, 1.0);
-            o = vec4(c, 1.0);
-        })";
-    s.eqProg = glCreateProgram();
-    glAttachShader(s.eqProg, compile(GL_VERTEX_SHADER, vs));
-    glAttachShader(s.eqProg, compile(GL_FRAGMENT_SHADER, efs));
-    glLinkProgram(s.eqProg);
-    s.locEqRect = glGetUniformLocation(s.eqProg, "uRect");
-    s.locEqHalf = glGetUniformLocation(s.eqProg, "uHalf");
-    s.locEqAspect = glGetUniformLocation(s.eqProg, "uAspect");
-    s.locEqCmp = glGetUniformLocation(s.eqProg, "uCmp");
-    s.locEqDesat = glGetUniformLocation(s.eqProg, "uDesat");
-    s.locEqCrop = glGetUniformLocation(s.eqProg, "uCrop");
-    s.locEqAvg = glGetUniformLocation(s.eqProg, "uAvg");
-    s.locEqSize = glGetUniformLocation(s.eqProg, "uSize");
-    s.locEqUseOp = glGetUniformLocation(s.eqProg, "uUseOp");
-    s.locEqOpRect = glGetUniformLocation(s.eqProg, "uOpRect");
-    glUseProgram(s.eqProg);
-    glUniform1i(glGetUniformLocation(s.eqProg, "uAmb"), 0);
-    glUniform1i(glGetUniformLocation(s.eqProg, "uOp"), 1);
-    glGenTextures(1, &s.opTex);
-    glBindTexture(GL_TEXTURE_2D, s.opTex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    // Passo 2: cada olho ve a esfera pela direcao do olhar (so rotacao: fica "no infinito", como um ceu).
-    const char* gfs = R"(#version 320 es
-        precision highp float;
-        uniform sampler2D uEq;
-        uniform vec4 uTan;   // tangentes do campo de visao: esquerda, direita, baixo, cima
-        uniform mat3 uRot;   // orientacao do olho
-        uniform bool uLin;
-        uniform vec2 uOrigin, uExtent;  // retangulo do olho no swapchain (pixels)
-        uniform vec3 uEyePos;   // posicao do olho (metros, no mesmo espaco da tela)
-        uniform float uRadius;  // raio da esfera: passa pelas bordas da tela -> mesma profundidade da imagem ali
-        uniform vec3 uPic;      // brilho, contraste, saturacao (os mesmos ajustes da imagem)
-        uniform float uGamma;
-        out vec4 o;
-        vec3 srgbToLinear(vec3 c) {
-            return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
-        }
-        void main() {
-            vec2 p = (gl_FragCoord.xy - uOrigin) / uExtent;
-            vec3 dv = normalize(vec3(mix(uTan.x, uTan.y, p.x), mix(uTan.z, uTan.w, p.y), -1.0));
-            vec3 dir = normalize(uRot * dv);
-            // A esfera tem centro no usuario e passa pelas bordas da tela: na borda, o globo fica na mesma
-            // distancia (e com a mesma paralaxe entre os olhos) que a imagem, como uma continuacao dela,
-            // em vez de um ceu no infinito atras de uma tela flutuando.
-            float b = dot(uEyePos, dir);
-            float cc = dot(uEyePos, uEyePos) - uRadius * uRadius;
-            float t = -b + sqrt(max(b * b - cc, 0.0));
-            vec3 h = uEyePos + dir * t;
-            float yaw = atan(h.x, -h.z);
-            float pitch = asin(clamp(h.y / max(length(h), 1e-4), -1.0, 1.0));
-            vec2 uv = vec2(yaw / 6.2831853 + 0.5, 0.5 + pitch / 3.1415927);
-            vec3 c = texture(uEq, uv).rgb;
-            c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
-            c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
-            c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / uGamma));
-            o = vec4(uLin ? srgbToLinear(c) : c, 1.0);
-        })";
-    s.globeProg = glCreateProgram();
-    glAttachShader(s.globeProg, compile(GL_VERTEX_SHADER, vs));
-    glAttachShader(s.globeProg, compile(GL_FRAGMENT_SHADER, gfs));
-    glLinkProgram(s.globeProg);
-    s.locGlTan = glGetUniformLocation(s.globeProg, "uTan");
-    s.locGlRot = glGetUniformLocation(s.globeProg, "uRot");
-    s.locGlLin = glGetUniformLocation(s.globeProg, "uLin");
-    glGenTextures(1, &s.eqTex);
-    glBindTexture(GL_TEXTURE_2D, s.eqTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kEqW, kEqH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glGenFramebuffers(1, &s.eqFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, s.eqFbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.eqTex, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glGenTextures(1, &s.ambTex);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -772,17 +608,6 @@ static bool initXr(App& s) {
     s.bgImages.assign(nb, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
     xrEnumerateSwapchainImages(s.bgSwapchain, nb, &nb, (XrSwapchainImageBaseHeader*)s.bgImages.data());
     glGenFramebuffers(1, &s.bgFbo);
-    // Globo ambiente: projecao por olho
-    XrSwapchainCreateInfo gsc = swc;
-    gsc.width = kGlobeEye * 2;
-    gsc.height = kGlobeEye;
-    if (XR_SUCCEEDED(xrCreateSwapchain(s.session, &gsc, &s.globeSc))) {
-        uint32_t ng = 0;
-        xrEnumerateSwapchainImages(s.globeSc, 0, &ng, nullptr);
-        s.globeImages.assign(ng, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-        xrEnumerateSwapchainImages(s.globeSc, ng, &ng, (XrSwapchainImageBaseHeader*)s.globeImages.data());
-        glGenFramebuffers(1, &s.globeFbo);
-    }
 
     auto makeSc = [&](App::Sc& sc, int w, int h) {
         XrSwapchainCreateInfo ci2 = swc;
@@ -958,9 +783,6 @@ static void aaTarget(App& s, int& ow, int& oh) {
         // com bicubico (Catmull-Rom), mais nitido que o bilinear do compositor, e a nitidez atua no tamanho final.
         // Limitado a 1,5x para nao pesar na GPU do Pico.
         w = std::min(maxW, std::min(need, eyeW * 3 / 2));
-    } else if (s.set.aa >= 0.01f) {
-        const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
-        w = std::min(eyeW, std::max(640, (int)(need * factor)));
     }
     w &= ~1;
     ow = w;
@@ -1007,7 +829,7 @@ static void renderToSwapchain(App& s) {
     effRect(s, er);
     glUniform4f(s.locVidRect, er[0], er[1], er[2], er[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
-    glUniform1i(s.locVidAmb, ((bgAmbient(s.set.bg) || bgGlobe(s.set.bg)) && s.ambValid) ? 1 : 0);
+    glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
     glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
     glUniform1f(s.locVidGamma, s.set.gamma);
     glUniform1f(s.locVidK, std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh)));
@@ -1064,8 +886,8 @@ static void loadSettings(App& s) {
     if (n < 9) t.gamma = 1.f;
     t.aa = clampf(t.aa, 0.f, 1.f);
     t.gamma = clampf(t.gamma, 0.6f, 1.6f);
-    if (n >= 4 && t.bg == 10) t.bg = kBgGlobe;     // valores salvos pela versao anterior (7 cores fixas)
-    if (n >= 4 && t.bg == 11) t.bg = kBgGlobeCmp;
+    if (n >= 4 && (t.bg == 5 || t.bg == 10)) t.bg = kBgAmbient;  // globo (versoes anteriores) -> extensao ambiente
+    if (n >= 4 && (t.bg == 6 || t.bg == 11)) t.bg = kBgAmbCmp;
     if (n >= 4 && !bgAllowed(t.bg)) t.bg = 0;
     if (n >= 4) {
         if (n < 7) { t.bright = 0.f; t.contrast = 1.f; t.sat = 1.f; }
@@ -1430,7 +1252,7 @@ static void pollCfg(App& s) {
     if (s.br.open && s.br.s3d) s.br.dirty = true;
 }
 
-static constexpr int kS3dRows = 9;  // 8 ajustes + restaurar
+static constexpr int kS3dRows = 8;  // 7 ajustes + restaurar
 static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
     auto& b = s.br;
     if (bEdge) { b.s3d = false; b.dirty = true; return; }
@@ -1453,11 +1275,10 @@ static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         case 1: if (h) { c.conv = clampf(c.conv + h * 0.02f, 0.f, 1.f); changed = true; } break;
         case 2: if (h) { c.curve = clampf(c.curve + h * 0.05f, 0.1f, 2.f); changed = true; } break;
         case 3: if (flip) { c.swap = !c.swap; changed = true; } break;
-        case 4: if (flip) { c.focus = !c.focus; changed = true; } break;
-        case 5: if (flip) { c.autoRate = !c.autoRate; changed = true; } break;
-        case 6: if (h) { c.mbps = (uint16_t)std::min(300, std::max(30, (int)c.mbps + h * 10)); changed = true; } break;
-        case 7: if (flip) { c.passthrough = !c.passthrough; changed = true; } break;
-        case 8: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
+        case 4: if (flip) { c.autoRate = !c.autoRate; changed = true; } break;
+        case 5: if (h) { c.mbps = (uint16_t)std::min(300, std::max(30, (int)c.mbps + h * 10)); changed = true; } break;
+        case 6: if (flip) { c.passthrough = !c.passthrough; changed = true; } break;
+        case 7: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
     }
     if (changed) { sendCfg(s); b.dirty = true; }
 }
@@ -1484,7 +1305,6 @@ static void renderS3d(App& s, Ui& ui, int W, int H) {
         {"Convergência (plano da tela)", 0, c.conv, 0.35f, t1},
         {"Curva de profundidade (modo jogo)", 0, (c.curve - 0.1f) / 1.9f, 0.4f / 1.9f, t2},
         {"Inverter olhos", 1, (float)c.swap, 0, c.swap ? "Sim" : "Não"},
-        {"Mais bits no centro da imagem", 1, (float)c.focus, 0, c.focus ? "Ligado" : "Desligado"},
         {"Bitrate automático", 1, (float)c.autoRate, 0, c.autoRate ? "Ligado" : "Desligado"},
         {c.autoRate ? "Bitrate máximo" : "Bitrate", 0, (c.mbps - 30) / 270.f, (150 - 30) / 270.f, cur},
         {"Player: vídeo original (sem recodificar)", 1, (float)c.passthrough, 0, c.passthrough ? "Ligado" : "Desligado"},
@@ -1546,7 +1366,7 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         return m;
     };
     const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
-    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 10); b.dirty = true; }
+    if (v) { b.picSel = std::min(std::max(b.picSel + v, 0), 9); b.dirty = true; }
     const int hdir = rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0);
     const int h = rep(hdir, b.picRepeatDir, b.picRepeatT);
     bool changed = false;
@@ -1555,15 +1375,14 @@ static void picInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         else if (b.picSel == 1) s.set.contrast = clampf(s.set.contrast + h * 0.02f, 0.5f, 1.5f);
         else if (b.picSel == 2) s.set.sat = clampf(s.set.sat + h * 0.04f, 0.f, 2.f);
         else if (b.picSel == 3) s.set.gamma = clampf(s.set.gamma + h * 0.02f, 0.6f, 1.6f);
-        else if (b.picSel == 4) s.set.aa = clampf(s.set.aa + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 5) s.set.sharp = clampf(s.set.sharp + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 6) s.set.feather = clampf(s.set.feather + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 7) s.set.boost = clampf(s.set.boost + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 8) s.set.cmpColor = clampf(s.set.cmpColor + h * 0.05f, 0.f, 1.f);
-        else if (b.picSel == 9) s.set.barCrop = clampf(s.set.barCrop + h * 0.005f, 0.f, 0.25f);
-        changed = b.picSel <= 9;
+        else if (b.picSel == 4) s.set.sharp = clampf(s.set.sharp + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 5) s.set.feather = clampf(s.set.feather + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 6) s.set.boost = clampf(s.set.boost + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 7) s.set.cmpColor = clampf(s.set.cmpColor + h * 0.05f, 0.f, 1.f);
+        else if (b.picSel == 8) s.set.barCrop = clampf(s.set.barCrop + h * 0.005f, 0.f, 0.25f);
+        changed = b.picSel <= 8;
     }
-    if (aEdge && b.picSel == 10) {
+    if (aEdge && b.picSel == 9) {
         s.set.bright = 0.f; s.set.contrast = 1.f; s.set.sat = 1.f; s.set.gamma = 1.f; s.set.aa = 0.5f; s.set.boost = 0.5f; s.set.cmpColor = 0.5f; s.set.barCrop = 0.f;
         s.set.sharp = 0.25f;
         s.set.feather = 0.f;
@@ -1676,29 +1495,29 @@ static void renderBrowser(App& s) {
     if (b.pic) {
         ui.text(40, 60, "Ajustes de imagem", 42, 0xFFFFFFFF);
         const bool cmpOn = bgContrast(s.set.bg);
-        const char* names[10] = {"Brilho", "Contraste", "Saturação", "Gama", "Anti-aliasing", "Nitidez (e upscaling)",
+        const char* names[9] = {"Brilho", "Contraste", "Saturação", "Gama", "Nitidez (e upscaling)",
                                  "Borda suave (mistura com o fundo)",
                                  cmpOn ? "Luz de contraste" : "Luz de contraste (fundo: botão A)",
                                  cmpOn ? "Cor de contraste" : "Cor de contraste (fundo: botão A)",
                                  "Barras pretas (corte em cima/embaixo)"};
-        const float vals[10] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f, s.set.aa,
-                                s.set.sharp, s.set.feather, s.set.boost, s.set.cmpColor, s.set.barCrop / 0.25f};
-        const float defs[10] = {0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.25f, 0.f, 0.5f, 0.5f, 0.f};
-        for (int i = 0; i < 11; ++i) {
-            float y = 108 + i * 74;
-            if (i == b.picSel) ui.rect(20, y - 12, W - 40, 70, 0x3D6DE0FF);
-            if (i == 10) { ui.text(60, y + 34, "Restaurar padrão (A)", 32, 0xFFFFFFFF); continue; }
+        const float vals[9] = {s.set.bright + 0.5f, s.set.contrast - 0.5f, s.set.sat / 2.f, s.set.gamma - 0.6f,
+                               s.set.sharp, s.set.feather, s.set.boost, s.set.cmpColor, s.set.barCrop / 0.25f};
+        const float defs[9] = {0.5f, 0.5f, 0.5f, 0.4f, 0.25f, 0.f, 0.5f, 0.5f, 0.f};
+        for (int i = 0; i < 10; ++i) {
+            float y = 108 + i * 80;
+            if (i == b.picSel) ui.rect(20, y - 12, W - 40, 74, 0x3D6DE0FF);
+            if (i == 9) { ui.text(60, y + 34, "Restaurar padrão (A)", 32, 0xFFFFFFFF); continue; }
             y -= 10;
             ui.text(60, y + 34, names[i], 30, 0xFFFFFFFF);
             char val[24];
             if (i == 3) snprintf(val, sizeof(val), "%.2f", s.set.gamma);
-            else if (i == 9) {
+            else if (i == 8) {
                 if (s.set.barCrop < 0.001f) snprintf(val, sizeof(val), "Desligado");
                 else snprintf(val, sizeof(val), "%.1f%% cada lado", s.set.barCrop * 100.f);
-            } else if (i == 4 || i == 5 || i == 6) {
+            } else if (i == 4 || i == 5) {
                 if (vals[i] < 0.01f) snprintf(val, sizeof(val), "Desligado");
                 else snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
-            } else if (i == 7 || i == 8) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
+            } else if (i == 6 || i == 7) snprintf(val, sizeof(val), "%d%%", (int)lrintf(vals[i] * 100.f));
             else snprintf(val, sizeof(val), "%+d", (int)lrintf((vals[i] - defs[i]) * 200.f));
             const float pw = ui.textWidth(val, 34);
             ui.text(W - 60 - pw, y + 34, val, 32, 0xFFFFFFFF);
@@ -1879,7 +1698,6 @@ static void contrastTarget(App& s, const std::vector<uint8_t>& rgb) {
     const float dark = 1.f - t * t * (3.f - 2.f * t);
     s.cmpDark = dark;
     for (int i = 0; i < 3; ++i) s.cmpChroma[i] = avg[i] - yAvg;  // cor propria da imagem (sem o brilho)
-    for (int i = 0; i < 3; ++i) s.ambAvg[i] = avg[i];
 }
 
 // Cor final da luz de contraste com os sliders: Luz (brilho) e Cor (forca da cor oposta).
@@ -1915,7 +1733,6 @@ static void updateAmbient(App& s, float angle) {
         contrastTarget(s, rgb);
         s.ambValid = true;
         s.ambDirty = true;
-        s.eqDirty = true;
     }
     const float ex = angle > 0.01f ? std::min(3.f, 6.0f / angle) : 3.f;  // cilindro: no maximo ~340 graus
     if (ex != s.ambEx) { s.ambEx = ex; s.ambDirty = true; }
@@ -1923,7 +1740,6 @@ static void updateAmbient(App& s, float angle) {
         s.ambCropShown = s.set.barCrop;
         if (s.ambValid) contrastTarget(s, s.ambRgb);
         s.ambDirty = true;
-        s.eqDirty = true;
     }
     if (!bgAmbient(s.set.bg) || !s.ambValid) return;
     const bool withCmp = s.set.bg == kBgAmbCmp;
@@ -2013,8 +1829,7 @@ static void handleInput(App& s, float dt) {
         s.ambRendered = false;
         s.br.dirty = true;
         LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : s.set.bg == kBgContrast ? "luz de contraste"
-                         : s.set.bg == kBgAmbCmp ? "ambiente + contraste" : s.set.bg == kBgGlobe ? "globo ambiente"
-                         : s.set.bg == kBgGlobeCmp ? "globo ambiente + contraste" : "cor");
+                         : s.set.bg == kBgAmbCmp ? "ambiente + contraste" : "cor");
     }
     if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
@@ -2069,115 +1884,6 @@ static void renderBackground(App& s) {
     s.bgRendered = s.set.bg;
 }
 
-// ---------------------------------------------------------------- globo ambiente
-
-// Abertura angular da tela vista do usuario (meia largura e meia altura, radianos).
-static void screenHalfAngles(const App& s, float& ha, float& va, float* edgeDist = nullptr) {
-    const EyeGeo geo = eyeGeo(s);
-    const float height = s.set.width / geo.aspect();
-    va = atanf(height * 0.5f / s.set.distance);
-    float ex, ez;  // borda lateral da tela (meio da altura)
-    if (s.hasCylinder && s.set.curve > 0.01f) {
-        const float angle = s.set.curve * kMaxCurveRad, radius = s.set.width / angle;
-        ex = radius * sinf(angle * 0.5f);
-        ez = (radius - s.set.distance) - radius * cosf(angle * 0.5f);
-        ha = atan2f(ex, -ez);
-    } else {
-        ex = s.set.width * 0.5f;
-        ez = -s.set.distance;
-        ha = atanf(s.set.width * 0.5f / s.set.distance);
-    }
-    // distancia media das bordas (laterais e de cima/baixo) ao usuario: raio do globo
-    if (edgeDist) *edgeDist = 0.5f * (sqrtf(ex * ex + ez * ez) + sqrtf(s.set.distance * s.set.distance + height * height * 0.25f));
-    ha = std::max(ha, 0.05f);
-    va = std::max(va, 0.05f);
-}
-
-static void updateEquirect(App& s) {
-    if (!bgGlobe(s.set.bg) || !s.ambValid || !s.eqProg) return;
-    float ha, va;
-    screenHalfAngles(s, ha, va);
-    const bool withCmp = s.set.bg == kBgGlobeCmp;
-    float er[4];
-    effRect(s, er);
-    const float desat = withCmp ? std::min(1.f, 1.2f * s.set.cmpColor * s.set.cmpColor) : 0.f;
-    const float sig[8] = {ha, va, withCmp ? s.cmpCur[0] : 0.f, withCmp ? s.cmpCur[1] : 0.f, withCmp ? s.cmpCur[2] : 0.f,
-                          desat, er[1], eyeGeo(s).aspect()};
-    bool changed = !s.eqValid || s.eqDirty;
-    for (int i = 0; i < 8 && !changed; ++i) changed = fabsf(sig[i] - s.eqSig[i]) > 0.002f;
-    if (!changed) return;
-    memcpy(s.eqSig, sig, sizeof(sig));
-    s.eqDirty = false;
-    glBindFramebuffer(GL_FRAMEBUFFER, s.eqFbo);
-    glViewport(0, 0, kEqW, kEqH);
-    glDisable(GL_BLEND);
-    glUseProgram(s.eqProg);
-    glUniform4f(s.locEqRect, er[0], er[1], er[2], er[3]);
-    glUniform2f(s.locEqHalf, ha, va);
-    glUniform1f(s.locEqAspect, sig[7]);
-    glUniform3f(s.locEqCmp, sig[2], sig[3], sig[4]);
-    glUniform1f(s.locEqDesat, desat);
-    glUniform1f(s.locEqCrop, s.set.barCrop);
-    glUniform3f(s.locEqAvg, s.ambAvg[0], s.ambAvg[1], s.ambAvg[2]);
-    glUniform2f(s.locEqSize, (float)kEqW, (float)kEqH);
-    glUniform1i(s.locEqUseOp, s.eqUsedOp ? 1 : 0);
-    glUniform4f(s.locEqOpRect, s.opRect[0], s.opRect[1], s.opRect[2], s.opRect[3]);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, s.opTex);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, s.ambTex);
-    glBindVertexArray(s.vao);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    s.eqValid = true;
-}
-
-// Renderiza o globo para os dois olhos com as poses deste frame.
-static bool renderGlobe(App& s, const XrView views[2]) {
-    if (!s.globeSc || !s.eqValid) return false;
-    uint32_t idx = 0;
-    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    if (XR_FAILED(xrAcquireSwapchainImage(s.globeSc, &ai, &idx))) return false;
-    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = XR_INFINITE_DURATION;
-    xrWaitSwapchainImage(s.globeSc, &wi);
-    glBindFramebuffer(GL_FRAMEBUFFER, s.globeFbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.globeImages[idx].image, 0);
-    glDisable(GL_BLEND);
-    glUseProgram(s.globeProg);
-    glUniform1i(s.locGlLin, s.srgbSwapchain ? 1 : 0);
-    float ha, va, radius = 3.f;
-    screenHalfAngles(s, ha, va, &radius);
-    glUniform1f(glGetUniformLocation(s.globeProg, "uRadius"), radius);
-    glUniform3f(glGetUniformLocation(s.globeProg, "uPic"), s.set.bright, s.set.contrast, s.set.sat);
-    glUniform1f(glGetUniformLocation(s.globeProg, "uGamma"), s.set.gamma);
-    const GLint locEye = glGetUniformLocation(s.globeProg, "uEyePos");
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, s.eqTex);
-    glBindVertexArray(s.vao);
-    const GLint locO = glGetUniformLocation(s.globeProg, "uOrigin"), locE = glGetUniformLocation(s.globeProg, "uExtent");
-    for (int e = 0; e < 2; ++e) {
-        const XrQuaternionf q = views[e].pose.orientation;
-        const float x = q.x, y = q.y, z = q.z, w = q.w;
-        // matriz de rotacao (coluna a coluna) do quaternion
-        const float rot[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
-                              2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
-                              2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
-        glViewport(e * kGlobeEye, 0, kGlobeEye, kGlobeEye);
-        glUniformMatrix3fv(s.locGlRot, 1, GL_FALSE, rot);
-        glUniform4f(s.locGlTan, tanf(views[e].fov.angleLeft), tanf(views[e].fov.angleRight), tanf(views[e].fov.angleDown),
-                    tanf(views[e].fov.angleUp));
-        glUniform2f(locO, (float)(e * kGlobeEye), 0.f);
-        glUniform3f(locEye, views[e].pose.position.x, views[e].pose.position.y, views[e].pose.position.z);
-        glUniform2f(locE, (float)kGlobeEye, (float)kGlobeEye);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    xrReleaseSwapchainImage(s.globeSc, &ri);
-    return true;
-}
-
 static void renderFrame(App& s) {
     XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -2191,7 +1897,6 @@ static void renderFrame(App& s) {
     renderBackground(s);
     const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
     updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);
-    updateEquirect(s);
     int needW = 0, needH = 0;
     aaTarget(s, needW, needH);
     const bool sizeChanged = needW != s.outEyeW || needH != s.outH;
@@ -2223,15 +1928,13 @@ static void renderFrame(App& s) {
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
         uint32_t nv = 0;
         if (s.bgRendered >= 0 && XR_SUCCEEDED(xrLocateViews(s.session, &vli, &vs, 2, &nv, views)) && nv == 2) {
-            const bool globe = bgGlobe(s.set.bg) && s.hasContent && renderGlobe(s, views);
             for (int e = 0; e < 2; ++e) {
                 pviews[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 pviews[e].pose = views[e].pose;
                 pviews[e].fov = views[e].fov;
                 if (e == 0) s.tanSpan = tanf(views[0].fov.angleRight) - tanf(views[0].fov.angleLeft);
-                pviews[e].subImage.swapchain = globe ? s.globeSc : s.bgSwapchain;
-                pviews[e].subImage.imageRect = globe ? XrRect2Di{{e * kGlobeEye, 0}, {kGlobeEye, kGlobeEye}}
-                                                     : XrRect2Di{{e * 64, 0}, {64, 64}};
+                pviews[e].subImage.swapchain = s.bgSwapchain;
+                pviews[e].subImage.imageRect = {{e * 64, 0}, {64, 64}};
             }
             proj.space = s.space;
             proj.viewCount = 2;
@@ -2446,7 +2149,6 @@ void android_main(android_app* app) {
     if (s.curImage) AImage_delete(s.curImage);
     if (s.settingsDirty) saveSettings(s);
     if (s.bgSwapchain) xrDestroySwapchain(s.bgSwapchain);
-    if (s.globeSc) xrDestroySwapchain(s.globeSc);
     if (s.swapchain) xrDestroySwapchain(s.swapchain);
     if (s.space) xrDestroySpace(s.space);
     if (s.session) xrDestroySession(s.session);
