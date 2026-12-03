@@ -69,3 +69,21 @@ Logs: `adb logcat -s Depth3D`
 - O **cursor do mouse não aparece** (a Desktop Duplication entrega o cursor separado; dá para desenhá-lo depois).
 - A suavização temporal é por pixel, sem optical flow: em movimentos muito rápidos pode haver leve "arrasto" da profundidade. Aumente `--smooth` se notar.
 - O 10-bit precisa do Video Codec SDK 12.2+. Se não compilar, use `--8bit` e remova as linhas `inputBitDepth`/`outputBitDepth` em `encoder_nvenc.cpp`.
+
+## Versão 2 (branch `feature/v2-from-stable`)
+
+Base: a versão estável de 01/12 (servidor `bcf4564`, APK `2e22ea1`). Novidades:
+
+- **NVENC assíncrono:** 3 buffers de entrada em rodízio; o encoder roda em thread própria, e outra thread recolhe o bitstream. A GPU desenha o frame N+1 enquanto o NVENC codifica o N.
+- **Extensão ambiente:** um panorama de 128x64 é gerado na RTX a ~15 Hz, com as bordas esticadas e desfocadas, e enviado intercalado com o vídeo. O Pico só desenha a esfera (512x512 por olho).
+- **Ajustes de imagem na RTX:** brilho, contraste, saturação, gama e nitidez (CAS), feitos num passe só antes do NVENC. Com tudo no padrão, esse passe nem roda.
+- **Barras pretas:** automático, desligado ou corte manual. O PC detecta a área útil e o Pico recorta a tela, que fica com a proporção do filme.
+- **HDR → SDR automático:** HDR10 e HLG no player; no desktop com HDR do Windows, captura em FP16 + tone mapping na GPU.
+- **Legendas no player:** faixas do arquivo (texto ou PGS) e .srt/.ass com o mesmo nome. São desenhadas pelo PC na profundidade da tela.
+- **Barra de andamento:** aparece no início, ao pausar, ao avançar/voltar e sempre que o vídeo está pausado.
+- **Navegador de mídia no Pico:** pastas do `--media` (padrão: Vídeos do usuário). Aceita compartilhamentos de rede `\\servidor\pasta`.
+- **Área de trabalho ↔ vídeo:** clique do analógico esquerdo, ou pelo menu. O vídeo fica pausado na área de trabalho.
+- **NVIDIA Optical Flow (opcional):** suavização da profundidade compensada por movimento. Também permite rodar a IA a cada 2–4 frames (menu "Desempenho" ou `--flow --ai-every 2`).
+- **Wi-Fi em baixa latência no Pico:** liga/desliga no menu.
+
+Controles do Pico: **clique do analógico direito = menu**; clique do esquerdo = área de trabalho/vídeo; A = fundo (preto/cinza/ambiente); B = reseta a tela; X = play/pausa; Y = 2D/3D.
