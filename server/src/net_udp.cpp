@@ -32,14 +32,9 @@ bool UdpServer::start(uint16_t port, double linkMbps) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = INADDR_ANY;
-    // ao reiniciar (troca de resolucao) a instancia anterior pode ainda estar liberando a porta
-    int tries = 0;
-    while (bind(sock_, (sockaddr*)&addr, sizeof(addr)) != 0) {
-        if (++tries > 40) {
-            printf("bind na porta %d falhou. Libere no Firewall do Windows.\n", port);
-            return false;
-        }
-        Sleep(250);
+    if (bind(sock_, (sockaddr*)&addr, sizeof(addr)) != 0) {
+        printf("bind na porta %d falhou. Libere no Firewall do Windows.\n", port);
+        return false;
     }
     run_ = true;
     recvTh_ = std::thread(&UdpServer::recvLoop, this);
@@ -477,9 +472,4 @@ void UdpServer::sendCfg(const StreamCfg& c) {
     memcpy(pkt, &h, sizeof(h));
     memcpy(pkt + sizeof(h), &c, sizeof(c));
     sendto(sock_, (const char*)pkt, (int)sizeof(pkt), 0, (sockaddr*)&to, sizeof(to));
-}
-
-void UdpServer::requestOpen(const std::string& path) {
-    std::lock_guard<std::mutex> lk(openMx_);
-    openReq_ = path;
 }

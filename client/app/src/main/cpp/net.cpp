@@ -300,13 +300,6 @@ void Receiver::loop() {
         socklen_t fl = sizeof(from);
         int n = recvfrom(sock_, buf.data(), buf.size(), 0, (sockaddr*)&from, &fl);
         if (n >= (int)sizeof(Header)) onPacket(buf.data(), n, from);
-        if (haveServer_ && lastSrvRxUs_ && nowUs() - lastSrvRxUs_ > 3000000) {
-            // 3 s sem nada do servidor: volta a procurar por broadcast (o PC pode ter mudado de IP ou reiniciado)
-            haveServer_ = false;
-            lastSrvRxUs_ = 0;
-            resetStream("servidor sem resposta ha 3 s");
-            lastHello = 0;
-        }
         if (haveServer_) {
             const int64_t u = nowUs();
             if (u - lastPingUs_ > 500000) { lastPingUs_ = u; sendPing(); }
@@ -334,26 +327,10 @@ void Receiver::tryRecover(Pending& f, int g) {
     ++f.got;
 }
 
-// Servidor sumiu ou reiniciou (ex.: troca de resolucao no PC): esquece o stream antigo e procura de novo.
-void Receiver::resetStream(const char* why) {
-    LOG("Conexao: %s - reiniciando o stream", why);
-    pend_.clear();
-    anyDelivered_ = false;
-    haveTransit_ = false;
-    {
-        std::lock_guard<std::mutex> lk(qMx_);
-        q_.clear();
-    }
-    lastIdrMs_ = 0;
-    waitKey_ = true;  // o decodificador ainda tem as referencias do stream antigo: so recomeca num keyframe
-    reconnects_++;
-}
-
 void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     Header h;
     memcpy(&h, p, sizeof(h));
     if (h.magic != kMagic) return;
-    if (haveServer_ && from.sin_addr.s_addr == server_.sin_addr.s_addr) lastSrvRxUs_ = nowUs();
     if (h.type == PKT_AUDIO) {
         if (haveServer_ && h.dataCount > 0 && n >= (int)sizeof(Header) + h.len)
             audio_.push((const int16_t*)(p + sizeof(Header)), h.len / (2 * h.dataCount), h.dataCount, (int)h.frameBytes);
@@ -409,7 +386,6 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     if (!haveServer_) {
         server_ = from;
         haveServer_ = true;
-        lastSrvRxUs_ = nowUs();
         char ip[32];
         inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
         LOG("Servidor encontrado: %s", ip);
@@ -417,11 +393,6 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         requestIdr();
     }
     if (h.dataCount == 0 || h.len > kPayload || n < (int)sizeof(Header) + h.len) return;
-    // numeracao recomecou bem para tras: o servidor foi reiniciado
-    if (anyDelivered_ && !(h.flags & FLAG_RETRANS) && (int32_t)(h.frameId - lastDelivered_) < -600) {
-        resetStream("servidor reiniciado");
-        requestIdr();
-    }
     ++stRxPkts_;
     stRxBytes_ += n;
     if (h.flags & FLAG_RETRANS) ++stRetrans_;
@@ -489,13 +460,7 @@ void Receiver::service() {
     // primeiro frame: comeca pelo menor completo
     if (!anyDelivered_) {
         for (auto& kv : pend_)
-            if (kv.second.got == kv.second.dataCount && (!waitKey_ || kv.second.key)) {
-                lastDelivered_ = kv.first - 1;
-                anyDelivered_ = true;
-                waitKey_ = false;
-                break;
-            }
-        if (!anyDelivered_ && waitKey_ && pend_.size() > 120) pend_.erase(pend_.begin());  // nao acumula sem fim
+            if (kv.second.got == kv.second.dataCount) { lastDelivered_ = kv.first - 1; anyDelivered_ = true; break; }
         if (!anyDelivered_) return;
     }
     for (;;) {

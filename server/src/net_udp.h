@@ -41,7 +41,6 @@ public:
     void sendChunks(uint8_t type, uint32_t id, const std::string& data);
     // Arquivo pedido pelo Pico (caminho real, UTF-8). Vazio = nenhum.
     std::string takeOpenRequest();
-    void requestOpen(const std::string& path);  // abrir um video pelo PC (menu da bandeja)
 
     // Pastas de midia que o Pico pode navegar (caminhos UTF-8, podem ser \\servidor\pasta).
     void setMediaRoots(const std::vector<std::string>& roots) { roots_ = roots; }

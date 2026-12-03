@@ -33,7 +33,6 @@ public:
     void requestIdr();
     bool takeLoss() { return loss_.exchange(false); }
     bool mono() const { return mono_; }
-    int reconnects() const { return reconnects_; }  // aumenta a cada reconexao/reinicio do servidor
     uint8_t format() const { return fmt_; }  // FLAG_MONO | FLAG_H264 | FLAG_OU | FLAG_FILE | FLAG_HALF do stream atual
     // Ajustes 3D/stream atuais do servidor (false = ainda nao chegaram). seq muda a cada pacote.
     bool cfg(proto::StreamCfg& c, uint32_t& seq);
@@ -95,10 +94,6 @@ private:
     std::atomic<bool> run_{false};
     sockaddr_in server_{};
     std::atomic<bool> haveServer_{false};
-    int64_t lastSrvRxUs_ = 0;
-    bool waitKey_ = false;
-    std::atomic<int> reconnects_{0};
-    void resetStream(const char* why);
 
     std::map<uint32_t, Pending> pend_;
     uint32_t lastDelivered_ = 0;

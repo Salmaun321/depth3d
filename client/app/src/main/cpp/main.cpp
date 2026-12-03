@@ -140,9 +140,6 @@ struct App {
     bool lowLatencyWifi = false;
     double lastWifiPoll = 0, lastHud = 0;
     int wifiLink = 0, wifiRssi = 0, wifiFreq = 0;
-    bool wifiConnected = false, wifiSeen = false;
-    double wifiHeldCheck = 0;
-    int wifiReconnSeen = 0;
     // Legenda atual
     struct SubRect { float x, y, w, h; GLuint tex; };
     std::vector<SubRect> subRects;
@@ -174,9 +171,6 @@ struct App {
     GLint locVidUvMax = -1, locVidGamma = -1;
     GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1, locVidFeather = -1, locVidEyeAspect = -1;
     GLuint sharpProg = 0, midTex = 0, midFbo = 0;
-    GLuint copyProg = 0, copyTex = 0, copyFbo = 0;
-    int copyW = 0, copyH = 0, bufW = 0, bufH = 0;
-    GLint locCopySize = -1, locVidUse2 = -1;
     int midW = 0, midH = 0;
     GLint locShSharp = -1, locShEyeW = -1, locShMono = -1, locShLin = -1, locShSize = -1;
     float recW = 2160.f, tanSpan = 2.6f;  // pixels do display por unidade de tangente = recW / tanSpan
@@ -223,7 +217,6 @@ struct App {
     Decoder* dec = nullptr;
     int vidW = proto::kDefaultW, vidH = proto::kDefaultH;  // resolucao atual do stream
     AImage* curImage = nullptr;
-    GLsync curFence = nullptr;  // fim da ultima leitura da GPU no frame atual do decodificador
     EGLImageKHR curEglImage = EGL_NO_IMAGE_KHR;
 };
 static void effRect(const App& s, float r[4]);
@@ -281,9 +274,6 @@ static bool initGl(App& s) {
         #extension GL_OES_EGL_image_external_essl3 : require
         precision highp float;
         uniform samplerExternalOES uTex;
-        uniform sampler2D uTex2;  // copia RGBA do frame (usada quando ha varias leituras por pixel)
-        uniform bool uUse2;
-        vec4 tx(vec2 uv) { return uUse2 ? texture(uTex2, uv) : texture(uTex, uv); }
         uniform bool uLinearize;
         uniform vec4 uRect;   // area util (sem barras pretas) no olho
         uniform bool uMono;
@@ -313,19 +303,19 @@ static bool initGl(App& s) {
             vec2 p3 = clamp((t1 + 2.0) * uTexel, lo, hi);
             vec2 p12 = clamp((t1 + w2 / w12) * uTexel, lo, hi);
             vec3 r = vec3(0.0);
-            r += tx(vec2(p0.x, p0.y)).rgb * w0.x * w0.y;
-            r += tx(vec2(p12.x, p0.y)).rgb * w12.x * w0.y;
-            r += tx(vec2(p3.x, p0.y)).rgb * w3.x * w0.y;
-            r += tx(vec2(p0.x, p12.y)).rgb * w0.x * w12.y;
-            r += tx(vec2(p12.x, p12.y)).rgb * w12.x * w12.y;
-            r += tx(vec2(p3.x, p12.y)).rgb * w3.x * w12.y;
-            r += tx(vec2(p0.x, p3.y)).rgb * w0.x * w3.y;
-            r += tx(vec2(p12.x, p3.y)).rgb * w12.x * w3.y;
-            r += tx(vec2(p3.x, p3.y)).rgb * w3.x * w3.y;
+            r += texture(uTex, vec2(p0.x, p0.y)).rgb * w0.x * w0.y;
+            r += texture(uTex, vec2(p12.x, p0.y)).rgb * w12.x * w0.y;
+            r += texture(uTex, vec2(p3.x, p0.y)).rgb * w3.x * w0.y;
+            r += texture(uTex, vec2(p0.x, p12.y)).rgb * w0.x * w12.y;
+            r += texture(uTex, vec2(p12.x, p12.y)).rgb * w12.x * w12.y;
+            r += texture(uTex, vec2(p3.x, p12.y)).rgb * w3.x * w12.y;
+            r += texture(uTex, vec2(p0.x, p3.y)).rgb * w0.x * w3.y;
+            r += texture(uTex, vec2(p12.x, p3.y)).rgb * w12.x * w3.y;
+            r += texture(uTex, vec2(p3.x, p3.y)).rgb * w3.x * w3.y;
             return max(r, vec3(0.0));
         }
         vec3 fetchAA(vec2 uv, float eye) {
-            if (uK > 0.99 && uK <= 1.01) return tx(uv).rgb;
+            if (uK > 0.99 && uK <= 1.01) return texture(uTex, uv).rgb;
             // limita as amostras ao olho atual (nao mistura esquerdo/direito)
             vec2 lo, hi;
             if (uOu) {
@@ -337,17 +327,16 @@ static bool initGl(App& s) {
                 hi = vec2(uSbs ? (eye + 1.0) * 0.5 * uUvMax.x : uUvMax.x, uUvMax.y) - uTexel * 0.5;
             }
             if (uK < 0.99) return bicubic(uv, lo, hi);
-            // Pre-filtro em caixa com leituras bilineares (cada uma ja mistura 2x2 texels): 2x2 leituras ate
-            // reduzir 2x, 3x3 ate 3x. Antes eram 16 leituras por pixel, pesado demais para a GPU do Pico.
-            int n = uK <= 2.0 ? 2 : (uK <= 3.0 ? 3 : 4);
-            float stp = uK / float(n);
             vec3 acc = vec3(0.0);
-            for (int j = 0; j < n; ++j)
-                for (int i = 0; i < n; ++i) {
-                    vec2 o = (vec2(float(i), float(j)) - 0.5 * float(n - 1)) * stp;
-                    acc += tx(clamp(uv + o * uTexel, lo, hi)).rgb;
+            float ws = 0.0;
+            for (int j = 0; j < 4; ++j)
+                for (int i = 0; i < 4; ++i) {
+                    vec2 o = (vec2(float(i), float(j)) - 1.5) * (uK * 0.25);
+                    float w = (2.0 - abs(float(i) - 1.5)) * (2.0 - abs(float(j) - 1.5));
+                    acc += texture(uTex, clamp(uv + o * uTexel, lo, hi)).rgb * w;
+                    ws += w;
                 }
-            return acc / float(n * n);
+            return acc / ws;
         }
         in vec2 vUv;
         in vec2 vEye;
@@ -396,8 +385,8 @@ static bool initGl(App& s) {
                     for (int k = 0; k < 8; ++k) {
                         float a = float(k) * 0.785398 + 0.39;
                         vec2 d = vec2(cos(a), sin(a)) * span * rad;
-                        acc += tx(clamp(uv + d, lo, hi)).rgb;
-                        acc += tx(clamp(uv + d * 0.45, lo, hi)).rgb;
+                        acc += texture(uTex, clamp(uv + d, lo, hi)).rgb;
+                        acc += texture(uTex, clamp(uv + d * 0.45, lo, hi)).rgb;
                         ws += 2.0;
                     }
                     c = acc / ws;
@@ -416,28 +405,6 @@ static bool initGl(App& s) {
     s.locLinearize = glGetUniformLocation(s.program, "uLinearize");
     s.locFlip = glGetUniformLocation(s.program, "uFlip");
     s.locScale = glGetUniformLocation(s.program, "uScale");
-    s.locVidUse2 = glGetUniformLocation(s.program, "uUse2");
-    glUseProgram(s.program);
-    glUniform1i(glGetUniformLocation(s.program, "uTex"), 0);
-    glUniform1i(glGetUniformLocation(s.program, "uTex2"), 1);
-    // Copia do frame decodificado para uma textura comum (1 leitura por pixel). O anti-aliasing faz varias
-    // leituras por pixel; feitas direto na textura externa do decodificador, apareciam faixas coloridas
-    // correndo pela imagem no Pico. Na copia, as leituras multiplas sao seguras.
-    {
-        const char* cfs = R"(#version 320 es
-            #extension GL_OES_EGL_image_external_essl3 : require
-            precision highp float;
-            uniform samplerExternalOES uTex;
-            uniform vec2 uSize;
-            out vec4 o;
-            void main() { o = texture(uTex, gl_FragCoord.xy / uSize); }
-        )";
-        s.copyProg = glCreateProgram();
-        glAttachShader(s.copyProg, compile(GL_VERTEX_SHADER, vs));
-        glAttachShader(s.copyProg, compile(GL_FRAGMENT_SHADER, cfs));
-        glLinkProgram(s.copyProg);
-        s.locCopySize = glGetUniformLocation(s.copyProg, "uSize");
-    }
     s.locVidRect = glGetUniformLocation(s.program, "uRect");
     s.locVidMono = glGetUniformLocation(s.program, "uMono");
     s.locVidAmb = glGetUniformLocation(s.program, "uAmbient");
@@ -931,8 +898,6 @@ static bool updateVideoTexture(App& s) {
     AImage_getHardwareBuffer(img, &hb);
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(hb, &desc);
-    s.bufW = (int)desc.width;
-    s.bufH = (int)desc.height;
     const int vw = s.dec->width(), vh = s.dec->height();
     AImageCropRect crop{0, 0, vw, vh};
     AImage_getCropRect(img, &crop);
@@ -952,13 +917,6 @@ static bool updateVideoTexture(App& s) {
     if (ei == EGL_NO_IMAGE_KHR) { AImage_delete(img); return false; }
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     pImageTargetTexture(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)ei);
-    // Antes de devolver o frame anterior ao decodificador, espera a GPU terminar de le-lo: devolvido cedo,
-    // o decodificador escrevia o proximo frame no mesmo buffer durante a leitura -> faixas coloridas correndo.
-    if (s.curFence) {
-        glClientWaitSync(s.curFence, GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ull);
-        glDeleteSync(s.curFence);
-        s.curFence = nullptr;
-    }
     if (s.curEglImage != EGL_NO_IMAGE_KHR) pDestroyImage(s.display, s.curEglImage);
     if (s.curImage) AImage_delete(s.curImage);
     s.curImage = img;
@@ -1004,14 +962,9 @@ static void aaTarget(App& s, int& ow, int& oh) {
         const float factor = 2.2f - 1.2f * s.set.aa;  // 0,01 -> ~2,2x a densidade do display (leve) ... 1 -> 1,0x (maximo)
         w = std::min(eyeW, std::max(640, (int)(need * factor)));
     }
-    // Tamanhos reduzidos alinhados a blocos de 64x16: com larguras quebradas (ex.: 3836) o compositor do Pico
-    // mostrava faixas coloridas correndo pela imagem (so acontecia com o anti-aliasing reduzindo a imagem).
-    if (w < eyeW) w = std::max(640, w / 64 * 64);
-    else w &= ~1;
+    w &= ~1;
     ow = w;
-    oh = std::min(kH, std::max(2, (int)lrintf((float)w / g.aspect())));
-    oh = (w < eyeW) ? std::max(16, (oh + 8) / 16 * 16) : (oh & ~1);
-    oh = std::min(oh, kH);
+    oh = std::min(kH, std::max(2, (int)lrintf((float)w / g.aspect()))) & ~1;
 }
 
 static void renderToSwapchain(App& s) {
@@ -1042,33 +995,6 @@ static void renderToSwapchain(App& s) {
         glBindFramebuffer(GL_FRAMEBUFFER, s.midFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.midTex, 0);
     }
-    // Varias leituras por pixel (anti-aliasing / ampliacao): primeiro copia o frame para uma textura comum
-    const float kNow = std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh));
-    const bool useCopy = (kNow > 1.01f || kNow < 0.99f) && s.copyProg && s.bufW > 0 && s.bufH > 0;
-    if (useCopy) {
-        if (s.bufW != s.copyW || s.bufH != s.copyH) {
-            if (!s.copyTex) { glGenTextures(1, &s.copyTex); glGenFramebuffers(1, &s.copyFbo); }
-            glBindTexture(GL_TEXTURE_2D, s.copyTex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, s.bufW, s.bufH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glBindFramebuffer(GL_FRAMEBUFFER, s.copyFbo);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.copyTex, 0);
-            s.copyW = s.bufW;
-            s.copyH = s.bufH;
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, s.copyFbo);
-        glViewport(0, 0, s.copyW, s.copyH);
-        glDisable(GL_BLEND);
-        glUseProgram(s.copyProg);
-        glUniform2f(s.locCopySize, (float)s.copyW, (float)s.copyH);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
-        glBindVertexArray(s.vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
     glBindFramebuffer(GL_FRAMEBUFFER, sharpOn ? s.midFbo : s.fbos[idx]);
     glViewport(0, 0, fullW, oh);  // usa so o canto do swapchain do tamanho necessario
     glDisable(GL_BLEND);
@@ -1091,9 +1017,6 @@ static void renderToSwapchain(App& s) {
     glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
     glUniform1i(s.locVidEyeClamp, monoNow ? 0 : 1);
     glUniform2f(s.locVidUvMax, s.scaleU, s.scaleV);
-    glUniform1i(s.locVidUse2, useCopy ? 1 : 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, useCopy ? s.copyTex : 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     glBindVertexArray(s.vao);
@@ -1113,18 +1036,8 @@ static void renderToSwapchain(App& s) {
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    // So entrega a imagem ao compositor depois que a GPU terminou de desenha-la: entregue antes, o compositor
-    // podia mostrar a imagem pela metade (faixas horizontais correndo para baixo com o anti-aliasing ligado).
-    {
-        GLsync done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        glClientWaitSync(done, GL_SYNC_FLUSH_COMMANDS_BIT, 40000000ull);
-        glDeleteSync(done);
-    }
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(s.swapchain, &ri);
-    if (s.curFence) glDeleteSync(s.curFence);
-    s.curFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    glFlush();
     s.hasContent = true;
 }
 
@@ -1232,37 +1145,9 @@ static void wifiInit(App& s) {
     LOG("Wi-Fi: modo %s", s.wifiLock ? (s.lowLatencyWifi ? "baixa latencia" : "alto desempenho") : "normal");
 }
 
-// Reaplica o modo de baixa latencia (o Android pode descartar o efeito depois de uma queda/reconexao do Wi-Fi).
-static void wifiReacquire(App& s, const char* why) {
-    if (!s.wifiLock) return;
-    JNIEnv* env = s.env;
-    jclass lc = env->GetObjectClass(s.wifiLock);
-    jmethodID held = env->GetMethodID(lc, "isHeld", "()Z");
-    jmethodID rel = env->GetMethodID(lc, "release", "()V");
-    jmethodID acq = env->GetMethodID(lc, "acquire", "()V");
-    if (!jniOk(env) || !held || !rel || !acq) return;
-    if (env->CallBooleanMethod(s.wifiLock, held)) env->CallVoidMethod(s.wifiLock, rel);
-    jniOk(env);
-    env->CallVoidMethod(s.wifiLock, acq);
-    jniOk(env);
-    LOG("Wi-Fi: modo %s reativado (%s)", s.lowLatencyWifi ? "baixa latencia" : "alto desempenho", why);
-}
-
 static void wifiPoll(App& s) {
     if (!s.wifiMgr) return;
     JNIEnv* env = s.env;
-    // lock solto (app pausado, sistema): pega de novo (sem soltar/pegar quando ja esta ativo)
-    if (s.wifiLock && nowS() - s.wifiHeldCheck > 10.0) {
-        s.wifiHeldCheck = nowS();
-        jclass lc = env->GetObjectClass(s.wifiLock);
-        jmethodID held = env->GetMethodID(lc, "isHeld", "()Z");
-        if (jniOk(env) && held && !env->CallBooleanMethod(s.wifiLock, held)) wifiReacquire(s, "lock tinha sido solto");
-        jniOk(env);
-    }
-    if (s.rx && s.rx->reconnects() != s.wifiReconnSeen) {
-        s.wifiReconnSeen = s.rx->reconnects();
-        wifiReacquire(s, "reconexao com o PC");
-    }
     jclass wmCls = env->GetObjectClass(s.wifiMgr);
     jmethodID gci = env->GetMethodID(wmCls, "getConnectionInfo", "()Landroid/net/wifi/WifiInfo;");
     jobject info = jniOk(env) && gci ? env->CallObjectMethod(s.wifiMgr, gci) : nullptr;
@@ -1276,10 +1161,6 @@ static void wifiPoll(App& s) {
     s.wifiLink = geti("getLinkSpeed");
     s.wifiRssi = geti("getRssi");
     s.wifiFreq = geti("getFrequency");
-    const bool connected = geti("getNetworkId") != -1 && s.wifiLink > 0;
-    if (connected && !s.wifiConnected && s.wifiSeen) wifiReacquire(s, "Wi-Fi reconectado");
-    s.wifiConnected = connected;
-    s.wifiSeen = true;
     env->DeleteLocalRef(info);
     if (s.rx) s.rx->setWifi(s.wifiLink, s.wifiRssi, s.wifiFreq);
 }
@@ -2420,7 +2301,7 @@ static void renderFrame(App& s) {
     s.picDirty = false;
     updateBar(s);
     pollSubtitle(s);
-    if (nowS() - s.lastWifiPoll > 1.0) { s.lastWifiPoll = nowS(); wifiPoll(s); }
+    if (nowS() - s.lastWifiPoll > 2.0) { s.lastWifiPoll = nowS(); wifiPoll(s); }
     renderHud(s);
     if (!s.lastPlayer && s.subVisible) { freeSubRects(s); s.subLines.clear(); s.subDirty = true; }
     renderSubtitle(s);
