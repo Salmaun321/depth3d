@@ -78,8 +78,23 @@ enum : uint16_t {
     CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
     CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
     CMD_SET_CFG    = 11, // payload = StreamCfg (ajustes 3D e de stream feitos no Pico)
-    CMD_GLOBE      = 12, // o Pico esta com o globo ambiente: argumento = 0 (nao) ou 1 + 2 * (corte de barras * 10000)
+    CMD_GLOBE      = 12, // (nao usado mais)
+    CMD_PIC        = 13, // payload = PicCfg: ajustes de imagem aplicados no PC antes do NVENC
 };
+
+// Ajustes de imagem do Pico, aplicados pela GPU do PC na imagem final (o Pico so exibe).
+#pragma pack(push, 1)
+struct PicCfg {
+    float bright;    // -0.5 .. 0.5
+    float contrast;  // 0.5 .. 1.5
+    float sat;       // 0 .. 2
+    float gamma;     // 0.6 .. 1.6
+    float sharp;     // nitidez 0 .. 1
+    float feather;   // borda suave: largura em alturas do olho (0 = desligada)
+    float crop;      // barras pretas cortadas em cima/embaixo (fracao da altura da area util)
+    uint32_t reserved;
+};
+#pragma pack(pop)
 constexpr int kOpMaxSize = 512;  // maior tela do outpaint enviada ao Pico (segue a resolucao do LaMa: 128..512)
 
 // Ajustes 3D / stream controlaveis pelo Pico (o servidor e a referencia e reenvia os valores atuais).

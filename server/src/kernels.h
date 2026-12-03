@@ -69,3 +69,11 @@ void launchWarpFlow(const float* src, float* dst, int w, int h, const short2* fl
                     cudaStream_t s);
 // Junta a profundidade nova com o historico (no lugar): corta para a nova onde mudou muito.
 void launchMerge(const float* fresh, float* hist, int n, float alpha, float cut, bool reset, cudaStream_t s);
+
+// Ajustes de imagem do Pico aplicados no PC (src = copia do frame, dst = buffer do NVENC).
+struct PostParams {
+    float bright, contrast, sat, gamma, sharp, feather;  // feather em alturas do olho
+    float rect[4];  // area util no olho (com o corte de barras)
+};
+void launchPost(const uint8_t* src, uint8_t* dst, size_t pitch, int ow, int h, int eyeW, const PostParams& pp,
+                cudaStream_t s);

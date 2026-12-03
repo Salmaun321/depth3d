@@ -221,6 +221,7 @@ struct Pipeline {
     float* depthHi = nullptr;
     unsigned long long* zbuf = nullptr;
     uint8_t* out[2] = {};
+    uint8_t* post = nullptr;  // copia do frame para os ajustes de imagem
     size_t pitch = 0;
     unsigned int* mmDev = nullptr;
     float* emaDev = nullptr;
@@ -246,6 +247,8 @@ struct Pipeline {
         ok &= cudaMalloc(&zbuf, (size_t)OW * H * sizeof(unsigned long long)) == cudaSuccess;
         ok &= cudaMallocPitch(&out[0], &pitch, (size_t)OW * 4, H) == cudaSuccess;
         ok &= cudaMallocPitch(&out[1], &p2, (size_t)OW * 4, H) == cudaSuccess;
+        size_t p3 = 0;
+        ok &= cudaMallocPitch(&post, &p3, (size_t)OW * 4, H) == cudaSuccess;  // copia para os ajustes de imagem
         ok &= cudaMalloc(&mmDev, 2 * sizeof(unsigned int)) == cudaSuccess;
         ok &= cudaMalloc(&emaDev, 2 * sizeof(float)) == cudaSuccess;
         cudaMemset(emaDev, 0, 2 * sizeof(float));
@@ -622,12 +625,39 @@ int main() {
         uint16_t rr[4];
         for (int i = 0; i < 4; ++i) rr[i] = (uint16_t)lrintf(std::min(std::max(r[i], 0.f), 1.f) * 65535.f);
         net.sendAmbient(ambHost, rr);
+        for (int i = 0; i < 4; ++i) postRect[i] = r[i];
     };
     auto sendAmbient = [&](cudaTextureObject_t tex, const float r[4]) { sendAmbientEx(tex, r, r); };
+    float postRect[4] = {0, 0, 1, 1};  // area util no olho (atualizada junto com o ambiente)
 
     // Entrega o buffer preparado ao NVENC (em outra thread) e segue.
     auto encodeAndSend = [&](int buf, bool mono, int fps, double procMs, uint16_t capMs) -> bool {
         if (encTh.failed) return false;
+        // Ajustes de imagem do Pico (brilho, contraste, saturacao, gama, nitidez, borda suave) aplicados aqui:
+        // o Pico so exibe o frame, sem trabalho extra na GPU dele.
+        proto::PicCfg pc;
+        if (net.pic(pc)) {
+            auto fin = [](float v, float lo, float hi, float def) { return std::isfinite(v) ? std::min(hi, std::max(lo, v)) : def; };
+            PostParams pp{};
+            pp.bright = fin(pc.bright, -0.5f, 0.5f, 0.f);
+            pp.contrast = fin(pc.contrast, 0.5f, 1.5f, 1.f);
+            pp.sat = fin(pc.sat, 0.f, 2.f, 1.f);
+            pp.gamma = fin(pc.gamma, 0.6f, 1.6f, 1.f);
+            pp.sharp = fin(pc.sharp, 0.f, 1.f, 0.f);
+            pp.feather = fin(pc.feather, 0.f, 0.2f, 0.f);
+            const float crop = fin(pc.crop, 0.f, 0.25f, 0.f);
+            const float rh = postRect[3] - postRect[1];
+            pp.rect[0] = postRect[0]; pp.rect[2] = postRect[2];
+            pp.rect[1] = postRect[1] + rh * crop; pp.rect[3] = postRect[3] - rh * crop;
+            const bool neutral = fabsf(pp.bright) < 1e-3f && fabsf(pp.contrast - 1.f) < 1e-3f && fabsf(pp.sat - 1.f) < 1e-3f &&
+                                 fabsf(pp.gamma - 1.f) < 1e-3f && pp.sharp < 0.01f && pp.feather < 1e-4f;
+            if (!neutral && pipe.post) {
+                const int ow = mono ? W : OW;
+                cudaMemcpy2DAsync(pipe.post, pipe.pitch, pipe.out[buf], pipe.pitch, (size_t)ow * 4, H, cudaMemcpyDeviceToDevice, stream);
+                launchPost(pipe.post, pipe.out[buf], pipe.pitch, ow, H, W, pp, stream);
+                cudaStreamSynchronize(stream);
+            }
+        }
         stats.addProc(procMs);
         encTh.submit({buf, mono, fps, frameId++, capMs});
         return true;

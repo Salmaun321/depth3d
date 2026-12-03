@@ -120,6 +120,11 @@ void UdpServer::recvLoop() {
                 else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
                 else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;
                 else if (h.idx == CMD_GLOBE) cmdGlobe = (int32_t)h.frameId;
+                else if (h.idx == CMD_PIC && payload.size() >= sizeof(PicCfg)) {
+                    std::lock_guard<std::mutex> lk(cfgMx_);
+                    memcpy(&pic_, payload.data(), sizeof(PicCfg));
+                    picValid_ = true;
+                }
                 else if (h.idx == CMD_SET_CFG && payload.size() >= sizeof(StreamCfg)) {
                     std::lock_guard<std::mutex> lk(cfgMx_);
                     memcpy(&cfgIn_, payload.data(), sizeof(StreamCfg));
@@ -472,4 +477,11 @@ void UdpServer::sendCfg(const StreamCfg& c) {
     memcpy(pkt, &h, sizeof(h));
     memcpy(pkt + sizeof(h), &c, sizeof(c));
     sendto(sock_, (const char*)pkt, (int)sizeof(pkt), 0, (sockaddr*)&to, sizeof(to));
+}
+
+bool UdpServer::pic(PicCfg& p) {
+    std::lock_guard<std::mutex> lk(cfgMx_);
+    if (!picValid_) return false;
+    p = pic_;
+    return true;
 }

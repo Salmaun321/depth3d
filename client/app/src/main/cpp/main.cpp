@@ -148,7 +148,9 @@ struct App {
     float ambCropShown = -1.f;
     std::vector<uint8_t> ambRgb;
     GLint locVidUvMax = -1, locVidGamma = -1;
-    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1, locVidFeather = -1, locVidEyeAspect = -1, locVidSharp1 = -1;
+    GLint locVidPic = -1, locVidK = -1, locVidTexel = -1, locVidEyeClamp = -1, locVidOu = -1, locVidFeather = -1, locVidEyeAspect = -1, locVidSharp1 = -1, locVidFeatherBlur = -1;
+    proto::PicCfg picSent{};
+    double picSentT = 0;
     GLuint sharpProg = 0, midTex = 0, midFbo = 0;
     int midW = 0, midH = 0;
     GLint locShSharp = -1, locShEyeW = -1, locShMono = -1, locShLin = -1, locShSize = -1;
@@ -268,6 +270,7 @@ static bool initGl(App& s) {
         uniform vec2 uUvMax;  // area valida da textura (recorte)
         uniform float uFeather;    // borda suave: largura em alturas do olho (0 = desligada)
         uniform float uSharp1;     // nitidez na mesma passada (sem ampliacao): 0 = desligada
+        uniform bool uFeatherBlur; // desfoque da borda aqui (so no video original; no stream do PC ele ja vem feito)
         uniform float uEyeAspect;  // largura/altura de exibicao do olho
         // Catmull-Rom com 9 leituras bilineares (ampliacao mais nitida que o bilinear)
         vec3 bicubic(vec2 uv, vec2 lo, vec2 hi) {
@@ -360,7 +363,7 @@ static bool initGl(App& s) {
                 float dx = min(e.x - uRect.x, uRect.z - e.x) * uEyeAspect;
                 float dy = min(e.y - uRect.y, uRect.w - e.y);
                 float t = clamp(min(dx, dy) / uFeather, 0.0, 1.0);
-                if (t < 1.0) {
+                if (t < 1.0 && uFeatherBlur) {
                     vec2 lo, hi;
                     if (uOu) {
                         float y0 = uFlip ? 0.5 - eye * 0.5 : eye * 0.5;
@@ -382,8 +385,8 @@ static bool initGl(App& s) {
                         ws += 2.0;
                     }
                     c = acc / ws;
-                    alpha = t * t * (3.0 - 2.0 * t);
                 }
+                alpha = t * t * (3.0 - 2.0 * t);
             }
             c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
             c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
@@ -408,6 +411,7 @@ static bool initGl(App& s) {
     s.locVidOu = glGetUniformLocation(s.program, "uOu");
     s.locVidFeather = glGetUniformLocation(s.program, "uFeather");
     s.locVidSharp1 = glGetUniformLocation(s.program, "uSharp1");
+    s.locVidFeatherBlur = glGetUniformLocation(s.program, "uFeatherBlur");
     s.locVidEyeAspect = glGetUniformLocation(s.program, "uEyeAspect");
 
     // Nitidez adaptativa (no estilo do AMD CAS): realca detalhes de baixo contraste e quase nao mexe
@@ -856,12 +860,17 @@ static void renderToSwapchain(App& s) {
     glUniform4f(s.locVidRect, er[0], er[1], er[2], er[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
     glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
-    glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
-    glUniform1f(s.locVidGamma, s.set.gamma);
+    // Stream do NVENC: brilho/contraste/saturacao/gama/nitidez/desfoque da borda ja vem aplicados pelo PC.
+    // Video original do arquivo (passthrough): o PC nao toca no video, entao aplica aqui.
+    const bool fileStream = s.dec->format() != 0xff && (s.dec->format() & proto::FLAG_FILE);
+    if (fileStream) glUniform3f(s.locVidPic, s.set.bright, s.set.contrast, s.set.sat);
+    else glUniform3f(s.locVidPic, 0.f, 1.f, 1.f);
+    glUniform1i(s.locVidFeatherBlur, fileStream ? 1 : 0);
+    glUniform1f(s.locVidGamma, fileStream ? s.set.gamma : 1.f);
     glUniform1f(s.locVidK, std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh)));
     glUniform1i(s.locVidOu, g.ou ? 1 : 0);
     glUniform1f(s.locVidFeather, s.set.feather * 0.06f);
-    glUniform1f(s.locVidSharp1, (!upscaling && s.set.sharp > 0.01f) ? s.set.sharp : 0.f);
+    glUniform1f(s.locVidSharp1, (fileStream && !upscaling && s.set.sharp > 0.01f) ? s.set.sharp : 0.f);
     glUniform1f(s.locVidEyeAspect, g.aspect());
     glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
     glUniform1i(s.locVidEyeClamp, monoNow ? 0 : 1);
@@ -1911,6 +1920,23 @@ static void renderBackground(App& s) {
     s.bgRendered = s.set.bg;
 }
 
+// Ajustes de imagem -> PC (aplicados la antes do NVENC). Envia ao mudar e a cada 2 s.
+static void syncPic(App& s) {
+    if (!s.rx) return;
+    proto::PicCfg p{};
+    p.bright = s.set.bright;
+    p.contrast = s.set.contrast;
+    p.sat = s.set.sat;
+    p.gamma = s.set.gamma;
+    p.sharp = s.set.sharp;
+    p.feather = s.set.feather * 0.06f;
+    p.crop = s.set.barCrop;
+    if (memcmp(&p, &s.picSent, sizeof(p)) == 0 && nowS() - s.picSentT < 2.0) return;
+    s.rx->sendCommand(proto::CMD_PIC, 0, std::string((const char*)&p, sizeof(p)));
+    s.picSent = p;
+    s.picSentT = nowS();
+}
+
 static void renderFrame(App& s) {
     XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -1921,6 +1947,7 @@ static void renderFrame(App& s) {
     handleInput(s, fs.predictedDisplayPeriod * 1e-9f);
     pollBrowser(s);
     pollCfg(s);
+    syncPic(s);
     renderBackground(s);
     const bool curvedNow = s.hasCylinder && s.set.curve > 0.01f;
     updateAmbient(s, curvedNow ? s.set.curve * kMaxCurveRad : 0.f);

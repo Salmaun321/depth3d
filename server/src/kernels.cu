@@ -505,3 +505,71 @@ void launchNormCurve(float* d, const float* ema, int n, float curve, cudaStream_
 void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s) {
     kGameColor<<<grid2(w, h), kBlk, 0, s>>>(src, fmt, dst, w, h);
 }
+
+// ---------------------------------------------------------------- ajustes de imagem (antes do NVENC)
+// Mesma conta que o app do Pico fazia: nitidez adaptativa (estilo CAS), desfoque da borda da area util,
+// contraste/brilho, saturacao e gama. src e dst sao BGRA com o mesmo pitch (src = copia do frame).
+__device__ __forceinline__ float3 ldBGRA(const uint8_t* img, size_t pitch, int x, int y) {
+    const uint8_t* p = img + (size_t)y * pitch + (size_t)x * 4;
+    return make_float3(p[2] / 255.f, p[1] / 255.f, p[0] / 255.f);
+}
+__global__ void kPost(const uint8_t* src, uint8_t* dst, size_t pitch, int ow, int h, int eyeW, PostParams pp) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= ow || y >= h) return;
+    const int x0 = x >= eyeW ? eyeW : 0, x1 = x0 + eyeW - 1;  // limites do olho
+    float3 c = ldBGRA(src, pitch, x, y);
+    if (pp.sharp > 0.f) {
+        float3 nb = ldBGRA(src, pitch, x, min(y + 1, h - 1)), nh = ldBGRA(src, pitch, x, max(y - 1, 0));
+        float3 nd = ldBGRA(src, pitch, max(x - 1, x0), y), nf = ldBGRA(src, pitch, min(x + 1, x1), y);
+        float* cc = &c.x;
+        const float* b = &nb.x; const float* hh = &nh.x; const float* d = &nd.x; const float* f = &nf.x;
+        for (int i = 0; i < 3; ++i) {
+            const float mn = fminf(fminf(fminf(d[i], cc[i]), fminf(f[i], b[i])), hh[i]);
+            const float mx = fmaxf(fmaxf(fmaxf(d[i], cc[i]), fmaxf(f[i], b[i])), hh[i]);
+            const float amp = sqrtf(fminf(fmaxf(fminf(mn, 1.f - mx) / fmaxf(mx, 1e-4f), 0.f), 1.f));
+            const float w = amp * (-1.f / (8.f - 4.f * pp.sharp));
+            cc[i] = fminf(fmaxf((cc[i] + (b[i] + d[i] + f[i] + hh[i]) * w) / (1.f + 4.f * w), 0.f), 1.f);
+        }
+    }
+    if (pp.feather > 0.f) {
+        // distancia ate a borda da area util, em alturas do olho
+        const float ex = (x - x0 + 0.5f) / eyeW, ey = (y + 0.5f) / h;
+        const float aspect = (float)eyeW / h;
+        const float dx = fminf(ex - pp.rect[0], pp.rect[2] - ex) * aspect, dy = fminf(ey - pp.rect[1], pp.rect[3] - ey);
+        const float t = fminf(fmaxf(fminf(dx, dy) / pp.feather, 0.f), 1.f);
+        if (t < 1.f && dx > -0.001f && dy > -0.001f) {
+            const float rad = (1.f - t) * pp.feather * 0.5f * h;  // raio em pixels
+            float3 acc = c;
+            float ws = 1.f;
+            for (int k = 0; k < 8; ++k) {
+                const float a = k * 0.785398f + 0.39f;
+                for (int s = 0; s < 2; ++s) {
+                    const float r = s ? rad * 0.45f : rad;
+                    const int sx = min(max((int)lrintf(x + cosf(a) * r), x0), x1);
+                    const int sy = min(max((int)lrintf(y + sinf(a) * r), 0), h - 1);
+                    const float3 v = ldBGRA(src, pitch, sx, sy);
+                    acc.x += v.x; acc.y += v.y; acc.z += v.z;
+                    ws += 1.f;
+                }
+            }
+            c = make_float3(acc.x / ws, acc.y / ws, acc.z / ws);
+        }
+    }
+    c.x = (c.x - 0.5f) * pp.contrast + 0.5f + pp.bright;
+    c.y = (c.y - 0.5f) * pp.contrast + 0.5f + pp.bright;
+    c.z = (c.z - 0.5f) * pp.contrast + 0.5f + pp.bright;
+    const float lum = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    c.x = lum + (c.x - lum) * pp.sat;
+    c.y = lum + (c.y - lum) * pp.sat;
+    c.z = lum + (c.z - lum) * pp.sat;
+    const float ig = 1.f / pp.gamma;
+    uint8_t* o = dst + (size_t)y * pitch + (size_t)x * 4;
+    o[2] = (uint8_t)__float2uint_rn(powf(fminf(fmaxf(c.x, 0.f), 1.f), ig) * 255.f);
+    o[1] = (uint8_t)__float2uint_rn(powf(fminf(fmaxf(c.y, 0.f), 1.f), ig) * 255.f);
+    o[0] = (uint8_t)__float2uint_rn(powf(fminf(fmaxf(c.z, 0.f), 1.f), ig) * 255.f);
+    o[3] = 255;
+}
+void launchPost(const uint8_t* src, uint8_t* dst, size_t pitch, int ow, int h, int eyeW, const PostParams& pp,
+                cudaStream_t s) {
+    kPost<<<grid2(ow, h), kBlk, 0, s>>>(src, dst, pitch, ow, h, eyeW, pp);
+}
