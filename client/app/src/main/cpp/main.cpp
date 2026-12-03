@@ -220,6 +220,7 @@ struct App {
     Decoder* dec = nullptr;
     int vidW = proto::kDefaultW, vidH = proto::kDefaultH;  // resolucao atual do stream
     AImage* curImage = nullptr;
+    GLsync curFence = nullptr;  // fim da ultima leitura da GPU no frame atual do decodificador
     EGLImageKHR curEglImage = EGL_NO_IMAGE_KHR;
 };
 static void effRect(const App& s, float r[4]);
@@ -920,6 +921,13 @@ static bool updateVideoTexture(App& s) {
     if (ei == EGL_NO_IMAGE_KHR) { AImage_delete(img); return false; }
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
     pImageTargetTexture(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)ei);
+    // Antes de devolver o frame anterior ao decodificador, espera a GPU terminar de le-lo: devolvido cedo,
+    // o decodificador escrevia o proximo frame no mesmo buffer durante a leitura -> faixas coloridas correndo.
+    if (s.curFence) {
+        glClientWaitSync(s.curFence, GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ull);
+        glDeleteSync(s.curFence);
+        s.curFence = nullptr;
+    }
     if (s.curEglImage != EGL_NO_IMAGE_KHR) pDestroyImage(s.display, s.curEglImage);
     if (s.curImage) AImage_delete(s.curImage);
     s.curImage = img;
@@ -1041,6 +1049,9 @@ static void renderToSwapchain(App& s) {
 
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(s.swapchain, &ri);
+    if (s.curFence) glDeleteSync(s.curFence);
+    s.curFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
     s.hasContent = true;
 }
 
