@@ -334,11 +334,11 @@ static bool initGl(App& s) {
             // Pre-filtro em caixa com leituras bilineares (cada uma ja mistura 2x2 texels): 2x2 leituras ate
             // reduzir 2x, 3x3 ate 3x. Antes eram 16 leituras por pixel, pesado demais para a GPU do Pico.
             int n = uK <= 2.0 ? 2 : (uK <= 3.0 ? 3 : 4);
-            float step = uK / float(n);
+            float stp = uK / float(n);
             vec3 acc = vec3(0.0);
             for (int j = 0; j < n; ++j)
                 for (int i = 0; i < n; ++i) {
-                    vec2 o = (vec2(float(i), float(j)) - 0.5 * float(n - 1)) * step;
+                    vec2 o = (vec2(float(i), float(j)) - 0.5 * float(n - 1)) * stp;
                     acc += texture(uTex, clamp(uv + o * uTexel, lo, hi)).rgb;
                 }
             return acc / float(n * n);
