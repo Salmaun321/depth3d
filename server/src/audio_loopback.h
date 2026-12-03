@@ -10,6 +10,7 @@ public:
     ~AudioLoopback() { stop(); }
     void start(UdpServer* net);
     void stop();
+    bool running() const { return run_; }
 
 private:
     void run();

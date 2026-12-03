@@ -18,6 +18,9 @@ public:
     IDXGIAdapter1*   adapter() const { return adapter_.Get(); }
     ID3D11Texture2D* texture() const { return copy_.Get(); }   // textura estavel, registrada no CUDA
     int width()  const { return w_; }
+    // HDR ligado no Windows: a textura e scRGB FP16 (linear) e precisa de tone mapping.
+    bool hdr() const { return hdr_; }
+    float sdrWhiteNits() const { return sdrWhite_; }
     int height() const { return h_; }
 
     // Cursor do mouse convertido para BGRA (alpha 0 = transparente, 1 = inverter, 2..255 = mistura).
@@ -45,4 +48,8 @@ private:
     ComPtr<ID3D11Texture2D>        copy_;
     ComPtr<ID3D11Texture2D>        clean_;  // desktop sem cursor
     int w_ = 0, h_ = 0;
+    bool hdr_ = false;
+    float sdrWhite_ = 200.f;
+    bool createTextures();
+    void querySdrWhite();
 };

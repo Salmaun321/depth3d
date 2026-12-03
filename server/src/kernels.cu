@@ -155,8 +155,39 @@ __device__ __forceinline__ float2 sampleUV(const uint8_t* uv, size_t pitch, bool
     return make_float2(r[2 * x] * (1.f / 255.f), r[2 * x + 1] * (1.f / 255.f));
 }
 
+__device__ __forceinline__ float srgbEncode(float v) {
+    v = fminf(fmaxf(v, 0.f), 1.f);
+    return v <= 0.0031308f ? 12.92f * v : 1.055f * __powf(v, 1.f / 2.4f) - 0.055f;
+}
+__device__ __forceinline__ float srgbDecode(float v) {
+    return v <= 0.04045f ? v / 12.92f : __powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+// Tone mapping em luz linear relativa ao branco SDR (1.0 = branco do SDR): linear ate 0.6, depois
+// compressao exponencial suave (derivada continua) que se aproxima de 1. Aplicado no maior canal (preserva o matiz).
+__device__ __forceinline__ float3 toneMap(float3 c) {
+    const float ks = 0.6f;
+    float m = fmaxf(fmaxf(c.x, c.y), c.z);
+    if (m > ks) {
+        float mt = ks + (1.f - ks) * (1.f - __expf(-(m - ks) / (1.f - ks)));
+        float k = mt / m;
+        c.x *= k; c.y *= k; c.z *= k;
+    }
+    return c;
+}
+
+__device__ __forceinline__ float pqEotf(float e) {  // -> nits
+    const float m1 = 0.1593017578125f, m2 = 78.84375f, c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+    float p = __powf(fmaxf(e, 0.f), 1.f / m2);
+    return 10000.f * __powf(fmaxf(p - c1, 0.f) / (c2 - c3 * p), 1.f / m1);
+}
+__device__ __forceinline__ float hlgInv(float e) {  // -> luz de cena 0..1
+    const float a = 0.17883277f, b = 0.28466892f, c = 0.55991073f;
+    return e <= 0.5f ? e * e / 3.f : (__expf((e - c) / a) + b) / 12.f;
+}
+
 __global__ void kYuvToCanvas(const uint8_t* yp, size_t pitchY, const uint8_t* uvp, size_t pitchUV, bool p010,
-                             int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
+                             int sx0, int sy0, int sw, int sh, float aspect, int matrix, int transfer, float peakNits,
                              cudaSurfaceObject_t canvas, int w, int h) {
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -181,13 +212,217 @@ __global__ void kYuvToCanvas(const uint8_t* yp, size_t pitchY, const uint8_t* uv
         float cb = (C.x - 128.f / 255.f) * (255.f / 224.f);
         float cr = (C.y - 128.f / 255.f) * (255.f / 224.f);
         float r, g, b;
-        if (bt709) { r = yl + 1.5748f * cr; g = yl - 0.1873f * cb - 0.4681f * cr; b = yl + 1.8556f * cb; }
-        else       { r = yl + 1.4020f * cr; g = yl - 0.3441f * cb - 0.7141f * cr; b = yl + 1.7720f * cb; }
+        if (matrix == 2)      { r = yl + 1.4746f * cr; g = yl - 0.16455f * cb - 0.57135f * cr; b = yl + 1.8814f * cb; }
+        else if (matrix == 1) { r = yl + 1.5748f * cr; g = yl - 0.1873f * cb - 0.4681f * cr; b = yl + 1.8556f * cb; }
+        else                  { r = yl + 1.4020f * cr; g = yl - 0.3441f * cb - 0.7141f * cr; b = yl + 1.7720f * cb; }
+        if (transfer != 0) {
+            // HDR -> SDR: luz linear em nits, BT.2020 -> BT.709, tone mapping e codificacao sRGB
+            r = fminf(fmaxf(r, 0.f), 1.f); g = fminf(fmaxf(g, 0.f), 1.f); b = fminf(fmaxf(b, 0.f), 1.f);
+            float R, G, B;
+            if (transfer == 1) { R = pqEotf(r); G = pqEotf(g); B = pqEotf(b); }
+            else {
+                R = hlgInv(r); G = hlgInv(g); B = hlgInv(b);
+                float Ys = 0.2627f * R + 0.6780f * G + 0.0593f * B;
+                float k = 1000.f * __powf(fmaxf(Ys, 1e-6f), 0.2f);  // OOTF (gama 1.2, 1000 nits)
+                R *= k; G *= k; B *= k;
+            }
+            const float inv = 1.f / 203.f;  // branco de referencia do SDR (BT.2408)
+            float3 c = make_float3(( 1.6605f * R - 0.5876f * G - 0.0728f * B) * inv,
+                                   (-0.1246f * R + 1.1329f * G - 0.0083f * B) * inv,
+                                   (-0.0182f * R - 0.1006f * G + 1.1187f * B) * inv);
+            c.x = fmaxf(c.x, 0.f); c.y = fmaxf(c.y, 0.f); c.z = fmaxf(c.z, 0.f);
+            c = toneMap(c);
+            r = srgbEncode(c.x); g = srgbEncode(c.y); b = srgbEncode(c.z);
+            (void)peakNits;
+        }
         o = make_uchar4((unsigned char)__float2uint_rn(__saturatef(b) * 255.f),
                         (unsigned char)__float2uint_rn(__saturatef(g) * 255.f),
                         (unsigned char)__float2uint_rn(__saturatef(r) * 255.f), 255);
     }
     surf2Dwrite(o, canvas, x * 4, y);
+}
+
+__global__ void kHdrToSdr(cudaTextureObject_t src, cudaSurfaceObject_t dst, int w, int h, float scale) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float4 v = tex2D<float4>(src, (x + 0.5f) / w, (y + 0.5f) / h);  // scRGB: R,G,B lineares (709)
+    float3 c = make_float3(fmaxf(v.x * scale, 0.f), fmaxf(v.y * scale, 0.f), fmaxf(v.z * scale, 0.f));
+    c = toneMap(c);
+    uchar4 o = make_uchar4((unsigned char)__float2uint_rn(srgbEncode(c.z) * 255.f),
+                           (unsigned char)__float2uint_rn(srgbEncode(c.y) * 255.f),
+                           (unsigned char)__float2uint_rn(srgbEncode(c.x) * 255.f), 255);
+    surf2Dwrite(o, dst, x * 4, y);
+}
+
+__device__ __forceinline__ float3 ldBGRA(const uint8_t* base, size_t pitch, int x, int y) {
+    uchar4 c = reinterpret_cast<const uchar4*>(base + (size_t)y * pitch)[x];
+    return make_float3(c.z * (1.f / 255.f), c.y * (1.f / 255.f), c.x * (1.f / 255.f));
+}
+
+__device__ __forceinline__ float3 applyPic(float3 c, const PostParams& p) {
+    c.x = (c.x - 0.5f) * p.contrast + 0.5f + p.bright;
+    c.y = (c.y - 0.5f) * p.contrast + 0.5f + p.bright;
+    c.z = (c.z - 0.5f) * p.contrast + 0.5f + p.bright;
+    float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    c.x = l + (c.x - l) * p.sat; c.y = l + (c.y - l) * p.sat; c.z = l + (c.z - l) * p.sat;
+    if (p.gamma != 1.f) {
+        float ig = 1.f / p.gamma;
+        c.x = __powf(fmaxf(c.x, 0.f), ig); c.y = __powf(fmaxf(c.y, 0.f), ig); c.z = __powf(fmaxf(c.z, 0.f), ig);
+    }
+    return c;
+}
+
+// Nitidez adaptativa ao contraste (estilo AMD CAS, cruz de 4 vizinhos dentro do mesmo olho) + ajustes de cor.
+__global__ void kPost(const uint8_t* src, size_t sp, uint8_t* dst, size_t dp, int w, int eyeW, int h, PostParams p) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float3 c = ldBGRA(src, sp, x, y);
+    if (p.sharp > 0.f) {
+        int e0 = (x / eyeW) * eyeW, e1 = e0 + eyeW - 1;
+        float3 a = ldBGRA(src, sp, max(x - 1, e0), y), b = ldBGRA(src, sp, min(x + 1, e1), y);
+        float3 u = ldBGRA(src, sp, x, max(y - 1, 0)), d = ldBGRA(src, sp, x, min(y + 1, h - 1));
+        float mn = fminf(fminf(fminf(a.y, b.y), fminf(u.y, d.y)), c.y);
+        float mx = fmaxf(fmaxf(fmaxf(a.y, b.y), fmaxf(u.y, d.y)), c.y);
+        float amp = sqrtf(__saturatef(fminf(mn, 1.f - mx) / fmaxf(mx, 1e-4f)));
+        float wt = -amp * (0.125f + 0.075f * p.sharp) * p.sharp * 1.6f;
+        float inv = 1.f / (1.f + 4.f * wt);
+        c.x = (c.x + wt * (a.x + b.x + u.x + d.x)) * inv;
+        c.y = (c.y + wt * (a.y + b.y + u.y + d.y)) * inv;
+        c.z = (c.z + wt * (a.z + b.z + u.z + d.z)) * inv;
+    }
+    c = applyPic(c, p);
+    reinterpret_cast<unsigned int*>(dst + (size_t)y * dp)[x] = packBGRA(make_float4(c.z, c.y, c.x, 1.f));
+}
+
+__global__ void kBarStats(cudaTextureObject_t src, unsigned int* rowMax, unsigned int* colMax) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= kBarCols || y >= kBarRows) return;
+    float m = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float4 c = tex2D<float4>(src, (x + 0.25f + 0.5f * i) / kBarCols, (y + 0.25f + 0.5f * j) / kBarRows);
+            m = fmaxf(m, 0.114f * c.x + 0.587f * c.y + 0.299f * c.z);
+        }
+    unsigned int v = __float2uint_rn(__saturatef(m) * 255.f);
+    atomicMax(&rowMax[y], v);
+    atomicMax(&colMax[x], v);
+}
+
+__global__ void kAmbThumb(cudaTextureObject_t src, float4 rect, float4* thumb) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= kThumbW || y >= kThumbH) return;
+    float3 acc = make_float3(0, 0, 0);
+    const float cw = (rect.z - rect.x) / kThumbW, ch = (rect.w - rect.y) / kThumbH;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 c = tex2D<float4>(src, rect.x + (x + (i + 0.5f) * 0.25f) * cw, rect.y + (y + (j + 0.5f) * 0.25f) * ch);
+            acc.x += c.z; acc.y += c.y; acc.z += c.x;
+        }
+    thumb[y * kThumbW + x] = make_float4(acc.x / 16.f, acc.y / 16.f, acc.z / 16.f, 1.f);
+}
+
+__device__ __forceinline__ float3 thumbAt(const float4* t, float tx, float ty) {
+    // bilinear na miniatura (coordenadas em texels)
+    tx = fminf(fmaxf(tx - 0.5f, 0.f), kThumbW - 1.001f);
+    ty = fminf(fmaxf(ty - 0.5f, 0.f), kThumbH - 1.001f);
+    int x0 = (int)tx, y0 = (int)ty;
+    float ax = tx - x0, ay = ty - y0;
+    float4 a = t[y0 * kThumbW + x0], b = t[y0 * kThumbW + x0 + 1];
+    float4 c = t[(y0 + 1) * kThumbW + x0], d = t[(y0 + 1) * kThumbW + x0 + 1];
+    return make_float3((a.x * (1 - ax) + b.x * ax) * (1 - ay) + (c.x * (1 - ax) + d.x * ax) * ay,
+                       (a.y * (1 - ax) + b.y * ax) * (1 - ay) + (c.y * (1 - ax) + d.y * ax) * ay,
+                       (a.z * (1 - ax) + b.z * ax) * (1 - ay) + (c.z * (1 - ax) + d.z * ax) * ay);
+}
+
+// Panorama equiretangular em volta do usuario: cada direcao fora da tela pega a borda mais proxima
+// da imagem (esticada) com desfoque que cresce com a distancia angular, e escurece em direcao as costas.
+__global__ void kAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, float angX, float angY, float blur,
+                         float bright, PostParams p) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= pw || y >= ph) return;
+    const float PI = 3.14159265f;
+    float lon = ((x + 0.5f) / pw - 0.5f) * 2.f * PI;
+    float lat = (0.5f - (y + 0.5f) / ph) * PI;
+    float px = lon / angX, py = lat / angY;
+    float dx = fmaxf(fabsf(px) - 1.f, 0.f) * angX, dy = fmaxf(fabsf(py) - 1.f, 0.f) * angY;
+    float dist = sqrtf(dx * dx + dy * dy);  // radianos fora da tela
+    float u = fminf(fmaxf(px, -1.f), 1.f) * 0.5f + 0.5f;
+    float v = 0.5f - fminf(fmaxf(py, -1.f), 1.f) * 0.5f;
+    float cx = u * kThumbW, cy = v * kThumbH;
+    float r = fminf(1.5f + blur * (3.f + 26.f * dist), 30.f);
+    float3 acc = thumbAt(thumb, cx, cy);
+    float n = 1.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {  // disco com angulo aureo
+        float rr = r * sqrtf((i + 0.5f) / 16.f);
+        float a = i * 2.39996f;
+        float3 c = thumbAt(thumb, cx + rr * __cosf(a), cy + rr * __sinf(a) * 0.75f);
+        acc.x += c.x; acc.y += c.y; acc.z += c.z;
+        n += 1.f;
+    }
+    float3 c = make_float3(acc.x / n, acc.y / n, acc.z / n);
+    c = applyPic(c, p);
+    float f = bright * __expf(-dist * 0.55f);
+    int o = (y * pw + x) * 3;
+    rgb[o + 0] = (uint8_t)__float2uint_rn(__saturatef(c.x * f) * 255.f);
+    rgb[o + 1] = (uint8_t)__float2uint_rn(__saturatef(c.y * f) * 255.f);
+    rgb[o + 2] = (uint8_t)__float2uint_rn(__saturatef(c.z * f) * 255.f);
+}
+
+__global__ void kOverlay(uint8_t* dst, size_t pitch, const uchar4* ov, int ow, int oh, int x0, int y0, int eyeW,
+                         int h, int eyes, int shift) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= ow || y >= oh) return;
+    uchar4 s = ov[y * ow + x];
+    if (s.w == 0) return;
+    int py = y0 + y;
+    if (py < 0 || py >= h) return;
+    for (int e = 0; e < eyes; ++e) {
+        int px = x0 + x + (eyes == 2 ? (e == 0 ? shift : -shift) : 0);
+        if (px < 0 || px >= eyeW) continue;
+        uchar4* d = reinterpret_cast<uchar4*>(dst + (size_t)py * pitch) + e * eyeW + px;
+        uchar4 c = *d;
+        unsigned int ia = 255 - s.w;
+        c.x = (unsigned char)min(255u, s.x + (c.x * ia + 127) / 255);
+        c.y = (unsigned char)min(255u, s.y + (c.y * ia + 127) / 255);
+        c.z = (unsigned char)min(255u, s.z + (c.z * ia + 127) / 255);
+        *d = c;
+    }
+}
+
+__global__ void kLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float4 c = tex2D<float4>(src, (x + 0.5f) / w, (y + 0.5f) / h);
+    out[(size_t)y * pitch + x] = (uint8_t)__float2uint_rn(__saturatef(0.114f * c.x + 0.587f * c.y + 0.299f * c.z) * 255.f);
+}
+
+__global__ void kTemporalFlow(const float* raw, const float* hin, float* hout, int w, int h,
+                              const short2* flow, size_t fpitch, int fw, int fh,
+                              float mn, float mx, float alpha, float cut) {
+    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    int gx = min(x >> 2, fw - 1), gy = min(y >> 2, fh - 1);
+    short2 f = reinterpret_cast<const short2*>(reinterpret_cast<const uint8_t*>(flow) + (size_t)gy * fpitch)[gx];
+    // fluxo do frame atual para o anterior: onde este pixel estava no frame anterior
+    float sx = fminf(fmaxf(x + f.x * (1.f / 32.f), 0.f), w - 1.001f);
+    float sy = fminf(fmaxf(y + f.y * (1.f / 32.f), 0.f), h - 1.001f);
+    int x0 = (int)sx, y0 = (int)sy;
+    float ax = sx - x0, ay = sy - y0;
+    const float* r0 = hin + (size_t)y0 * w;
+    const float* r1 = r0 + w;
+    float p = (r0[x0] * (1 - ax) + r0[x0 + 1] * ax) * (1 - ay) + (r1[x0] * (1 - ax) + r1[x0 + 1] * ax) * ay;
+    float o = p;
+    if (raw) {
+        float d = (fmaxf(raw[y * w + x], 0.f) - mn) / fmaxf(mx - mn, 1e-6f);
+        d = fminf(fmaxf(d, 0.f), 1.f);
+        o = fabsf(d - p) > cut ? d : p + alpha * (d - p);
+    }
+    hout[y * w + x] = o;
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +458,42 @@ void launchCopyToOut(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w,
     kCopyToOut<<<grid2(w, h), kBlk, 0, s>>>(src, out, pitch, w, h, xOff);
 }
 void launchYuvToCanvas(const uint8_t* y, size_t pitchY, const uint8_t* uv, size_t pitchUV, bool p010,
-                       int sx0, int sy0, int sw, int sh, float aspect, bool bt709,
+                       int sx0, int sy0, int sw, int sh, float aspect, int matrix, int transfer, float peakNits,
                        cudaSurfaceObject_t canvas, int w, int h, cudaStream_t s) {
-    kYuvToCanvas<<<grid2(w, h), kBlk, 0, s>>>(y, pitchY, uv, pitchUV, p010, sx0, sy0, sw, sh, aspect, bt709, canvas, w, h);
+    kYuvToCanvas<<<grid2(w, h), kBlk, 0, s>>>(y, pitchY, uv, pitchUV, p010, sx0, sy0, sw, sh, aspect, matrix,
+                                              transfer, peakNits, canvas, w, h);
+}
+void launchHdrToSdr(cudaTextureObject_t srcF16, cudaSurfaceObject_t dst, int w, int h, float sdrWhite, float peak,
+                    cudaStream_t s) {
+    (void)peak;
+    kHdrToSdr<<<grid2(w, h), kBlk, 0, s>>>(srcF16, dst, w, h, 80.f / fmaxf(sdrWhite, 80.f));
+}
+void launchPost(const uint8_t* src, size_t srcPitch, uint8_t* dst, size_t dstPitch, int w, int eyeW, int h,
+                PostParams p, cudaStream_t s) {
+    kPost<<<grid2(w, h), kBlk, 0, s>>>(src, srcPitch, dst, dstPitch, w, eyeW, h, p);
+}
+void launchBarStats(cudaTextureObject_t src, unsigned int* rowMax, unsigned int* colMax, cudaStream_t s) {
+    cudaMemsetAsync(rowMax, 0, kBarRows * sizeof(unsigned int), s);
+    cudaMemsetAsync(colMax, 0, kBarCols * sizeof(unsigned int), s);
+    kBarStats<<<grid2(kBarCols, kBarRows), kBlk, 0, s>>>(src, rowMax, colMax);
+}
+void launchAmbThumb(cudaTextureObject_t src, float4 rect, float4* thumb, cudaStream_t s) {
+    kAmbThumb<<<grid2(kThumbW, kThumbH), kBlk, 0, s>>>(src, rect, thumb);
+}
+void launchAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, float angX, float angY, float blur,
+                   float bright, PostParams p, cudaStream_t s) {
+    kAmbPano<<<grid2(pw, ph), kBlk, 0, s>>>(thumb, rgb, pw, ph, fmaxf(angX, 0.05f), fmaxf(angY, 0.05f), blur,
+                                            bright, p);
+}
+void launchOverlay(uint8_t* dst, size_t pitch, const uchar4* ov, int ow, int oh, int x, int y, int eyeW, int h,
+                   bool stereo, int shift, cudaStream_t s) {
+    kOverlay<<<grid2(ow, oh), kBlk, 0, s>>>(dst, pitch, ov, ow, oh, x, y, eyeW, h, stereo ? 2 : 1, shift);
+}
+void launchLuma(cudaTextureObject_t src, uint8_t* out, size_t pitch, int w, int h, cudaStream_t s) {
+    kLuma<<<grid2(w, h), kBlk, 0, s>>>(src, out, pitch, w, h);
+}
+void launchTemporalFlow(const float* raw, const float* histIn, float* histOut, int w, int h,
+                        const short2* flow, size_t flowPitch, int fw, int fh,
+                        float mn, float mx, float alpha, float cut, cudaStream_t s) {
+    kTemporalFlow<<<grid2(w, h), kBlk, 0, s>>>(raw, histIn, histOut, w, h, flow, flowPitch, fw, fh, mn, mx, alpha, cut);
 }

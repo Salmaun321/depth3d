@@ -12,6 +12,7 @@
 using Microsoft::WRL::ComPtr;
 
 void AudioLoopback::start(UdpServer* net) {
+    if (run_) return;
     net_ = net;
     run_ = true;
     th_ = std::thread(&AudioLoopback::run, this);

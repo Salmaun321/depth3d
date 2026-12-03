@@ -38,6 +38,26 @@ public:
     double fps() const { return fps_; }
     double duration() const { return duration_; }
 
+    // Retangulo da imagem do video dentro do canvas do olho (0..1), sem as barras do letterbox.
+    float4 videoRect() const { return vrect_; }
+    bool hdr() const { return transfer_ != 0; }
+
+    // ---- Legendas ----
+    struct SubTrack { std::string name; int stream; std::string file; };  // stream -1 = arquivo externo
+    const std::vector<SubTrack>& subTracks() const { return subTracks_; }
+    int subTrack() const { return subSel_; }
+    void setSubTrack(int i);
+    struct SubEvent {
+        double start = 0, end = 0;
+        std::string text;               // UTF-8 (texto / ASS sem tags), linhas separadas por '\n'
+        std::vector<uint32_t> bgra;     // bitmap (PGS/DVD), BGRA pre-multiplicado
+        int bw = 0, bh = 0;             // tamanho do bitmap
+        float bx = 0, by = 0, bsx = 0, bsy = 0;  // posicao/tamanho relativos ao quadro do video (0..1)
+        uint32_t serial = 0;
+    };
+    // Legenda que deve aparecer na posicao pos (segundos), ou nullptr.
+    const SubEvent* subtitleAt(double pos);
+
     struct AudioChunk { double pts; std::vector<int16_t> samples; };  // 240 frames estereo
     // Retira o proximo bloco de audio com pts <= maxPts.
     bool popAudio(double maxPts, AudioChunk& out);
@@ -49,6 +69,10 @@ private:
     bool convertVideo(AVFrame* f, cudaStream_t s);
     void decodeAudio(AVPacket* pkt);
     void pushAudioSamples(const int16_t* data, int frames, double pts);
+    void decodeSub(AVPacket* pkt, std::deque<SubEvent>& dst);
+    bool openSubDecoder(int stream);
+    void loadExternal(const std::string& file);
+    void addEvent(std::deque<SubEvent>& dst, SubEvent&& e);
 
     AVFormatContext* fmt_ = nullptr;
     AVCodecContext* vdec_ = nullptr;
@@ -75,6 +99,17 @@ private:
     size_t swPitch_ = 0;
     int swW_ = 0, swH_ = 0;
     std::vector<uint8_t> hostNv12_;
+
+    int transfer_ = 0, matrix_ = 1;
+    float4 vrect_ = make_float4(0.f, 0.f, 1.f, 1.f);
+
+    std::vector<SubTrack> subTracks_;
+    int subSel_ = -1;
+    AVCodecContext* sdec_ = nullptr;
+    int sidx_ = -1;
+    std::deque<SubEvent> subEmb_, subExt_;
+    uint32_t subSerial_ = 0;
+    std::string path_;
 
     std::deque<AudioChunk> audio_;
     std::vector<int16_t> aacc_;

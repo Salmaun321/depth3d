@@ -1,5 +1,6 @@
 #include "capture.h"
 #include <cstdio>
+#include <cwchar>
 
 bool DesktopCapture::init(int outputIndex) {
     ComPtr<IDXGIFactory1> factory;
@@ -35,29 +36,71 @@ bool DesktopCapture::init(int outputIndex) {
     w_ = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
     h_ = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
 
+    ComPtr<IDXGIOutput6> out6;
+    if (SUCCEEDED(output_.As(&out6))) {
+        DXGI_OUTPUT_DESC1 d1;
+        if (SUCCEEDED(out6->GetDesc1(&d1))) hdr_ = d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    }
+    if (hdr_) querySdrWhite();
+    if (!createTextures()) return false;
+
+    printf("Capturando monitor %d: %dx%d%s\n", outputIndex, w_, h_, hdr_ ? " (HDR -> SDR automatico)" : "");
+    if (hdr_) printf("HDR: branco do SDR do Windows = %.0f nits\n", sdrWhite_);
+    return createDuplication();
+}
+
+bool DesktopCapture::createTextures() {
+    copy_.Reset();
+    clean_.Reset();
     D3D11_TEXTURE2D_DESC td{};
     td.Width = w_;
     td.Height = h_;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Format = hdr_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(dev_->CreateTexture2D(&td, nullptr, &copy_))) return false;
     if (FAILED(dev_->CreateTexture2D(&td, nullptr, &clean_))) return false;
+    return true;
+}
 
-    printf("Capturando monitor %d: %dx%d\n", outputIndex, w_, h_);
-    return createDuplication();
+// Brilho do conteudo SDR escolhido no Windows (Configuracoes > Video > HDR): vira o "branco" do tone mapping.
+void DesktopCapture::querySdrWhite() {
+    DXGI_OUTPUT_DESC od;
+    output_->GetDesc(&od);
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return;
+    for (UINT32 i = 0; i < np; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+        sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sn.header.size = sizeof(sn);
+        sn.header.adapterId = paths[i].sourceInfo.adapterId;
+        sn.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS) continue;
+        if (wcscmp(sn.viewGdiDeviceName, od.DeviceName) != 0) continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL wl{};
+        wl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        wl.header.size = sizeof(wl);
+        wl.header.adapterId = paths[i].targetInfo.adapterId;
+        wl.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&wl.header) == ERROR_SUCCESS && wl.SDRWhiteLevel > 0)
+            sdrWhite_ = wl.SDRWhiteLevel / 1000.f * 80.f;
+        return;
+    }
 }
 
 bool DesktopCapture::createDuplication() {
     dup_.Reset();
-    // DuplicateOutput1 pedindo so BGRA8: com HDR ligado, o Windows converte para SDR sozinho.
+    // HDR ligado: pede FP16 (scRGB) e faz o tone mapping na GPU (fica melhor que a conversao do Windows).
     HRESULT hr = E_FAIL;
     ComPtr<IDXGIOutput5> out5;
     if (SUCCEEDED(output_.As(&out5))) {
-        const DXGI_FORMAT fmts[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+        const DXGI_FORMAT fmts[] = {hdr_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM};
         hr = out5->DuplicateOutput1(dev_.Get(), 0, 1, fmts, &dup_);
     }
     if (FAILED(hr)) hr = output_->DuplicateOutput(dev_.Get(), &dup_);
@@ -87,7 +130,8 @@ bool DesktopCapture::acquire(int timeoutMs, bool& newFrame) {
         if (!formatChecked_) {  // confere o formato real do frame entregue
             D3D11_TEXTURE2D_DESC fd;
             tex->GetDesc(&fd);
-            if (fd.Format == DXGI_FORMAT_B8G8R8A8_UNORM) printf("Captura em BGRA 8 bits OK.\n");
+            const DXGI_FORMAT want = hdr_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+            if (fd.Format == want) printf("Captura em %s OK.\n", hdr_ ? "FP16 (HDR)" : "BGRA 8 bits");
             else printf("AVISO: frame capturado em formato %d; a imagem pode sair preta.\n", (int)fd.Format);
             formatChecked_ = true;
         }

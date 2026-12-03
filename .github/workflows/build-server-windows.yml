@@ -16,6 +16,8 @@ jobs:
         run: |
           git clone --depth 1 -b v10.16 https://github.com/NVIDIA/TensorRT server/third_party/TensorRT
           git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers server/third_party/nv-codec-headers
+          git clone --depth 1 https://github.com/NVIDIA/NVIDIAOpticalFlowSDK server/third_party/nvof
+          find server/third_party/nvof -name 'nvOpticalFlow*.h'
 
       - name: FFmpeg (shared)
         shell: bash
@@ -46,7 +48,7 @@ jobs:
         shell: bash
         run: |
           mkdir pkg
-          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat pkg/
+          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/run_flow.bat server/play_video.bat server/build_engine.bat pkg/
           cp server/third_party/ffmpeg/bin/*.dll pkg/
 
       - uses: actions/upload-artifact@v4

@@ -1,5 +1,5 @@
 // Protocolo compartilhado entre o servidor (PC) e o cliente (Pico 4).
-// Mantenha este arquivo identico em server/ e client/.
+// Mantenha este arquivo identico em shared/ e client/app/src/main/cpp/.
 #pragma once
 #include <cstdint>
 
@@ -15,22 +15,41 @@ constexpr int kDefaultH = 2160;
 constexpr int kMaxW = 7680;            // limite do app no Pico
 constexpr int kMaxH = 2160;
 
+// Extensao ambiente: panorama equiretangular (RGB 8 bits) gerado na GPU do PC.
+constexpr int kAmbW = 128;
+constexpr int kAmbH = 64;
+
 enum : uint8_t {
-    PKT_VIDEO   = 1,   // servidor -> cliente: fatia de um frame HEVC
-    PKT_PARITY  = 2,   // servidor -> cliente: paridade XOR de um grupo
-    PKT_HELLO   = 10,  // cliente -> servidor: descoberta / keepalive (1x por segundo)
-    PKT_IDR_REQ = 11,  // cliente -> servidor: pede um keyframe (IDR)
-    PKT_CMD     = 12,  // cliente -> servidor: comando (idx = CMD_*, frameId = argumento int32)
-    PKT_AUDIO   = 20,  // servidor -> cliente: PCM s16 intercalado (frameBytes = taxa, dataCount = canais)
+    PKT_VIDEO     = 1,   // servidor -> cliente: fatia de um frame HEVC
+    PKT_PARITY    = 2,   // servidor -> cliente: paridade XOR de um grupo
+    PKT_HELLO     = 10,  // cliente -> servidor: descoberta / keepalive (1x por segundo)
+    PKT_IDR_REQ   = 11,  // cliente -> servidor: pede um keyframe (IDR)
+    PKT_CMD       = 12,  // cliente -> servidor: comando (idx = CMD_*, frameId = argumento int32, payload opcional)
+    PKT_AUDIO     = 20,  // servidor -> cliente: PCM s16 intercalado (frameBytes = taxa, dataCount = canais)
+    PKT_AMBIENT   = 21,  // servidor -> cliente: AmbientHdr + RGB kAmbW x kAmbH (em fatias)
+    PKT_STATUS    = 22,  // servidor -> cliente: StatusMsg (4x por segundo)
+    PKT_LIST      = 23,  // servidor -> cliente: listagem de pasta, texto UTF-8 (em fatias)
+    PKT_SUBTRACKS = 25,  // servidor -> cliente: faixas de legenda, texto UTF-8 (em fatias)
 };
+
+// Pacotes "em fatias" (AMBIENT, LIST, SUBTRACKS): frameId = sequencia, idx = fatia, dataCount = n de fatias,
+// frameBytes = tamanho total; cada fatia carrega ate kPayload bytes na posicao idx * kPayload.
 
 enum : uint16_t {
-    CMD_TOGGLE_2D  = 1,  // alterna 2D/3D
-    CMD_PLAY_PAUSE = 2,  // player: play/pause
-    CMD_SEEK       = 3,  // player: pular N segundos (argumento com sinal)
+    CMD_TOGGLE_2D  = 1,   // alterna 2D/3D
+    CMD_PLAY_PAUSE = 2,   // player: play/pause
+    CMD_SEEK       = 3,   // player: pular N segundos (argumento com sinal)
+    CMD_LIST       = 4,   // payload = caminho (UTF-8, "" = pastas raiz)
+    CMD_OPEN       = 5,   // payload = caminho do arquivo de video
+    CMD_DESKTOP    = 6,   // vai para a area de trabalho (o video fica pausado)
+    CMD_SUB_SET    = 8,   // argumento = faixa de legenda (-1 = desligada)
+    CMD_RESUME     = 9,   // volta ao video que estava pausado
+    CMD_PIC        = 13,  // payload = PicCfg
+    CMD_STOP_VIDEO = 14,  // fecha o video e volta a area de trabalho
 };
 
-enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };  // MONO: mesma imagem nos dois olhos
+// MONO: mesma imagem nos dois olhos
+enum : uint8_t { FLAG_KEYFRAME = 1, FLAG_MONO = 2 };
 
 #pragma pack(push, 1)
 struct Header {
@@ -46,7 +65,45 @@ struct Header {
     uint16_t streamH;
     uint16_t reserved;
 };
+
+// Ajustes enviados pelo Pico (ao mudar e a cada 2 s). Aplicados pela GPU do PC antes do NVENC.
+struct PicCfg {
+    float bright;     // -0.5..0.5 (0 = normal)
+    float contrast;   // 0.5..1.5 (1 = normal)
+    float sat;        // 0..2 (1 = normal)
+    float gamma;      // 0.5..2 (1 = normal)
+    float sharp;      // 0..1 (0 = desligado)
+    int8_t bars;      // -1 = automatico, 0 = desligado, 1..40 = corte manual (% da altura)
+    uint8_t ambient;  // 1 = gerar a extensao ambiente
+    uint8_t flow;     // 1 = usar o NVIDIA Optical Flow Accelerator
+    uint8_t aiEvery;  // IA de profundidade a cada N frames (1..4, so com optical flow)
+    float ambBlur;    // 0..1
+    float ambBright;  // 0..1.5
+    float halfAngX;   // meia abertura angular da tela vista pelo usuario (radianos)
+    float halfAngY;
+    uint8_t subSize;  // tamanho da legenda (50..200 %)
+    uint8_t pad[3];
+};
+
+// Prefixo do panorama ambiente. rect = area util da imagem (sem barras pretas), 0..65535 por olho.
+struct AmbientHdr {
+    uint16_t rect[4];  // x0, y0, x1, y1
+    uint16_t w, h;     // 0 = so o retangulo, sem panorama
+};
+
+struct StatusMsg {
+    float pos, dur;     // segundos
+    uint8_t mode;       // 0 = area de trabalho, 1 = player
+    uint8_t paused;
+    uint8_t hasVideo;   // ha um video aberto (pausado se mode == 0)
+    int8_t subTrack;    // faixa de legenda ativa (-1 = nenhuma)
+    uint8_t flowOk;     // optical flow disponivel no PC
+    uint8_t pad[3];
+    char name[112];     // nome do arquivo (UTF-8) ou mensagem de erro se comecar com '!'
+};
 #pragma pack(pop)
 static_assert(sizeof(Header) == 24, "Header deve ter 24 bytes");
+static_assert(sizeof(PicCfg) == 44, "PicCfg deve ter 44 bytes");
+static_assert(sizeof(StatusMsg) == 128, "StatusMsg deve ter 128 bytes");
 
 }  // namespace proto

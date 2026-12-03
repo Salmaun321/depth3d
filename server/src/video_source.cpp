@@ -13,6 +13,8 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <cstdio>
 #include <cstring>
 
@@ -56,6 +58,7 @@ static AVPixelFormat pickFormat(AVCodecContext*, const AVPixelFormat* fmts) {
 }
 
 bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eyeH, const std::string& layoutOpt) {
+    path_ = path;
     eyeW_ = eyeW;
     eyeH_ = eyeH;
     if (avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr) < 0) {
@@ -130,12 +133,49 @@ bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eye
         cudaCreateTextureObject(&tex_[i], &rd, &td, nullptr);
     }
 
+    // HDR (PQ / HLG) -> SDR automatico na conversao de cor
+    const AVColorTransferCharacteristic trc = vs->codecpar->color_trc;
+    transfer_ = trc == AVCOL_TRC_SMPTE2084 ? 1 : (trc == AVCOL_TRC_ARIB_STD_B67 ? 2 : 0);
+
+    // Legendas: faixas do arquivo + arquivos .srt/.ass/.ssa com o mesmo nome na pasta
+    for (unsigned i = 0; i < fmt_->nb_streams; ++i) {
+        AVStream* st = fmt_->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) continue;
+        const AVCodecDescriptor* cd = avcodec_descriptor_get(st->codecpar->codec_id);
+        if (!cd || !(cd->props & (AV_CODEC_PROP_TEXT_SUB | AV_CODEC_PROP_BITMAP_SUB))) continue;
+        AVDictionaryEntry* lang = av_dict_get(st->metadata, "language", nullptr, 0);
+        AVDictionaryEntry* title = av_dict_get(st->metadata, "title", nullptr, 0);
+        std::string name = lang ? lang->value : "faixa";
+        if (title) name += std::string(" - ") + title->value;
+        name += std::string(" (") + (cd->props & AV_CODEC_PROP_BITMAP_SUB ? "imagem" : "texto") + ")";
+        if (st->disposition & AV_DISPOSITION_FORCED) name += " [forcada]";
+        subTracks_.push_back({name, (int)i, ""});
+    }
+    try {
+        namespace fs = std::filesystem;
+        fs::path vp = fs::u8path(path);
+        const std::string stem = vp.stem().u8string();
+        for (auto& e : fs::directory_iterator(vp.parent_path())) {
+            if (!e.is_regular_file()) continue;
+            std::string ext = e.path().extension().u8string();
+            for (auto& ch : ext) ch = (char)tolower((unsigned char)ch);
+            if (ext != ".srt" && ext != ".ass" && ext != ".ssa") continue;
+            std::string fn = e.path().filename().u8string();
+            if (fn.compare(0, stem.size(), stem) != 0) continue;
+            subTracks_.push_back({"Arquivo: " + fn, -1, e.path().u8string()});
+        }
+    } catch (...) {
+    }
+    for (int i = 0; i < (int)subTracks_.size(); ++i)
+        if (subTracks_[i].stream < 0) { setSubTrack(i); break; }  // externa: liga sozinha
+
     frame_ = av_frame_alloc();
     aframe_ = av_frame_alloc();
     pkt_ = av_packet_alloc();
-    printf("Video: %dx%d @ %.3f fps, %s, decodificacao %s, audio %s\n", vdec_->width, vdec_->height, fps_,
-           layoutName(layout_), vdec_->hw_device_ctx ? "NVDEC (GPU)" : "software",
-           adec_ ? "sim" : "nao");
+    printf("Video: %dx%d @ %.3f fps, %s, decodificacao %s, audio %s%s, %d legenda(s)\n", vdec_->width,
+           vdec_->height, fps_, layoutName(layout_), vdec_->hw_device_ctx ? "NVDEC (GPU)" : "software",
+           adec_ ? "sim" : "nao", transfer_ == 1 ? ", HDR10 -> SDR" : (transfer_ == 2 ? ", HLG -> SDR" : ""),
+           (int)subTracks_.size());
     return true;
 }
 
@@ -163,6 +203,7 @@ VideoSource::Result VideoSource::next(double& pts, cudaStream_t s) {
         }
         if (pkt_->stream_index == vidx_) avcodec_send_packet(vdec_, pkt_);
         else if (pkt_->stream_index == aidx_ && adec_) decodeAudio(pkt_);
+        else if (pkt_->stream_index == sidx_ && sdec_) decodeSub(pkt_, subEmb_);
         av_packet_unref(pkt_);
     }
 }
@@ -205,10 +246,24 @@ bool VideoSource::convertVideo(AVFrame* f, cudaStream_t s) {
 
     const float sar = (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0)
                           ? (float)av_q2d(f->sample_aspect_ratio) : 1.f;
-    const bool bt709 = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && h >= 720);
+    int matrix;
+    if (f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL) matrix = 2;
+    else if (f->colorspace == AVCOL_SPC_BT709) matrix = 1;
+    else if (f->colorspace == AVCOL_SPC_UNSPECIFIED) matrix = transfer_ ? 2 : (h >= 720 ? 1 : 0);
+    else matrix = 0;
+    int transfer = f->color_trc == AVCOL_TRC_SMPTE2084 ? 1 : (f->color_trc == AVCOL_TRC_ARIB_STD_B67 ? 2 : 0);
+    if (f->color_trc == AVCOL_TRC_UNSPECIFIED) transfer = transfer_;
+    matrix_ = matrix;
 
     auto region = [&](int i, int x0, int y0, int rw, int rh, float aspect) {
-        launchYuvToCanvas(y, py, uv, puv, p010, x0, y0, rw, rh, aspect, bt709, surf_[i], eyeW_, eyeH_, s);
+        launchYuvToCanvas(y, py, uv, puv, p010, x0, y0, rw, rh, aspect, matrix, transfer, 1000.f, surf_[i], eyeW_,
+                          eyeH_, s);
+        if (i == 0) {  // mesmo calculo do kernel: onde a imagem fica no canvas
+            float dw = (float)eyeW_, dh = (float)eyeH_;
+            if (aspect > (float)eyeW_ / eyeH_) dh = eyeW_ / aspect; else dw = eyeH_ * aspect;
+            vrect_ = make_float4((eyeW_ - dw) * 0.5f / eyeW_, (eyeH_ - dh) * 0.5f / eyeH_,
+                                 (eyeW_ + dw) * 0.5f / eyeW_, (eyeH_ + dh) * 0.5f / eyeH_);
+        }
     };
     switch (layout_) {
         case SrcLayout::Mono2D: region(0, 0, 0, w, h, sar * w / h); break;
@@ -277,6 +332,204 @@ void VideoSource::seek(double seconds) {
     audio_.clear();
     aacc_.clear();
     eofSent_ = false;
+    subEmb_.clear();
+    if (sdec_) avcodec_flush_buffers(sdec_);
+}
+
+// ------------------------------------------------------------------ legendas
+
+static bool validUtf8(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        int n = c < 0x80 ? 0 : (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : -1;
+        if (n < 0 || i + n >= s.size() + (n == 0 ? 1 : 0)) return false;
+        for (int k = 1; k <= n; ++k)
+            if (i + k >= s.size() || ((unsigned char)s[i + k] >> 6) != 2) return false;
+        i += n + 1;
+    }
+    return true;
+}
+
+// Texto ASS/SSA: pega o campo de texto da linha de dialogo e remove as tags {...}.
+static std::string assToText(const char* ass) {
+    std::string a = ass ? ass : "";
+    int commas = 0;
+    size_t i = 0;
+    for (; i < a.size() && commas < 8; ++i)
+        if (a[i] == ',') ++commas;
+    std::string t = commas == 8 ? a.substr(i) : a;
+    std::string out;
+    bool tag = false;
+    for (size_t k = 0; k < t.size(); ++k) {
+        char c = t[k];
+        if (c == '{') { tag = true; continue; }
+        if (c == '}') { tag = false; continue; }
+        if (tag) continue;
+        if (c == '\\' && k + 1 < t.size() && (t[k + 1] == 'N' || t[k + 1] == 'n')) { out += '\n'; ++k; continue; }
+        if (c == '\\' && k + 1 < t.size() && t[k + 1] == 'h') { out += ' '; ++k; continue; }
+        if (c == '\r') continue;
+        out += c;
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return out;
+}
+
+void VideoSource::addEvent(std::deque<SubEvent>& dst, SubEvent&& e) {
+    for (auto& o : dst)  // eventos sem fim conhecido terminam quando chega o proximo
+        if (o.end > e.start && o.end - o.start > 1e6 && o.start < e.start) o.end = e.start;
+    if (e.text.empty() && e.bgra.empty()) return;  // so "limpar"
+    e.serial = ++subSerial_;
+    dst.push_back(std::move(e));
+    while (dst.size() > 20000) dst.pop_front();
+}
+
+void VideoSource::decodeSub(AVPacket* pkt, std::deque<SubEvent>& dst) {
+    AVSubtitle sub{};
+    int got = 0;
+    if (avcodec_decode_subtitle2(sdec_, &sub, &got, pkt) < 0 || !got) return;
+    const double tb = av_q2d(fmt_ && sidx_ >= 0 && &dst == &subEmb_ ? fmt_->streams[sidx_]->time_base : AVRational{1, 1000});
+    double base = sub.pts != AV_NOPTS_VALUE ? sub.pts / (double)AV_TIME_BASE
+                                            : (pkt->pts != AV_NOPTS_VALUE ? pkt->pts * tb : 0.0);
+    SubEvent e;
+    e.start = base + sub.start_display_time / 1000.0;
+    if (sub.end_display_time > 0 && sub.end_display_time != UINT32_MAX) e.end = base + sub.end_display_time / 1000.0;
+    else if (pkt->duration > 0) e.end = e.start + pkt->duration * tb;
+    else e.end = e.start + 1e9;
+    const int vw = sdec_->width > 0 ? sdec_->width : vdec_->width;
+    const int vh = sdec_->height > 0 ? sdec_->height : vdec_->height;
+    // varios retangulos: texto juntado; bitmaps juntados numa imagem so (caixa envolvente)
+    int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1;
+    for (unsigned r = 0; r < sub.num_rects; ++r) {
+        AVSubtitleRect* rc = sub.rects[r];
+        if (rc->type == SUBTITLE_BITMAP && rc->w > 0 && rc->h > 0) {
+            bx0 = std::min(bx0, rc->x); by0 = std::min(by0, rc->y);
+            bx1 = std::max(bx1, rc->x + rc->w); by1 = std::max(by1, rc->y + rc->h);
+        } else {
+            std::string t = rc->type == SUBTITLE_ASS ? assToText(rc->ass) : (rc->text ? rc->text : "");
+            if (!t.empty()) e.text += (e.text.empty() ? "" : "\n") + t;
+        }
+    }
+    if (bx1 > bx0 && by1 > by0 && vw > 0 && vh > 0) {
+        e.bw = bx1 - bx0; e.bh = by1 - by0;
+        e.bgra.assign((size_t)e.bw * e.bh, 0);
+        for (unsigned r = 0; r < sub.num_rects; ++r) {
+            AVSubtitleRect* rc = sub.rects[r];
+            if (rc->type != SUBTITLE_BITMAP) continue;
+            const uint32_t* pal = (const uint32_t*)rc->data[1];  // ARGB
+            for (int y = 0; y < rc->h; ++y)
+                for (int x = 0; x < rc->w; ++x) {
+                    uint32_t c = pal[rc->data[0][y * rc->linesize[0] + x]];
+                    uint32_t a = c >> 24;
+                    uint32_t rr = ((c >> 16) & 255) * a / 255, gg = ((c >> 8) & 255) * a / 255, bb = (c & 255) * a / 255;
+                    e.bgra[(size_t)(rc->y - by0 + y) * e.bw + (rc->x - bx0 + x)] = bb | (gg << 8) | (rr << 16) | (a << 24);
+                }
+        }
+        e.bx = (float)bx0 / vw; e.by = (float)by0 / vh;
+        e.bsx = (float)e.bw / vw; e.bsy = (float)e.bh / vh;
+    }
+    avsubtitle_free(&sub);
+    addEvent(dst, std::move(e));
+}
+
+bool VideoSource::openSubDecoder(int stream) {
+    avcodec_free_context(&sdec_);
+    sidx_ = -1;
+    AVStream* st = fmt_->streams[stream];
+    const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!c) return false;
+    sdec_ = avcodec_alloc_context3(c);
+    avcodec_parameters_to_context(sdec_, st->codecpar);
+    sdec_->pkt_timebase = st->time_base;
+    if (avcodec_open2(sdec_, c, nullptr) < 0) { avcodec_free_context(&sdec_); return false; }
+    sidx_ = stream;
+    return true;
+}
+
+void VideoSource::loadExternal(const std::string& file) {
+    subExt_.clear();
+    std::string bytes;
+    {
+        std::ifstream in(std::filesystem::u8path(file), std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    AVFormatContext* f = nullptr;
+    AVDictionary* opt = nullptr;
+    if (avformat_open_input(&f, file.c_str(), nullptr, nullptr) < 0) { printf("Legenda: nao abriu %s\n", file.c_str()); return; }
+    avformat_find_stream_info(f, nullptr);
+    int si = av_find_best_stream(f, AVMEDIA_TYPE_SUBTITLE, -1, -1, nullptr, 0);
+    if (si < 0) { avformat_close_input(&f); return; }
+    const AVCodec* c = avcodec_find_decoder(f->streams[si]->codecpar->codec_id);
+    AVCodecContext* dc = c ? avcodec_alloc_context3(c) : nullptr;
+    if (!dc) { avformat_close_input(&f); return; }
+    avcodec_parameters_to_context(dc, f->streams[si]->codecpar);
+    dc->pkt_timebase = f->streams[si]->time_base;
+    if (!validUtf8(bytes)) av_dict_set(&opt, "sub_charenc", "CP1252", 0);  // .srt brasileiro antigo (ANSI)
+    if (avcodec_open2(dc, c, &opt) < 0) { av_dict_free(&opt); avcodec_free_context(&dc); avformat_close_input(&f); return; }
+    av_dict_free(&opt);
+    AVCodecContext* keep = sdec_;
+    sdec_ = dc;
+    AVPacket* p = av_packet_alloc();
+    const double tb = av_q2d(f->streams[si]->time_base);
+    while (av_read_frame(f, p) >= 0) {
+        if (p->stream_index == si) {
+            AVSubtitle sub{};
+            int got = 0;
+            if (avcodec_decode_subtitle2(dc, &sub, &got, p) >= 0 && got) {
+                SubEvent e;
+                double base = p->pts != AV_NOPTS_VALUE ? p->pts * tb : 0.0;
+                e.start = base + sub.start_display_time / 1000.0;
+                e.end = p->duration > 0 ? base + p->duration * tb
+                                        : (sub.end_display_time ? base + sub.end_display_time / 1000.0 : e.start + 4);
+                for (unsigned r = 0; r < sub.num_rects; ++r) {
+                    AVSubtitleRect* rc = sub.rects[r];
+                    std::string t = rc->type == SUBTITLE_ASS ? assToText(rc->ass) : (rc->text ? rc->text : "");
+                    if (!t.empty()) e.text += (e.text.empty() ? "" : "\n") + t;
+                }
+                avsubtitle_free(&sub);
+                addEvent(subExt_, std::move(e));
+            }
+        }
+        av_packet_unref(p);
+    }
+    av_packet_free(&p);
+    sdec_ = keep;
+    avcodec_free_context(&dc);
+    avformat_close_input(&f);
+    std::sort(subExt_.begin(), subExt_.end(), [](const SubEvent& a, const SubEvent& b) { return a.start < b.start; });
+    printf("Legenda externa: %d falas\n", (int)subExt_.size());
+}
+
+void VideoSource::setSubTrack(int i) {
+    subEmb_.clear();
+    subExt_.clear();
+    avcodec_free_context(&sdec_);
+    sidx_ = -1;
+    subSel_ = -1;
+    if (i < 0 || i >= (int)subTracks_.size()) { printf("Legendas desligadas\n"); return; }
+    const SubTrack& t = subTracks_[i];
+    if (t.stream >= 0) { if (!openSubDecoder(t.stream)) return; }
+    else loadExternal(t.file);
+    subSel_ = i;
+    printf("Legenda: %s\n", t.name.c_str());
+}
+
+const VideoSource::SubEvent* VideoSource::subtitleAt(double pos) {
+    std::deque<SubEvent>& q = subSel_ >= 0 && subTracks_[subSel_].stream < 0 ? subExt_ : subEmb_;
+    if (&q == &subEmb_)
+        while (!q.empty() && q.front().end < pos - 1.0) q.pop_front();  // ja passou
+    const SubEvent* best = nullptr;
+    if (&q == &subExt_) {  // lista ordenada: busca binaria
+        auto it = std::upper_bound(q.begin(), q.end(), pos, [](double p, const SubEvent& e) { return p < e.start; });
+        for (int k = 0; k < 4 && it != q.begin(); ++k) {
+            --it;
+            if (pos >= it->start && pos < it->end) { best = &*it; break; }
+        }
+        return best;
+    }
+    for (auto& e : q)
+        if (pos >= e.start && pos < e.end) best = &e;  // a mais recente vence
+    return best;
 }
 
 VideoSource::~VideoSource() {
@@ -292,6 +545,7 @@ VideoSource::~VideoSource() {
     av_packet_free(&pkt_);
     avcodec_free_context(&vdec_);
     avcodec_free_context(&adec_);
+    avcodec_free_context(&sdec_);
     swr_free(&swr_);
     sws_freeContext(sws_);
     av_buffer_unref(&hwdev_);

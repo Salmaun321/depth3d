@@ -6,11 +6,15 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "protocol.h"
+
 // Servidor UDP: descobre o Pico pelo HELLO dele, envia frames fatiados com
-// paridade XOR (FEC) e espalha o envio ao longo de paceMs para nao estourar o Wi-Fi.
+// paridade XOR (FEC) e espalha o envio para nao estourar o Wi-Fi.
+// Pacotes auxiliares (ambiente, listagens) sao intercalados entre os grupos de video, nunca em rajada.
 class UdpServer {
 public:
     ~UdpServer() { stop(); }
@@ -18,20 +22,27 @@ public:
     void stop();
     bool hasClient() const { return hasClient_; }
     bool takeIdrRequest() { return idrReq_.exchange(false); }
-    void setStreamSize(int w, int h) { streamW_ = (uint16_t)w; streamH_ = (uint16_t)h; }
-    void setMono(bool m) { mono_ = m; }
+    void requestIdr() { idrReq_ = true; }
     // Envia um bloco de audio PCM s16 intercalado (thread-safe).
     void sendAudio(const int16_t* samples, int frames, int channels, int rate);
+    void sendStatus(const proto::StatusMsg& st);
+    // Dados em fatias, intercalados com o video (thread-safe).
+    void sendChunked(uint8_t type, const void* data, size_t bytes);
 
-    // Comandos vindos do Pico (lidos e zerados pelo laco principal).
-    std::atomic<int> cmdToggle2d{0}, cmdPlayPause{0}, cmdSeek{0};
-    void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key);
+    struct Cmd { uint16_t id; int32_t arg; std::string payload; };
+    // Comandos vindos do Pico (lidos pelo laco principal).
+    bool popCmd(Cmd& c);
+    bool takePic(proto::PicCfg& p);
+
+    void submit(std::vector<uint8_t>&& au, uint32_t frameId, bool key, int w, int h, bool mono);
 
 private:
-    struct Item { std::vector<uint8_t> data; uint32_t id; bool key; };
+    struct Item { std::vector<uint8_t> data; uint32_t id; bool key; uint16_t w, h; bool mono; };
     void recvLoop();
     void sendLoop();
     void sendFrame(const Item& it);
+    bool sendAux(int maxPkts);
+    bool clientAddr(sockaddr_in& to);
 
     SOCKET sock_ = INVALID_SOCKET;
     sockaddr_in client_{};
@@ -44,7 +55,14 @@ private:
     std::condition_variable qCv_;
     std::thread recvTh_, sendTh_;
     double linkMbps_ = 450.0;
-    uint16_t streamW_ = 7680, streamH_ = 2160;
-    std::atomic<bool> mono_{false};
     std::atomic<uint32_t> audioSeq_{0};
+
+    std::deque<std::vector<uint8_t>> aux_;  // pacotes prontos
+    std::mutex auxMx_;
+    uint32_t chunkSeq_ = 0;
+
+    std::deque<Cmd> cmds_;
+    std::mutex cmdMx_;
+    proto::PicCfg pic_{};
+    bool picNew_ = false;
 };
