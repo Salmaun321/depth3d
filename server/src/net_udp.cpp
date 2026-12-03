@@ -29,7 +29,10 @@ bool UdpServer::start(uint16_t port, double linkMbps) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(sock_, (sockaddr*)&addr, sizeof(addr)) != 0) {
+    // ao reiniciar pelo Pico o processo antigo pode ainda estar saindo: tenta por alguns segundos
+    int tries = 0;
+    while (bind(sock_, (sockaddr*)&addr, sizeof(addr)) != 0 && ++tries < 40) Sleep(150);
+    if (tries >= 40) {
         printf("bind na porta %d falhou. Libere no Firewall do Windows.\n", port);
         return false;
     }

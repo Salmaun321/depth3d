@@ -72,12 +72,6 @@ int OpticalFlow::run(cudaTextureObject_t tex, cudaStream_t s) {
     return execute();
 }
 
-int OpticalFlow::runBGRA(const uint8_t* src, size_t pitch, int div, cudaStream_t s) {
-    if (!ok_) return -1;
-    launchLumaBGRA(src, pitch, div, inPtr_[cur_], inPitch_[cur_], w_, h_, s);
-    return execute();
-}
-
 int OpticalFlow::execute() {
     int result = -1;
     if (havePrev_) {

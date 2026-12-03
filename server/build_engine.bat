@@ -4,4 +4,4 @@ set TRT=H:\down\TensorRT-10.16.1.11
 set PATH=%TRT%\bin;%TRT%\lib;%PATH%
 cd /d "%~dp0"
 trtexec --onnx=depth_anything_v2_vitb_1036x588.onnx --saveEngine=depth.engine --fp16 --builderOptimizationLevel=5
-pause
+if not errorlevel 99 pause

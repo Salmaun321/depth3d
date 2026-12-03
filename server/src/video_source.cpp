@@ -60,6 +60,7 @@ static AVPixelFormat pickFormat(AVCodecContext*, const AVPixelFormat* fmts) {
 bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eyeH, const std::string& layoutOpt) {
     path_ = path;
     eyeW_ = eyeW;
+    av_log_set_level(AV_LOG_ERROR);  // avisos de analise (ex.: PGS "unspecified size") sao normais
     eyeH_ = eyeH;
     if (avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr) < 0) {
         printf("Nao consegui abrir o video: %s\n", path.c_str());
@@ -441,7 +442,15 @@ bool VideoSource::openSubDecoder(int stream) {
     sdec_ = avcodec_alloc_context3(c);
     avcodec_parameters_to_context(sdec_, st->codecpar);
     sdec_->pkt_timebase = st->time_base;
-    if (avcodec_open2(sdec_, c, nullptr) < 0) { avcodec_free_context(&sdec_); return false; }
+    if (sdec_->width <= 0 || sdec_->height <= 0) {  // PGS sem tamanho no cabecalho: usa o do video
+        sdec_->width = vdec_->width;
+        sdec_->height = vdec_->height;
+    }
+    if (avcodec_open2(sdec_, c, nullptr) < 0) {
+        printf("Legenda: nao consegui abrir o decodificador desta faixa.\n");
+        avcodec_free_context(&sdec_);
+        return false;
+    }
     sidx_ = stream;
     return true;
 }

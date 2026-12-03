@@ -4,4 +4,4 @@ set TRT=H:\down\TensorRT-10.16.1.11
 set PATH=%TRT%\bin;%TRT%\lib;%PATH%
 cd /d "%~dp0"
 depth3d_server.exe --monitor 0 --res 7680x2160 --fps 60 --mbps 150 --flow --ai-every 2 %*
-pause
+if not errorlevel 99 pause

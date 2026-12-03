@@ -54,7 +54,9 @@ struct Settings {
     float ambBlur = 0.6f, ambBright = 0.7f;
     int flow = 0, aiEvery = 1, subSize = 100, wifiLL = 1;
     int ambRes = 1;         // 0 = 128x64 ... 3 = 1024x512
-    int fruc = 0, hud = 0;  // interpolacao de frames no PC; mostrar latencia
+    int hud = 0;            // mostrar latencia
+    // modo do servidor (aplicado reiniciando o servidor)
+    int srvRes = 0, srvFps = 60, srvMbps = 150, srvInput = 0;
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -593,8 +595,11 @@ static void loadSettings(App& s) {
         else if (k == "subSize") t.subSize = (int)clampf(v, 50, 200);
         else if (k == "wifiLL") t.wifiLL = (int)v;
         else if (k == "ambRes") t.ambRes = (int)clampf(v, 0, 3);
-        else if (k == "fruc") t.fruc = (int)v;
         else if (k == "hud") t.hud = (int)v;
+        else if (k == "srvRes") t.srvRes = (int)clampf(v, 0, 2);
+        else if (k == "srvFps") t.srvFps = (int)v;
+        else if (k == "srvMbps") t.srvMbps = (int)clampf(v, 30, 400);
+        else if (k == "srvInput") t.srvInput = (int)v;
     }
     fclose(f);
 }
@@ -604,9 +609,9 @@ static void saveSettings(App& s) {
     if (!f) return;
     const Settings& t = s.set;
     fprintf(f, "width %f\ndistance %f\ncurve %f\nbg %d\nbright %f\ncontrast %f\nsat %f\ngamma %f\nsharp %f\n"
-               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nfruc %d\nhud %d\n",
+               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nhud %d\nsrvRes %d\nsrvFps %d\nsrvMbps %d\nsrvInput %d\n",
             t.width, t.distance, t.curve, t.bg, t.bright, t.contrast, t.sat, t.gamma, t.sharp, t.bars, t.ambBlur,
-            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.fruc, t.hud);
+            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.hud, t.srvRes, t.srvFps, t.srvMbps, t.srvInput);
     fclose(f);
 }
 
@@ -697,7 +702,6 @@ static void sendPic(App& s) {
     p.ambBright = t.ambBright;
     p.subSize = (uint8_t)t.subSize;
     p.ambRes = (uint8_t)t.ambRes;
-    p.fruc = (uint8_t)t.fruc;
     ScreenGeo g = screenGeo(s);
     const float d = t.distance;
     if (s.hasCylinder && t.curve > 0.01f) {
@@ -810,9 +814,12 @@ static void pollServer(App& s) {
 
 // ---------------------------------------------------------------- menu
 
-enum Page { P_MAIN, P_IMAGE, P_AMBIENT, P_SUBS, P_PERF, P_BROWSER };
+enum Page { P_MAIN, P_IMAGE, P_AMBIENT, P_SUBS, P_PERF, P_BROWSER, P_MODE };
+static const int kResW[] = {7680, 5120, 3840}, kResH[] = {2160, 1440, 1080};
+static const char* kResName[] = {"7680x2160 (4K por olho)", "5120x1440 (1440p por olho)", "3840x1080 (1080p por olho)"};
+static const int kFpsOpts[] = {60, 72, 90};
 static const char* kPageTitles[] = {"Depth3D", "Ajustes de imagem", "Extensão ambiente", "Legendas", "Fonte, desempenho e rede",
-                                    "Arquivos de mídia"};
+                                    "Arquivos de mídia", "Modo do servidor"};
 
 struct Item {
     std::string label, value;
@@ -861,6 +868,14 @@ static std::vector<Item> buildItems(App& s) {
                 it.push_back({"Voltar ao vídeo", "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_RESUME); s.menuOpen = false; }});
             if (video)
                 it.push_back({"Fechar o vídeo", "", nullptr, [&s] { s.rx->sendCommand(proto::CMD_STOP_VIDEO); }});
+            it.push_back({"Modo do servidor", "»", nullptr, [&s] {
+                // comeca com a configuracao atual do servidor
+                for (int i = 0; i < 3; ++i) if (s.st.cfgW == kResW[i]) s.set.srvRes = i;
+                if (s.st.cfgFps) s.set.srvFps = s.st.cfgFps;
+                if (s.st.cfgMbps) s.set.srvMbps = s.st.cfgMbps;
+                s.set.srvInput = s.st.input;
+                openPage(s, P_MODE);
+            }});
             it.push_back({"Ajustes de imagem", "»", nullptr, [&s] { openPage(s, P_IMAGE); }});
             it.push_back({"Extensão ambiente", "»", nullptr, [&s] { openPage(s, P_AMBIENT); }});
             if (video) it.push_back({"Legendas", "»", nullptr, [&s] { openPage(s, P_SUBS); }});
@@ -919,14 +934,44 @@ static std::vector<Item> buildItems(App& s) {
             it.push_back({"IA de profundidade", t.aiEvery == 1 ? "Todo frame" : "A cada " + std::to_string(t.aiEvery) + " frames",
                           [&s](int d) { s.set.aiEvery = std::max(1, std::min(4, s.set.aiEvery + d)); s.settingsDirty = true; }, nullptr,
                           !t.flow});
-            it.push_back({"Interpolação de frames (90 fps)", s.st.flowOk ? (t.fruc ? "Ligada" : "Desligada") : "Indisponível no PC",
-                          [&s](int) { s.set.fruc ^= 1; s.settingsDirty = true; }, [&s] { s.set.fruc ^= 1; s.settingsDirty = true; }});
             it.push_back({"Mostrar latência", t.hud ? "Sim" : "Não", [&s](int) { s.set.hud ^= 1; s.settingsDirty = true; },
                           [&s] { s.set.hud ^= 1; s.settingsDirty = true; }});
             it.push_back({"Wi-Fi baixa latência", t.wifiLL ? (s.wifiLock ? (s.wifiLowLatency ? "Ligado" : "Alto desempenho") : "Falhou") : "Desligado",
                           [&s](int) { s.set.wifiLL ^= 1; wifiSet(s, s.set.wifiLL); s.settingsDirty = true; },
                           [&s] { s.set.wifiLL ^= 1; wifiSet(s, s.set.wifiLL); s.settingsDirty = true; }});
             break;
+        case P_MODE: {
+            char cur[96];
+            snprintf(cur, sizeof(cur), "%dx%d @ %d fps, %d Mbps", s.st.cfgW, s.st.cfgH, s.st.cfgFps, s.st.cfgMbps);
+            it.push_back({"Atual", s.st.cfgW ? cur : "?", nullptr, nullptr, true});
+            it.push_back({"Resolução", kResName[t.srvRes], [&s](int d) { s.set.srvRes = (s.set.srvRes + 3 - d) % 3; s.settingsDirty = true; }, nullptr});
+            it.push_back({"Taxa de quadros", std::to_string(t.srvFps) + " fps", [&s](int d) {
+                int i = 0;
+                for (int k = 0; k < 3; ++k) if (kFpsOpts[k] == s.set.srvFps) i = k;
+                s.set.srvFps = kFpsOpts[std::max(0, std::min(2, i + d))];
+                s.settingsDirty = true;
+            }, nullptr});
+            it.push_back({"Bitrate máximo", std::to_string(t.srvMbps) + " Mbps", [&s](int d) {
+                s.set.srvMbps = std::max(30, std::min(400, s.set.srvMbps + d * 10)); s.settingsDirty = true; }, nullptr});
+            it.push_back({"Fonte", t.srvInput ? "Jogo (ReShade)" : "IA (2D para 3D)", [&s](int) { s.set.srvInput ^= 1; s.settingsDirty = true; }, nullptr});
+            it.push_back({"Predefinição: filmes/desktop", "7680x2160, 60, 150", nullptr, [&s] {
+                s.set.srvRes = 0; s.set.srvFps = 60; s.set.srvMbps = 150; s.set.srvInput = 0; s.settingsDirty = true; }});
+            it.push_back({"Predefinição: jogos", "5120x1440, 90, 180, ReShade", nullptr, [&s] {
+                s.set.srvRes = 1; s.set.srvFps = 90; s.set.srvMbps = 180; s.set.srvInput = 1; s.settingsDirty = true; }});
+            it.push_back({"Aplicar (reinicia o servidor)", "", nullptr, [&s] {
+                proto::RestartCfg r{};
+                r.w = (uint16_t)kResW[s.set.srvRes];
+                r.h = (uint16_t)kResH[s.set.srvRes];
+                r.fps = (uint8_t)s.set.srvFps;
+                r.mbps = (uint16_t)s.set.srvMbps;
+                r.input = (uint8_t)s.set.srvInput;
+                s.rx->sendCommand(proto::CMD_RESTART, 0, &r, sizeof(r));
+                s.toast = "Reiniciando o servidor...";
+                s.toastUntil = nowS() + 6;
+                s.menuOpen = false;
+            }});
+            break;
+        }
         case P_BROWSER:
             if (s.browseLoading && s.entries.empty()) { it.push_back({"Carregando...", "", nullptr, nullptr, true}); break; }
             if (!s.rx || !s.rx->connected()) { it.push_back({"Sem conexão com o PC", "", nullptr, nullptr, true}); break; }

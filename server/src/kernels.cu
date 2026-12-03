@@ -80,13 +80,14 @@ __global__ void kWarp(cudaTextureObject_t src, const float* depth, int w, int h,
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= w || y >= h) return;
     float d = depth[y * w + x];
-    unsigned int col = packBGRA(tex2D<float4>(src, (x + 0.5f) / w, (y + 0.5f) / h));
-    // chave = profundidade (maior = mais perto vence) | cor
-    unsigned long long key =
-        ((unsigned long long)(__float2uint_rn(__saturatef(d) * 65535.f) + 1u) << 32) | col;
-
     // d > conv: sai da tela (paralaxe cruzada); d < conv: fica atras da tela.
     float s = 0.5f * maxDisp * (d - conv) * sign;
+    // chave = profundidade (maior = mais perto vence) | deslocamento s (float).
+    // A cor NAO e gravada aqui: o kFill amostra a imagem na posicao fracionaria exata
+    // (x_destino -/+ s), com interpolacao bilinear - sem "degraus" de pixel inteiro.
+    unsigned long long key =
+        ((unsigned long long)(__float2uint_rn(__saturatef(d) * 65535.f) + 1u) << 32) |
+        (unsigned long long)__float_as_uint(s);
     int xl = __float2int_rn(x + s);
     int xr = __float2int_rn(x - s);
     size_t row = (size_t)y * (2 * w);
@@ -94,23 +95,74 @@ __global__ void kWarp(cudaTextureObject_t src, const float* depth, int w, int h,
     if (xr >= 0 && xr < w) atomicMax(&buf[row + w + xr], key);
 }
 
-__global__ void kFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
-                      int maxS) {
+__global__ void kFill(cudaTextureObject_t src, const unsigned long long* buf, int w, int h,
+                      uint8_t* out, size_t pitch, int maxS) {
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= 2 * w || y >= h) return;
-    int base = x < w ? 0 : w;
-    int lx = x - base;
-    const unsigned long long* row = buf + (size_t)y * 2 * w + base;
-    unsigned long long k = row[lx];
-    if (!k) {
+    const bool right = x >= w;
+    int lx = right ? x - w : x;
+    const unsigned long long* row = buf + (size_t)y * 2 * w + (right ? w : 0);
+    // posicao de origem (fracionaria) na imagem 2D de um pixel de destino xt com deslocamento s
+    auto srcX = [&](float xt, unsigned long long key) {
+        const float s = __uint_as_float((unsigned int)(key & 0xffffffffull));
+        return right ? xt + s : xt - s;
+    };
+    const float v = (y + 0.5f) / h;
+    unsigned int col = 0xff000000u;
+    const unsigned long long k = row[lx];
+    if (k) {
+        float sx = srcX((float)lx, k);
+        // Pixel de fundo colado num buraco: na imagem original ele encosta no objeto da frente e tem a cor
+        // misturada com a borda dele (contorno escuro). Usa a cor de um pouco mais para dentro do fundo.
+        int hd = 0;
+        for (int d = 1; d <= 2 && !hd; ++d) {
+            if (lx + d < w && !row[lx + d]) hd = 1;
+            else if (lx - d >= 0 && !row[lx - d]) hd = -1;
+        }
+        if (hd) {
+            unsigned long long ko = 0;
+            for (int i = 1; i <= maxS + 3 && !ko; ++i) {
+                const int p = lx + hd * i;
+                if (p < 0 || p >= w) break;
+                ko = row[p];
+            }
+            if (!ko || (ko >> 32) > (k >> 32)) sx -= hd * 2.5f;  // o outro lado e mais perto: este e o fundo
+        }
+        col = packBGRA(tex2D<float4>(src, (sx + 0.5f) / w, v));
+    } else {
+        // Oclusao (area que estava escondida atras de um objeto mais perto): usa sempre o lado do FUNDO
+        // (amostrar na posicao do fundo repetiria o objeto da frente).
         unsigned long long kl = 0, kr = 0;
-        for (int i = 1; i <= maxS && !kl && lx - i >= 0; ++i) kl = row[lx - i];
-        for (int i = 1; i <= maxS && !kr && lx + i < w; ++i) kr = row[lx + i];
-        if (kl && kr) k = ((kl >> 32) < (kr >> 32)) ? kl : kr;  // fundo = menor profundidade
-        else          k = kl ? kl : kr;
+        int il = 0, ir = 0;
+        for (int i = 1; i <= maxS && !kl && lx - i >= 0; ++i) { kl = row[lx - i]; il = i; }
+        for (int i = 1; i <= maxS && !kr && lx + i < w; ++i) { kr = row[lx + i]; ir = i; }
+        unsigned long long kb = 0;
+        int xb = lx;
+        if (kl && kr) { if ((kl >> 32) < (kr >> 32)) { kb = kl; xb = lx - il; } else { kb = kr; xb = lx + ir; } }
+        else if (kl) { kb = kl; xb = lx - il; }
+        else if (kr) { kb = kr; xb = lx + ir; }
+        if (kb) {
+            // Continua o fundo a partir da borda dele, alguns pixels para dentro do fundo (os pixels
+            // colados no objeto sao uma mistura com a borda escura dele: era o contorno escuro).
+            // Sem espelho (que refletia as linhas do piso): a cor da borda do fundo e estendida e
+            // desfocada na vertical, mais quanto mais longe da borda, para o preenchimento ficar macio.
+            const float away = xb < lx ? -1.f : 1.f;
+            const float sx = srcX((float)xb, kb) + away * 2.5f;
+            const float dist = fabsf((float)(xb - lx));
+            const float r = (1.f + dist * 0.4f) / h;
+            const float u = (sx + 0.5f) / w;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            float ws = 0.f;
+            for (int j = -2; j <= 2; ++j) {
+                const float wt = 3.f - fabsf((float)j);
+                float4 cs = tex2D<float4>(src, u, v + j * r);
+                acc.x += cs.x * wt; acc.y += cs.y * wt; acc.z += cs.z * wt;
+                ws += wt;
+            }
+            col = packBGRA(make_float4(acc.x / ws, acc.y / ws, acc.z / ws, 1.f));
+        }
     }
-    reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[x] =
-        k ? (unsigned int)(k & 0xffffffffull) : 0xff000000u;
+    reinterpret_cast<unsigned int*>(out + (size_t)y * pitch)[x] = col;
 }
 
 __global__ void kCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch,
@@ -474,65 +526,6 @@ __global__ void kNormCurve(float* d, int n, float mn, float mx, float curve) {
     d[i] = __powf(fminf(fmaxf(v, 0.f), 1.f), curve);
 }
 
-__global__ void kLumaBGRA(const uint8_t* src, size_t pitch, int div, uint8_t* out, size_t opitch, int w, int h) {
-    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
-    if (x >= w || y >= h) return;
-    const int sx = x * div + div / 2, sy = y * div + div / 2;
-    float acc = 0.f;
-    #pragma unroll
-    for (int j = 0; j < 2; ++j)
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            uchar4 c = reinterpret_cast<const uchar4*>(src + (size_t)max(sy - j, 0) * pitch)[max(sx - i, 0)];
-            acc += 0.114f * c.x + 0.587f * c.y + 0.299f * c.z;
-        }
-    out[(size_t)y * opitch + x] = (uint8_t)__float2uint_rn(fminf(acc * 0.25f, 255.f));
-}
-
-__device__ __forceinline__ float4 bilinBGRA(const uint8_t* img, size_t pitch, float x, float y, int x0lim, int x1lim, int h) {
-    x = fminf(fmaxf(x, (float)x0lim), (float)x1lim - 0.001f);
-    y = fminf(fmaxf(y, 0.f), (float)h - 1.001f);
-    int ix = (int)x, iy = (int)y;
-    int ix1 = min(ix + 1, x1lim);
-    float ax = x - ix, ay = y - iy;
-    const uchar4* r0 = reinterpret_cast<const uchar4*>(img + (size_t)iy * pitch);
-    const uchar4* r1 = reinterpret_cast<const uchar4*>(img + (size_t)(iy + 1) * pitch);
-    uchar4 a = r0[ix], b = r0[ix1], c = r1[ix], d = r1[ix1];
-    float w0 = (1 - ax) * (1 - ay), w1 = ax * (1 - ay), w2 = (1 - ax) * ay, w3 = ax * ay;
-    return make_float4(a.x * w0 + b.x * w1 + c.x * w2 + d.x * w3, a.y * w0 + b.y * w1 + c.y * w2 + d.y * w3,
-                       a.z * w0 + b.z * w1 + c.z * w2 + d.z * w3, 255.f);
-}
-
-// m = movimento do anterior para o atual = -fluxo. Pixel p no instante t:
-// anterior em p - t*m = p + t*f, atual em p + (1-t)*m = p - (1-t)*f. Onde os dois discordam (oclusao), usa o mais proximo no tempo.
-__global__ void kFruc(const uint8_t* prev, size_t pp, const uint8_t* cur, size_t cp, uint8_t* out, size_t op, int w, int h,
-                      int eyeW, const short2* flow, size_t fpitch, int fw, int fh, int div, float t) {
-    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
-    if (x >= w || y >= h) return;
-    // fluxo bilinear na grade (cada vetor cobre 4*div pixels do frame)
-    const float g = 4.f * div;
-    float gx = fminf(fmaxf((x + 0.5f) / g - 0.5f, 0.f), fw - 1.001f), gy = fminf(fmaxf((y + 0.5f) / g - 0.5f, 0.f), fh - 1.001f);
-    int ix = (int)gx, iy = (int)gy;
-    float ax = gx - ix, ay = gy - iy;
-    const short2* r0 = reinterpret_cast<const short2*>(reinterpret_cast<const uint8_t*>(flow) + (size_t)iy * fpitch);
-    const short2* r1 = reinterpret_cast<const short2*>(reinterpret_cast<const uint8_t*>(flow) + (size_t)(iy + 1) * fpitch);
-    short2 a = r0[ix], b = r0[ix + 1], c = r1[ix], d = r1[ix + 1];
-    float fx = ((a.x * (1 - ax) + b.x * ax) * (1 - ay) + (c.x * (1 - ax) + d.x * ax) * ay) * (div / 32.f);
-    float fy = ((a.y * (1 - ax) + b.y * ax) * (1 - ay) + (c.y * (1 - ax) + d.y * ax) * ay) * (div / 32.f);
-    const int e0 = (x / eyeW) * eyeW, e1 = e0 + eyeW - 1;  // nao mistura os olhos
-    float4 A = bilinBGRA(prev, pp, x + t * fx, y + t * fy, e0, e1, h);
-    float4 B = bilinBGRA(cur, cp, x - (1 - t) * fx, y - (1 - t) * fy, e0, e1, h);
-    float diff = fabsf(0.114f * (A.x - B.x) + 0.587f * (A.y - B.y) + 0.299f * (A.z - B.z)) / 255.f;
-    float wb = t;
-    float k = __saturatef((diff - 0.08f) * 6.f);  // discordancia: puxa para o frame mais proximo no tempo
-    wb = wb * (1 - k) + (t < 0.5f ? 0.f : 1.f) * k;
-    float wa = 1.f - wb;
-    uchar4 o = make_uchar4((unsigned char)__float2uint_rn(fminf(A.x * wa + B.x * wb, 255.f)),
-                           (unsigned char)__float2uint_rn(fminf(A.y * wa + B.y * wb, 255.f)),
-                           (unsigned char)__float2uint_rn(fminf(A.z * wa + B.z * wb, 255.f)), 255);
-    reinterpret_cast<uchar4*>(out + (size_t)y * op)[x] = o;
-}
-
 // ---------------------------------------------------------------------------
 
 void launchPreprocess(cudaTextureObject_t src, float* out, int w, int h, cudaStream_t s) {
@@ -554,9 +547,9 @@ void launchWarp(cudaTextureObject_t src, const float* depth, int w, int h,
                 unsigned long long* buf, float maxDisp, float conv, bool swapEyes, cudaStream_t s) {
     kWarp<<<grid2(w, h), kBlk, 0, s>>>(src, depth, w, h, buf, maxDisp, conv, swapEyes ? -1.f : 1.f);
 }
-void launchFill(const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
+void launchFill(cudaTextureObject_t src, const unsigned long long* buf, int w, int h, uint8_t* out, size_t pitch,
                 int maxSearch, cudaStream_t s) {
-    kFill<<<grid2(2 * w, h), kBlk, 0, s>>>(buf, w, h, out, pitch, maxSearch);
+    kFill<<<grid2(2 * w, h), kBlk, 0, s>>>(src, buf, w, h, out, pitch, maxSearch);
 }
 void launchCursor(cudaSurfaceObject_t surf, const unsigned int* cur, int cw, int ch, int cx, int cy,
                   int w, int h, cudaStream_t s) {
@@ -615,11 +608,4 @@ void launchNormCurve(float* d, int n, float mn, float mx, float curve, cudaStrea
 }
 void launchGameColor(cudaTextureObject_t src, int fmt, cudaSurfaceObject_t dst, int w, int h, cudaStream_t s) {
     kGameColor<<<grid2(w, h), kBlk, 0, s>>>(src, fmt, dst, w, h);
-}
-void launchLumaBGRA(const uint8_t* src, size_t pitch, int div, uint8_t* out, size_t opitch, int w, int h, cudaStream_t s) {
-    kLumaBGRA<<<grid2(w, h), kBlk, 0, s>>>(src, pitch, div, out, opitch, w, h);
-}
-void launchFruc(const uint8_t* prev, size_t pp, const uint8_t* cur, size_t cp, uint8_t* out, size_t op, int w, int h,
-                int eyeW, const short2* flow, size_t fpitch, int fw, int fh, int div, float t, cudaStream_t s) {
-    kFruc<<<grid2(w, h), kBlk, 0, s>>>(prev, pp, cur, cp, out, op, w, h, eyeW, flow, fpitch, fw, fh, div, t);
 }

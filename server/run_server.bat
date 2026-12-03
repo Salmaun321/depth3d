@@ -5,4 +5,4 @@ set PATH=%TRT%\bin;%TRT%\lib;%PATH%
 cd /d "%~dp0"
 REM Exemplos de --res: 7680x2160 (Full SBS 4K), 5120x1440, 3840x1080 (Full SBS 1080p)
 depth3d_server.exe --monitor 0 --res 7680x2160 --fps 60 --mbps 150 %*
-pause
+if not errorlevel 99 pause

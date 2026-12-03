@@ -223,6 +223,16 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
         return;
     }
     if (h.type != PKT_VIDEO && h.type != PKT_PARITY) return;
+    // servidor reiniciado (numeracao recomecou): esquece o estado anterior
+    if (anyDelivered_ && ((int32_t)(h.frameId - lastDelivered_) < -200 ||
+                         ((int32_t)(h.frameId - lastDelivered_) < -3 && (h.flags & FLAG_KEYFRAME)))) {
+        LOG("Servidor reiniciado: reconectando");
+        pend_.clear();
+        anyDelivered_ = false;
+        loss_ = true;
+        lastIdrMs_ = 0;
+        requestIdr();
+    }
     if (anyDelivered_ && (int32_t)(h.frameId - lastDelivered_) <= 0) return;
     if (h.dataCount == 0 || h.len > kPayload || n < (int)sizeof(Header) + h.len) return;
 

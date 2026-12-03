@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <timeapi.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -21,7 +22,6 @@
 #include "capture.h"
 #include "depth_trt.h"
 #include "encoder_nvenc.h"
-#include "fruc.h"
 #include "game_source.h"
 #include "kernels.h"
 #include "net_udp.h"
@@ -115,6 +115,40 @@ static Config parseArgs(int argc, char** argv) {
         }
     }
     return c;
+}
+
+// Reinicia o servidor com outra resolucao/fps/bitrate/fonte (pedido pelo Pico): abre o novo processo com os
+// mesmos argumentos (trocando so esses) e sai com o codigo 99 (os .bat nao pausam nesse caso).
+static void restartServer(const proto::RestartCfg& r) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring cmd;
+    auto quote = [](const std::wstring& a) {
+        return a.find_first_of(L" \t\"") == std::wstring::npos && !a.empty() ? a : L"\"" + a + L"\"";
+    };
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    cmd = quote(exe);
+    for (int i = 1; argv && i < argc; ++i) {
+        std::wstring a = argv[i];
+        if (a == L"--res" || a == L"--fps" || a == L"--mbps" || a == L"--input" || a == L"--play") { ++i; continue; }
+        if (!a.empty() && a[0] != L'-' && (i == 1 || std::wstring(argv[i - 1]).rfind(L"--", 0) != 0)) continue;  // video arrastado
+        cmd += L" " + quote(a);
+    }
+    if (argv) LocalFree(argv);
+    cmd += L" --res " + std::to_wstring(r.w) + L"x" + std::to_wstring(r.h) + L" --fps " + std::to_wstring(r.fps) +
+           L" --mbps " + std::to_wstring(r.mbps) + L" --input " + (r.input ? L"game" : L"ai");
+    printf("Reiniciando: %dx%d @ %d fps, %d Mbps, fonte %s\n", r.w, r.h, r.fps, r.mbps, r.input ? "jogo" : "IA");
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        printf("Falha ao reiniciar (erro %lu).\n", GetLastError());
+    }
 }
 
 static bool keyPressed(int vk) {
@@ -220,7 +254,7 @@ struct Pipeline {
         launchUpsample(gameLo, lw, lh, color, depthHi, W, H, st);
         cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
         launchWarp(color, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
-        launchFill(zbuf, W, H, dst, pitch, (int)c.maxDisp + 4, st);
+        launchFill(color, zbuf, W, H, dst, pitch, (int)c.maxDisp + 4, st);
     }
 
     bool flowReady(cudaStream_t st) {
@@ -265,7 +299,7 @@ struct Pipeline {
         launchUpsample(cur, lw, lh, tex, depthHi, W, H, st);
         cudaMemsetAsync(zbuf, 0, (size_t)OW * H * sizeof(unsigned long long), st);
         launchWarp(tex, depthHi, W, H, zbuf, c.maxDisp, c.conv, c.swapEyes, st);
-        launchFill(zbuf, W, H, dst, pitch, (int)c.maxDisp + 4, st);
+        launchFill(tex, zbuf, W, H, dst, pitch, (int)c.maxDisp + 4, st);
     }
 };
 
@@ -528,11 +562,6 @@ int main(int argc, char** argv) {
     if (!bars.init() || !amb.init()) return 1;
     SubtitleOverlay subs;
 
-    Fruc fruc;
-    int frucW = 0;
-    double frucAcc = 0;
-    uint16_t frucCap = 0;
-    clk::time_point frucNext = clk::now();
     proto::PicCfg pic = defaultPic();
     pic.flow = c.flow ? 1 : 0;
     pic.aiEvery = (uint8_t)c.aiEvery;
@@ -652,7 +681,7 @@ int main(int argc, char** argv) {
     };
 
     // Desenha um frame (2D->3D, copia 2D ou estereo nativo), aplica ajustes/legenda e entrega ao NVENC.
-    // fps = taxa do encoder; srcFps = taxa real da fonte (para a interpolacao); capMs = carimbo da captura.
+    // fps = taxa do encoder; capMs = carimbo da captura (medicao de latencia).
     auto produce = [&](cudaTextureObject_t texL, cudaTextureObject_t texR, bool mono, int fps, bool player,
                        cudaTextureObject_t gameDepth, double srcFps, uint16_t capMs) -> bool {
         auto t0 = clk::now();
@@ -703,37 +732,7 @@ int main(int argc, char** argv) {
 
         procSum += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         ++procN;
-        // ---- interpolacao de frames ate 90 fps (fonte mais lenta que isso)
-        const bool useFruc = pic.fruc && srcFps > 1 && srcFps < proto::kFrucFps - 2 && fruc.ensure(cuCtx, ow, H, stream);
-        if (useFruc) {
-            if (ow != frucW) { fruc.reset(); frucW = ow; }
-            const auto tick = std::chrono::nanoseconds(1000000000LL / proto::kFrucFps);
-            auto waitTick = [&] {
-                frucNext = std::max(clk::now(), frucNext + tick);
-                std::this_thread::sleep_until(frucNext);
-            };
-            if (fruc.analyze(out, pitch, stream)) {
-                frucAcc += proto::kFrucFps / srcFps;
-                int n = std::max(1, (int)frucAcc);
-                frucAcc -= n;
-                for (int k = 1; k < n; ++k) {
-                    const int s2 = enc.acquire(200);
-                    if (s2 < 0) break;
-                    const float t = (float)k / n;
-                    fruc.interp(out, pitch, t, mono ? ow : W, enc.buffer(s2), enc.pitch(), stream);
-                    waitTick();
-                    enc.submit(s2, stream, ow, H, proto::kFrucFps, mono, false,
-                               (uint16_t)(frucCap + (int)lroundf((uint16_t)(capMs - frucCap) * t)));
-                }
-                waitTick();
-            }
-            fruc.storePrev(out, pitch, stream);
-            frucCap = capMs;
-            enc.submit(slot, stream, ow, H, proto::kFrucFps, mono, forceIdr, capMs);
-        } else {
-            if (frucW) { fruc.reset(); frucW = 0; }
-            enc.submit(slot, stream, ow, H, fps, mono, forceIdr, capMs);
-        }
+        enc.submit(slot, stream, ow, H, fps, mono, forceIdr, capMs);
         forceIdr = false;
         ++frameNo;
         return true;
@@ -800,6 +799,22 @@ int main(int argc, char** argv) {
                            c.depthReversed < 0 ? "automatico" : (c.depthReversed ? "invertido" : "normal"),
                            c.depthFlip ? ", virado" : "");
                     break;
+                case proto::CMD_RESTART:
+                    if (cmd.payload.size() >= sizeof(proto::RestartCfg)) {
+                        proto::RestartCfg r;
+                        memcpy(&r, cmd.payload.data(), sizeof(r));
+                        r.w &= ~3; r.h &= ~1;
+                        if (r.w >= 640 && r.h >= 360 && r.w <= proto::kMaxW && r.h <= proto::kMaxH && r.fps >= 24 &&
+                            r.fps <= 120 && r.mbps >= 10 && r.mbps <= 500) {
+                            loopback.stop();
+                            enc.stop();
+                            net.stop();  // libera a porta para o novo processo
+                            restartServer(r);
+                            timeEndPeriod(1);
+                            ExitProcess(99);
+                        }
+                    }
+                    break;
                 case proto::CMD_SUB_SET:
                     if (vid) { vid->setSubTrack(cmd.arg); subs.clear(); }
                     break;
@@ -845,6 +860,7 @@ int main(int argc, char** argv) {
             st.flowOk = (pipe.flowTried && !pipe.flow.ok()) ? 0 : 1;
             st.input = (uint8_t)c.input;
             st.gameLive = gameLive ? 1 : 0;
+            st.cfgW = (uint16_t)OW; st.cfgH = (uint16_t)H; st.cfgFps = (uint8_t)c.fps; st.cfgMbps = (uint16_t)c.mbps;
             const std::string& nm = statusMsg.empty() ? vidName : statusMsg;
             strncpy(st.name, nm.c_str(), sizeof(st.name) - 1);
             net.sendStatus(st);
@@ -867,9 +883,9 @@ int main(int argc, char** argv) {
                 const int idr = net.takeIdrCount();
                 char idrTxt[48] = "";
                 if (idr) snprintf(idrTxt, sizeof(idrTxt), " | PERDAS: %d pedido(s) de keyframe", idr);
-                printf("%d fps | preparo %.1f ms | NVENC %.1f ms | %.0f Mbps%s%s%s%s%s\n", frames, procN ? procSum / procN : 0.0,
+                printf("%d fps | preparo %.1f ms | NVENC %.1f ms | %.0f Mbps%s%s%s%s\n", frames, procN ? procSum / procN : 0.0,
                        encMs / frames, bytes * 8 / 1e6, pic.flow && pipe.flow.ok() && !gameLive ? " | flow" : "",
-                       gameLive ? (game.hasFence() ? " | jogo (fence)" : " | jogo") : "", frucW ? " | interpolado" : "", extra, idrTxt);
+                       gameLive ? (game.hasFence() ? " | jogo (fence)" : " | jogo") : "", extra, idrTxt);
             }
             procSum = 0; procN = 0;
             statT = clk::now();
@@ -961,7 +977,7 @@ int main(int argc, char** argv) {
         }
 
         // =============================================================== PLAYER
-        const double delay = c.audioDelayMs / 1000.0 + (pic.fruc && vid->fps() < proto::kFrucFps - 2 ? 1.0 / vid->fps() : 0.0);
+        const double delay = c.audioDelayMs / 1000.0;
         auto pumpAudio = [&] {
             VideoSource::AudioChunk ch;
             while (vid->popAudio(position() - delay, ch))

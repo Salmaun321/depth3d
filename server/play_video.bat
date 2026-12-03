@@ -11,9 +11,9 @@ echo Abrindo: %~nx1
 depth3d_server.exe --play "%~1" --res 7680x2160 --mbps 150
 echo.
 echo O servidor terminou (codigo %errorlevel%).
-pause
+if not errorlevel 99 pause
 exit /b
 :semarquivo
 echo Arraste um arquivo de video para cima deste .bat
 echo (ou abra pelo navegador de arquivos no Pico: clique no analogico).
-pause
+if not errorlevel 99 pause
