@@ -143,6 +143,7 @@ struct App {
     Ui ui;
     GLuint ambProg = 0, ambTex = 0;
     GLint locAmbRect = -1, locAmbE = -1, locAmbLin = -1, locAmbAspect = -1, locAmbCmp = -1, locAmbDesat = -1;
+    float cmpAmbShown[3] = {-1, -1, -1};
     GLint locAmbCrop = -1;
     float ambCropShown = -1.f;
     std::vector<uint8_t> ambRgb;
