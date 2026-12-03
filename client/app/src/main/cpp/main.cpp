@@ -597,6 +597,10 @@ static bool initGl(App& s) {
         uniform mat3 uRot;   // orientacao do olho
         uniform bool uLin;
         uniform vec2 uOrigin, uExtent;  // retangulo do olho no swapchain (pixels)
+        uniform vec3 uEyePos;   // posicao do olho (metros, no mesmo espaco da tela)
+        uniform float uRadius;  // raio da esfera: passa pelas bordas da tela -> mesma profundidade da imagem ali
+        uniform vec3 uPic;      // brilho, contraste, saturacao (os mesmos ajustes da imagem)
+        uniform float uGamma;
         out vec4 o;
         vec3 srgbToLinear(vec3 c) {
             return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
@@ -604,11 +608,21 @@ static bool initGl(App& s) {
         void main() {
             vec2 p = (gl_FragCoord.xy - uOrigin) / uExtent;
             vec3 dv = normalize(vec3(mix(uTan.x, uTan.y, p.x), mix(uTan.z, uTan.w, p.y), -1.0));
-            vec3 dir = uRot * dv;
-            float yaw = atan(dir.x, -dir.z);
-            float pitch = asin(clamp(dir.y, -1.0, 1.0));
+            vec3 dir = normalize(uRot * dv);
+            // A esfera tem centro no usuario e passa pelas bordas da tela: na borda, o globo fica na mesma
+            // distancia (e com a mesma paralaxe entre os olhos) que a imagem, como uma continuacao dela,
+            // em vez de um ceu no infinito atras de uma tela flutuando.
+            float b = dot(uEyePos, dir);
+            float cc = dot(uEyePos, uEyePos) - uRadius * uRadius;
+            float t = -b + sqrt(max(b * b - cc, 0.0));
+            vec3 h = uEyePos + dir * t;
+            float yaw = atan(h.x, -h.z);
+            float pitch = asin(clamp(h.y / max(length(h), 1e-4), -1.0, 1.0));
             vec2 uv = vec2(yaw / 6.2831853 + 0.5, 0.5 + pitch / 3.1415927);
             vec3 c = texture(uEq, uv).rgb;
+            c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
+            c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
+            c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / uGamma));
             o = vec4(uLin ? srgbToLinear(c) : c, 1.0);
         })";
     s.globeProg = glCreateProgram();
@@ -2137,17 +2151,23 @@ static void renderBackground(App& s) {
 // ---------------------------------------------------------------- globo ambiente
 
 // Abertura angular da tela vista do usuario (meia largura e meia altura, radianos).
-static void screenHalfAngles(const App& s, float& ha, float& va) {
+static void screenHalfAngles(const App& s, float& ha, float& va, float* edgeDist = nullptr) {
     const EyeGeo geo = eyeGeo(s);
     const float height = s.set.width / geo.aspect();
     va = atanf(height * 0.5f / s.set.distance);
+    float ex, ez;  // borda lateral da tela (meio da altura)
     if (s.hasCylinder && s.set.curve > 0.01f) {
         const float angle = s.set.curve * kMaxCurveRad, radius = s.set.width / angle;
-        const float x = radius * sinf(angle * 0.5f), z = (radius - s.set.distance) - radius * cosf(angle * 0.5f);
-        ha = atan2f(x, -z);
+        ex = radius * sinf(angle * 0.5f);
+        ez = (radius - s.set.distance) - radius * cosf(angle * 0.5f);
+        ha = atan2f(ex, -ez);
     } else {
+        ex = s.set.width * 0.5f;
+        ez = -s.set.distance;
         ha = atanf(s.set.width * 0.5f / s.set.distance);
     }
+    // distancia media das bordas (laterais e de cima/baixo) ao usuario: raio do globo
+    if (edgeDist) *edgeDist = 0.5f * (sqrtf(ex * ex + ez * ez) + sqrtf(s.set.distance * s.set.distance + height * height * 0.25f));
     ha = std::max(ha, 0.05f);
     va = std::max(va, 0.05f);
 }
@@ -2228,6 +2248,12 @@ static bool renderGlobe(App& s, const XrView views[2]) {
     glDisable(GL_BLEND);
     glUseProgram(s.globeProg);
     glUniform1i(s.locGlLin, s.srgbSwapchain ? 1 : 0);
+    float ha, va, radius = 3.f;
+    screenHalfAngles(s, ha, va, &radius);
+    glUniform1f(glGetUniformLocation(s.globeProg, "uRadius"), radius);
+    glUniform3f(glGetUniformLocation(s.globeProg, "uPic"), s.set.bright, s.set.contrast, s.set.sat);
+    glUniform1f(glGetUniformLocation(s.globeProg, "uGamma"), s.set.gamma);
+    const GLint locEye = glGetUniformLocation(s.globeProg, "uEyePos");
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s.eqTex);
     glBindVertexArray(s.vao);
@@ -2244,6 +2270,7 @@ static bool renderGlobe(App& s, const XrView views[2]) {
         glUniform4f(s.locGlTan, tanf(views[e].fov.angleLeft), tanf(views[e].fov.angleRight), tanf(views[e].fov.angleDown),
                     tanf(views[e].fov.angleUp));
         glUniform2f(locO, (float)(e * kGlobeEye), 0.f);
+        glUniform3f(locEye, views[e].pose.position.x, views[e].pose.position.y, views[e].pose.position.z);
         glUniform2f(locE, (float)kGlobeEye, (float)kGlobeEye);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
