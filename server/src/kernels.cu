@@ -429,8 +429,10 @@ __global__ void kAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, floa
     float px = lon / angX, py = lat / angY;
     float dx = fmaxf(fabsf(px) - 1.f, 0.f) * angX, dy = fmaxf(fabsf(py) - 1.f, 0.f) * angY;
     float dist = sqrtf(dx * dx + dy * dy);  // radianos fora da tela
-    float u = fminf(fmaxf(px, -1.f), 1.f) * 0.5f + 0.5f;
-    float v = 0.5f - fminf(fmaxf(py, -1.f), 1.f) * 0.5f;
+    // ponto da borda na linha que sai do centro da tela (nos cantos, cada direcao pega um pixel diferente)
+    float m = fmaxf(fmaxf(fabsf(px), fabsf(py)), 1.f);
+    float u = (px / m) * 0.5f + 0.5f;
+    float v = 0.5f - (py / m) * 0.5f;
     float cx = u * kThumbW, cy = v * kThumbH;
     float r = fminf(1.5f + blur * (3.f + 26.f * dist), 30.f);
     float3 acc = thumbAt(thumb, cx, cy);
@@ -449,8 +451,10 @@ __global__ void kAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, floa
         // matiz oposta com a mesma saturacao: cada canal espelhado entre o maior e o menor
         float mx = fmaxf(fmaxf(c.x, c.y), c.z), mn = fminf(fminf(c.x, c.y), c.z);
         c = make_float3(mx + mn - c.x, mx + mn - c.y, mx + mn - c.z);
+    }
+    if (lumSrc > 0) {
         // brilho alvo: inverso do ponto mais escuro da imagem, ou a media de luminosidade da tela
-        float target = lumSrc == 0 ? 1.f - stats[0] : stats[1];
+        float target = lumSrc == 1 ? 1.f - stats[0] : stats[1];
         float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
         float k = fminf(target / fmaxf(l, 0.03f), 4.f);
         c.x *= k; c.y *= k; c.z *= k;
@@ -620,7 +624,7 @@ void launchAmbThumb(cudaTextureObject_t src, float4 rect, float4* thumb, cudaStr
 }
 void launchAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, float angX, float angY, float blur,
                    float bright, PostParams p, int mode, int lumSrc, float* stats, cudaStream_t s) {
-    if (mode == 1) kThumbStats<<<1, 256, 0, s>>>(thumb, stats);
+    if (lumSrc > 0) kThumbStats<<<1, 256, 0, s>>>(thumb, stats);
     kAmbPano<<<grid2(pw, ph), kBlk, 0, s>>>(thumb, rgb, pw, ph, fmaxf(angX, 0.05f), fmaxf(angY, 0.05f), blur,
                                             bright, p, mode, lumSrc, stats);
 }
