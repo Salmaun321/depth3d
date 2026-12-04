@@ -72,6 +72,16 @@ if ff_url:
     dp.write_text(d, encoding="utf-8")
     print("Depth3D: FFmpeg ->", ff_url)
 
+# Lista de licencas (cargo-about) falha com as dependencias atuais: deixa de ser obrigatoria.
+pk = alvr / "alvr/xtask/src/packaging.rs"
+k = pk.read_text(encoding="utf-8")
+a = k.find("    // Gather licenses with cargo about")
+b = k.find('sh.write_file(licenses_dir.join("dependencies.html"), licenses_content)', a)
+if a >= 0 and b >= 0:
+    b = k.find(".unwrap();", b) + len(".unwrap();")
+    k = k[:a] + "    // Depth3D: lista de licencas das dependencias (cargo-about) omitida\n" + k[b:]
+    pk.write_text(k, encoding="utf-8")
+
 if "#include <cstdlib>" not in s:
     s = "#include <cstdlib>\n" + s
 p.write_text(s, encoding="utf-8")
