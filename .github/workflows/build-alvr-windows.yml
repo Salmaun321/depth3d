@@ -1,0 +1,40 @@
+name: Build ALVR (Depth3D encoder)
+
+on:
+  push:
+    paths: ['alvr-mod/**', '.github/workflows/build-alvr-windows.yml']
+  workflow_dispatch:
+    inputs:
+      alvr_tag:
+        description: 'Versao do ALVR (tem que ser a mesma do app no Pico)'
+        default: 'v20.14.1'
+
+env:
+  ALVR_TAG: ${{ github.event.inputs.alvr_tag || 'v20.14.1' }}
+
+jobs:
+  streamer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar o ALVR
+        run: git clone --depth 1 --recurse-submodules --shallow-submodules -b $env:ALVR_TAG https://github.com/alvr-org/ALVR alvr-src
+
+      - name: Aplicar as mudancas do Depth3D
+        run: python alvr-mod/apply.py alvr-src
+
+      - uses: crazy-max/ghaction-chocolatey@v3
+        with:
+          args: install zip unzip pkgconfiglite
+
+      - name: Compilar e empacotar o streamer
+        working-directory: alvr-src
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo xtask package-streamer --gpl --ci
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ALVR-Depth3D-streamer-windows
+          path: alvr-src/build/alvr_streamer_windows.zip
