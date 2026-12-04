@@ -392,8 +392,35 @@ __device__ __forceinline__ float3 thumbAt(const float4* t, float tx, float ty) {
 
 // Panorama equiretangular em volta do usuario: cada direcao fora da tela pega a borda mais proxima
 // da imagem (esticada) com desfoque que cresce com a distancia angular, e escurece em direcao as costas.
+// Minimo e media da luminancia da miniatura (1 bloco), suavizados no tempo para o fundo nao piscar.
+__global__ void kThumbStats(const float4* thumb, float* stats) {
+    __shared__ float smin[256], ssum[256];
+    float mn = 1.f, sm = 0.f;
+    for (int i = threadIdx.x; i < kThumbW * kThumbH; i += 256) {
+        float4 c = thumb[i];
+        float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+        mn = fminf(mn, l);
+        sm += l;
+    }
+    smin[threadIdx.x] = mn;
+    ssum[threadIdx.x] = sm;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            smin[threadIdx.x] = fminf(smin[threadIdx.x], smin[threadIdx.x + s]);
+            ssum[threadIdx.x] += ssum[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float m = smin[0], a = ssum[0] / (kThumbW * kThumbH);
+        if (stats[3] == 0.f) { stats[0] = m; stats[1] = a; stats[3] = 1.f; }
+        else { stats[0] += 0.3f * (m - stats[0]); stats[1] += 0.3f * (a - stats[1]); }
+    }
+}
+
 __global__ void kAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, float angX, float angY, float blur,
-                         float bright, PostParams p) {
+                         float bright, PostParams p, int mode, int lumSrc, const float* stats) {
     int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
     if (x >= pw || y >= ph) return;
     const float PI = 3.14159265f;
@@ -418,6 +445,16 @@ __global__ void kAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, floa
     }
     float3 c = make_float3(acc.x / n, acc.y / n, acc.z / n);
     c = applyPic(c, p);
+    if (mode == 1) {
+        // matiz oposta com a mesma saturacao: cada canal espelhado entre o maior e o menor
+        float mx = fmaxf(fmaxf(c.x, c.y), c.z), mn = fminf(fminf(c.x, c.y), c.z);
+        c = make_float3(mx + mn - c.x, mx + mn - c.y, mx + mn - c.z);
+        // brilho alvo: inverso do ponto mais escuro da imagem, ou a media de luminosidade da tela
+        float target = lumSrc == 0 ? 1.f - stats[0] : stats[1];
+        float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+        float k = fminf(target / fmaxf(l, 0.03f), 4.f);
+        c.x *= k; c.y *= k; c.z *= k;
+    }
     float f = bright * __expf(-dist * 0.55f);
     int o = (y * pw + x) * 3;
     rgb[o + 0] = (uint8_t)__float2uint_rn(__saturatef(c.x * f) * 255.f);
@@ -582,9 +619,10 @@ void launchAmbThumb(cudaTextureObject_t src, float4 rect, float4* thumb, cudaStr
     kAmbThumb<<<grid2(kThumbW, kThumbH), kBlk, 0, s>>>(src, rect, thumb);
 }
 void launchAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, float angX, float angY, float blur,
-                   float bright, PostParams p, cudaStream_t s) {
+                   float bright, PostParams p, int mode, int lumSrc, float* stats, cudaStream_t s) {
+    if (mode == 1) kThumbStats<<<1, 256, 0, s>>>(thumb, stats);
     kAmbPano<<<grid2(pw, ph), kBlk, 0, s>>>(thumb, rgb, pw, ph, fmaxf(angX, 0.05f), fmaxf(angY, 0.05f), blur,
-                                            bright, p);
+                                            bright, p, mode, lumSrc, stats);
 }
 void launchOverlay(uint8_t* dst, size_t pitch, const uchar4* ov, int ow, int oh, int x, int y, int eyeW, int h,
                    bool stereo, int shift, cudaStream_t s) {

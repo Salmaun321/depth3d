@@ -57,8 +57,10 @@ void launchBarStats(cudaTextureObject_t src, unsigned int* rowMax, unsigned int*
 // Extensao ambiente: miniatura da area util e panorama equiretangular (RGB8) com bordas esticadas e desfocadas.
 constexpr int kThumbW = 64, kThumbH = 36;
 void launchAmbThumb(cudaTextureObject_t src, float4 rect, float4* thumb, cudaStream_t s);
+// mode 1: matiz invertida e brilho dado pelo inverso do ponto mais escuro (lumSrc 0) ou pela media (lumSrc 1).
+// stats: 4 floats persistentes na GPU (suavizacao entre atualizacoes).
 void launchAmbPano(const float4* thumb, uint8_t* rgb, int pw, int ph, float angX, float angY, float blur,
-                   float bright, PostParams p, cudaStream_t s);
+                   float bright, PostParams p, int mode, int lumSrc, float* stats, cudaStream_t s);
 
 // Sobreposicao BGRA (alpha pre-multiplicado) nos dois olhos (legendas). shift = paralaxe em px por olho.
 void launchOverlay(uint8_t* dst, size_t pitch, const uchar4* ov, int ow, int oh, int x, int y, int eyeW, int h,

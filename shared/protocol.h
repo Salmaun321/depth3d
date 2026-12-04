@@ -89,7 +89,8 @@ struct PicCfg {
     float halfAngY;
     uint8_t subSize;  // tamanho da legenda (50..200 %)
     uint8_t ambRes;   // resolucao do panorama ambiente: 0 = 128x64, 1 = 256x128, 2 = 512x256, 3 = 1024x512
-    uint8_t pad[2];
+    uint8_t ambMode;  // 0 = cores da borda, 1 = cores invertidas (matiz oposta)
+    uint8_t ambLum;   // modo invertido: brilho = 0 inverso do ponto mais escuro, 1 = media de luminosidade
 };
 
 // Prefixo do panorama ambiente. rect = area util da imagem (sem barras pretas), 0..65535 por olho.

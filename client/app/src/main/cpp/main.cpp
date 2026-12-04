@@ -55,6 +55,7 @@ struct Settings {
     int flow = 0, aiEvery = 1, subSize = 100, wifiLL = 1;
     int ambRes = 1;         // 0 = 128x64 ... 3 = 1024x512
     int hud = 0;            // mostrar latencia
+    int ambMode = 0, ambLum = 0;  // preenchimento: 0 normal, 1 cores invertidas; brilho: 0 inverso do mais escuro, 1 media
     // modo do servidor (aplicado reiniciando o servidor)
     int srvRes = 0, srvFps = 60, srvMbps = 150, srvInput = 0;
 };
@@ -596,6 +597,8 @@ static void loadSettings(App& s) {
         else if (k == "wifiLL") t.wifiLL = (int)v;
         else if (k == "ambRes") t.ambRes = (int)clampf(v, 0, 3);
         else if (k == "hud") t.hud = (int)v;
+        else if (k == "ambMode") t.ambMode = (int)clampf(v, 0, 1);
+        else if (k == "ambLum") t.ambLum = (int)clampf(v, 0, 1);
         else if (k == "srvRes") t.srvRes = (int)clampf(v, 0, 2);
         else if (k == "srvFps") t.srvFps = (int)v;
         else if (k == "srvMbps") t.srvMbps = (int)clampf(v, 30, 400);
@@ -609,9 +612,9 @@ static void saveSettings(App& s) {
     if (!f) return;
     const Settings& t = s.set;
     fprintf(f, "width %f\ndistance %f\ncurve %f\nbg %d\nbright %f\ncontrast %f\nsat %f\ngamma %f\nsharp %f\n"
-               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nhud %d\nsrvRes %d\nsrvFps %d\nsrvMbps %d\nsrvInput %d\n",
+               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nhud %d\nambMode %d\nambLum %d\nsrvRes %d\nsrvFps %d\nsrvMbps %d\nsrvInput %d\n",
             t.width, t.distance, t.curve, t.bg, t.bright, t.contrast, t.sat, t.gamma, t.sharp, t.bars, t.ambBlur,
-            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.hud, t.srvRes, t.srvFps, t.srvMbps, t.srvInput);
+            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.hud, t.ambMode, t.ambLum, t.srvRes, t.srvFps, t.srvMbps, t.srvInput);
     fclose(f);
 }
 
@@ -702,6 +705,8 @@ static void sendPic(App& s) {
     p.ambBright = t.ambBright;
     p.subSize = (uint8_t)t.subSize;
     p.ambRes = (uint8_t)t.ambRes;
+    p.ambMode = (uint8_t)t.ambMode;
+    p.ambLum = (uint8_t)t.ambLum;
     ScreenGeo g = screenGeo(s);
     const float d = t.distance;
     if (s.hasCylinder && t.curve > 0.01f) {
@@ -905,6 +910,11 @@ static std::vector<Item> buildItems(App& s) {
         }
         case P_AMBIENT:
             it.push_back({"Fundo (botão A)", kBgNames[t.bg], [&s](int d) { s.set.bg = (s.set.bg + d + kNumBg) % kNumBg; s.settingsDirty = true; }, nullptr});
+            it.push_back({"Preenchimento", t.ambMode ? "Cores invertidas" : "Cores da borda",
+                          [&s](int) { s.set.ambMode ^= 1; s.settingsDirty = true; }, nullptr});
+            if (t.ambMode)
+                it.push_back({"Brilho do preenchimento", t.ambLum ? "Média da tela" : "Inverso do mais escuro",
+                              [&s](int) { s.set.ambLum ^= 1; s.settingsDirty = true; }, nullptr});
             slider("Intensidade", &t.ambBright, 0.f, 1.5f, 0.05f, [](float v) { return pct(v).substr(1); });
             slider("Desfoque", &t.ambBlur, 0.f, 1.f, 0.05f, [](float v) { return pct(v).substr(1); });
             it.push_back({"Resolução", std::to_string(proto::ambWidth(t.ambRes)) + "x" + std::to_string(proto::ambWidth(t.ambRes) / 2),

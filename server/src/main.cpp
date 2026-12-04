@@ -449,6 +449,7 @@ struct BarDetector {
 
 struct Ambient {
     float4* thumb = nullptr;
+    float* stats = nullptr;
     uint8_t* dev = nullptr;
     uint8_t* host = nullptr;
     cudaEvent_t ev = nullptr;
@@ -457,6 +458,8 @@ struct Ambient {
     static constexpr int kMaxBytes = proto::kAmbMaxW * proto::kAmbMaxH * 3;
     int pw = 128, ph = 64;
     bool init() {
+        if (cudaMalloc(&stats, 4 * sizeof(float)) != cudaSuccess) return false;
+        cudaMemset(stats, 0, 4 * sizeof(float));
         return cudaMalloc(&thumb, kThumbW * kThumbH * sizeof(float4)) == cudaSuccess &&
                cudaMalloc(&dev, kMaxBytes) == cudaSuccess && cudaMallocHost(&host, kMaxBytes) == cudaSuccess &&
                cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
@@ -466,7 +469,8 @@ struct Ambient {
         launchAmbThumb(tex, rect, thumb, st);
         pw = proto::ambWidth(pic.ambRes);
         ph = pw / 2;
-        launchAmbPano(thumb, dev, pw, ph, pic.halfAngX, pic.halfAngY, pic.ambBlur, pic.ambBright, pp, st);
+        launchAmbPano(thumb, dev, pw, ph, pic.halfAngX, pic.halfAngY, pic.ambBlur, pic.ambBright, pp, pic.ambMode,
+                      pic.ambLum, stats, st);
         cudaMemcpyAsync(host, dev, (size_t)pw * ph * 3, cudaMemcpyDeviceToHost, st);
         cudaEventRecord(ev, st);
         pending = true;
