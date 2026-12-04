@@ -56,6 +56,22 @@ rep(
     if (false) {
     } else if""",
 )
+# FFmpeg: o link "latest/ffmpeg-n7.1-..." que esta versao do ALVR usa nao existe mais; o CI acha uma
+# build 7.1 arquivada e passa por DEPTH3D_FFMPEG_URL / DEPTH3D_FFMPEG_DIR.
+import os
+ff_url = os.environ.get("DEPTH3D_FFMPEG_URL")
+if ff_url:
+    dp = alvr / "alvr/xtask/src/dependencies.rs"
+    d = dp.read_text(encoding="utf-8")
+    old_url = '"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{}",\n            "ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"'
+    if old_url not in d:
+        sys.exit("apply.py: URL do FFmpeg nao encontrada em dependencies.rs")
+    d = d.replace(old_url, '"{}",\n            "' + ff_url + '"')
+    d = d.replace('deps_path.join("ffmpeg-n7.1-latest-win64-gpl-shared-7.1")',
+                  'deps_path.join("' + os.environ["DEPTH3D_FFMPEG_DIR"] + '")')
+    dp.write_text(d, encoding="utf-8")
+    print("Depth3D: FFmpeg ->", ff_url)
+
 if "#include <cstdlib>" not in s:
     s = "#include <cstdlib>\n" + s
 p.write_text(s, encoding="utf-8")
