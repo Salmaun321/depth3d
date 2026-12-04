@@ -55,6 +55,7 @@ struct Settings {
     int flow = 0, aiEvery = 1, subSize = 100, wifiLL = 1;
     int ambRes = 1;         // 0 = 128x64 ... 3 = 1024x512
     int hud = 0;            // mostrar latencia
+    int ambHz = 0;          // atualizacoes do ambiente por segundo (0 = automatico)
     int ambMode = 0, ambLum = 0;  // cores: 0 da borda, 1 invertidas; brilho: 0 normal, 1 inverso do mais escuro, 2 media
     // modo do servidor (aplicado reiniciando o servidor)
     int srvRes = 0, srvFps = 60, srvMbps = 150, srvInput = 0;
@@ -597,6 +598,7 @@ static void loadSettings(App& s) {
         else if (k == "wifiLL") t.wifiLL = (int)v;
         else if (k == "ambRes") t.ambRes = (int)clampf(v, 0, 3);
         else if (k == "hud") t.hud = (int)v;
+        else if (k == "ambHz") t.ambHz = (int)clampf(v, 0, 60);
         else if (k == "ambMode") t.ambMode = (int)clampf(v, 0, 1);
         else if (k == "ambLum") t.ambLum = (int)clampf(v, 0, 2);
         else if (k == "srvRes") t.srvRes = (int)clampf(v, 0, 2);
@@ -612,9 +614,9 @@ static void saveSettings(App& s) {
     if (!f) return;
     const Settings& t = s.set;
     fprintf(f, "width %f\ndistance %f\ncurve %f\nbg %d\nbright %f\ncontrast %f\nsat %f\ngamma %f\nsharp %f\n"
-               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nhud %d\nambMode %d\nambLum %d\nsrvRes %d\nsrvFps %d\nsrvMbps %d\nsrvInput %d\n",
+               "bars %d\nambBlur %f\nambBright %f\nflow %d\naiEvery %d\nsubSize %d\nwifiLL %d\nambRes %d\nhud %d\nambHz %d\nambMode %d\nambLum %d\nsrvRes %d\nsrvFps %d\nsrvMbps %d\nsrvInput %d\n",
             t.width, t.distance, t.curve, t.bg, t.bright, t.contrast, t.sat, t.gamma, t.sharp, t.bars, t.ambBlur,
-            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.hud, t.ambMode, t.ambLum, t.srvRes, t.srvFps, t.srvMbps, t.srvInput);
+            t.ambBright, t.flow, t.aiEvery, t.subSize, t.wifiLL, t.ambRes, t.hud, t.ambHz, t.ambMode, t.ambLum, t.srvRes, t.srvFps, t.srvMbps, t.srvInput);
     fclose(f);
 }
 
@@ -706,6 +708,7 @@ static void sendPic(App& s) {
     p.subSize = (uint8_t)t.subSize;
     p.ambRes = (uint8_t)t.ambRes;
     p.ambMode = (uint8_t)t.ambMode;
+    p.ambHz = (uint8_t)t.ambHz;
     p.ambLum = (uint8_t)t.ambLum;
     ScreenGeo g = screenGeo(s);
     const float d = t.distance;
@@ -910,6 +913,21 @@ static std::vector<Item> buildItems(App& s) {
         }
         case P_AMBIENT:
             it.push_back({"Fundo (botão A)", kBgNames[t.bg], [&s](int d) { s.set.bg = (s.set.bg + d + kNumBg) % kNumBg; s.settingsDirty = true; }, nullptr});
+            {
+                static const int kHz[] = {0, 1, 2, 5, 10, 15, 30, 45, 60};
+                int hi = 0;
+                for (int k = 0; k < 9; ++k) if (kHz[k] == t.ambHz) hi = k;
+                std::string hv = t.ambHz ? std::to_string(t.ambHz) + " por segundo" : "Automático";
+                // banda aproximada: RGB do panorama x taxa
+                const int aw = proto::ambWidth(t.ambRes);
+                const double mbps = aw * (aw / 2) * 3.0 * 8 * (t.ambHz ? t.ambHz : 0) / 1e6;
+                if (mbps >= 1) hv += " (~" + std::to_string((int)lround(mbps)) + " Mbps)";
+                it.push_back({"Atualização", hv, [&s, hi](int d) {
+                    static const int kHz2[] = {0, 1, 2, 5, 10, 15, 30, 45, 60};
+                    s.set.ambHz = kHz2[std::max(0, std::min(8, hi + d))];
+                    s.settingsDirty = true;
+                }, nullptr});
+            }
             it.push_back({"Cores", t.ambMode ? "Invertidas" : "Da borda",
                           [&s](int) { s.set.ambMode ^= 1; s.settingsDirty = true; }, nullptr});
             {

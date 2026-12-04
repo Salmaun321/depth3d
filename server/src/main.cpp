@@ -734,7 +734,8 @@ int main(int argc, char** argv) {
         }
         // ate ~15 por segundo, limitado a ~1,5 MB/s (1024x512 = 1,5 MB: ~1 por segundo)
         const int aw = proto::ambWidth(pic.ambRes);
-        const double ambHz = std::min(15.0, 1.5e6 / (aw * (aw / 2) * 3.0));
+        // automatico: ate 15/s limitado a ~1,5 MB/s; escolhido no Pico: o valor pedido (ate o fps do stream)
+        const double ambHz = pic.ambHz ? std::min<double>(pic.ambHz, fps) : std::min(15.0, 1.5e6 / (aw * (aw / 2) * 3.0));
         const int ambEvery = std::max(1, (int)lround(fps / ambHz));
         if (pic.ambient && frameNo % ambEvery == 0) amb.launch(texL, rect, pic, postParams(), stream);
         else if (!pic.ambient && frameNo % std::max(1, fps / 2) == 0) sendRect(net, rect, nullptr);

@@ -91,6 +91,8 @@ struct PicCfg {
     uint8_t ambRes;   // resolucao do panorama ambiente: 0 = 128x64, 1 = 256x128, 2 = 512x256, 3 = 1024x512
     uint8_t ambMode;  // cores: 0 = da borda, 1 = invertidas (matiz oposta)
     uint8_t ambLum;   // brilho: 0 = normal, 1 = inverso do ponto mais escuro, 2 = media de luminosidade da tela
+    uint8_t ambHz;    // atualizacoes do panorama por segundo (0 = automatico: ate 15, limitado pela banda)
+    uint8_t pad2[3];
 };
 
 // Prefixo do panorama ambiente. rect = area util da imagem (sem barras pretas), 0..65535 por olho.
@@ -122,7 +124,7 @@ struct StatusMsg {
 };
 #pragma pack(pop)
 static_assert(sizeof(Header) == 24, "Header deve ter 24 bytes");
-static_assert(sizeof(PicCfg) == 44, "PicCfg deve ter 44 bytes");
+static_assert(sizeof(PicCfg) == 48, "PicCfg deve ter 48 bytes");
 static_assert(sizeof(StatusMsg) == 128, "StatusMsg deve ter 128 bytes");
 
 }  // namespace proto
