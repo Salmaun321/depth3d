@@ -45,6 +45,9 @@ jobs:
         with:
           args: install zip unzip pkgconfiglite
 
+      - name: Instalar o cargo-about (com as versoes travadas dele)
+        run: cargo install cargo-about --version 0.6.4 --locked
+
       - name: Compilar e empacotar o streamer
         working-directory: alvr-src
         env:
