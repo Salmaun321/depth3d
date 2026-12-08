@@ -13,6 +13,8 @@ extern "C" {
 #include <libswscale/swscale.h>
 #include <libavutil/dict.h>
 #include <libavcodec/bsf.h>
+#include <libavutil/spherical.h>
+#include <libavutil/stereo3d.h>
 }
 #include <filesystem>
 
@@ -52,6 +54,35 @@ static SrcLayout detectLayout(const std::string& path, int w, int h) {
     if (has({"OU", "TB", "TAB"})) return ar < 1.2f ? SrcLayout::OU : SrcLayout::HalfOU;
     if (ar > 3.0f) return SrcLayout::SBS;  // ex.: 3840x1080 sem nome
     return SrcLayout::Mono2D;
+}
+
+// Video imersivo (equiretangular): 0 = comum (tela plana), 1 = VR180, 2 = VR360.
+// Usa os metadados esfericos do arquivo (sv3d/st3d) e, sem eles, o nome (VR180, 180, LR180, 3DH, VR360, 360, TB360, 3DV...).
+static int detectProj(const std::string& path, const AVStream* vs) {
+    const AVCodecParameters* p = vs->codecpar;
+    if (const AVPacketSideData* sd = av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_SPHERICAL)) {
+        const auto* m = (const AVSphericalMapping*)sd->data;
+        if (m->projection == AV_SPHERICAL_HALF_EQUIRECTANGULAR) return 1;
+        if (m->projection == AV_SPHERICAL_EQUIRECTANGULAR || m->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
+            const double cover = 1.0 - ((double)m->bound_left + (double)m->bound_right) / 4294967296.0;
+            return cover < 0.75 ? 1 : 2;
+        }
+    }
+    std::string name = path.substr(path.find_last_of("/\\") + 1);
+    std::vector<std::string> tok;
+    std::string cur;
+    for (char ch : name) {
+        if (isalnum((unsigned char)ch)) cur += (char)toupper((unsigned char)ch);
+        else { if (!cur.empty()) tok.push_back(cur); cur.clear(); }
+    }
+    if (!cur.empty()) tok.push_back(cur);
+    for (auto& t : tok) {
+        for (const char* k : {"180", "VR180", "LR180", "SBS180", "180SBS", "180LR", "180X180", "3DH", "TB180", "180TB"})
+            if (t == k) return 1;
+        for (const char* k : {"360", "VR360", "TB360", "360TB", "OU360", "360OU", "3DV", "MONO360", "360MONO", "LR360", "360LR"})
+            if (t == k) return 2;
+    }
+    return 0;
 }
 
 static AVPixelFormat pickFormat(AVCodecContext*, const AVPixelFormat* fmts) {
@@ -100,6 +131,23 @@ bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eye
     else if (layoutOpt == "ou") layout_ = SrcLayout::OU;
     else if (layoutOpt == "hou") layout_ = SrcLayout::HalfOU;
     else layout_ = detectLayout(path, vdec_->width, vdec_->height);
+    proj_ = detectProj(path, vs);
+    if (layoutOpt.empty() || layoutOpt == "auto") {
+        // Formato estereo dos metadados (st3d); senao, videos VR seguem o padrao comum:
+        // VR180 lado a lado (2:1), VR360 cima/embaixo quando o quadro e quase quadrado.
+        const float ar = (float)vdec_->width / std::max(1, vdec_->height);
+        const AVCodecParameters* cp = vs->codecpar;
+        const AVPacketSideData* st = av_packet_side_data_get(cp->coded_side_data, cp->nb_coded_side_data, AV_PKT_DATA_STEREO3D);
+        if (st && layout_ == SrcLayout::Mono2D) {
+            const auto* s3 = (const AVStereo3D*)st->data;
+            if (s3->type == AV_STEREO3D_SIDEBYSIDE) layout_ = (proj_ || ar > 2.5f) ? SrcLayout::SBS : SrcLayout::HalfSBS;
+            else if (s3->type == AV_STEREO3D_TOPBOTTOM) layout_ = (proj_ || ar < 1.2f) ? SrcLayout::OU : SrcLayout::HalfOU;
+        } else if (!st && layout_ == SrcLayout::Mono2D && proj_ == 1 && ar > 1.6f) {
+            layout_ = SrcLayout::SBS;
+        } else if (!st && layout_ == SrcLayout::Mono2D && proj_ == 2 && ar < 1.3f) {
+            layout_ = SrcLayout::OU;
+        }
+    }
 
     // Audio
     const AVCodec* ac = nullptr;
@@ -143,8 +191,8 @@ bool VideoSource::open(const std::string& path, CUcontext ctx, int eyeW, int eye
     frame_ = av_frame_alloc();
     aframe_ = av_frame_alloc();
     pkt_ = av_packet_alloc();
-    printf("Video: %dx%d @ %.3f fps, %s, decodificacao %s, audio %s\n", vdec_->width, vdec_->height, fps_,
-           layoutName(layout_), vdec_->hw_device_ctx ? "NVDEC (GPU)" : "software",
+    printf("Video: %dx%d @ %.3f fps, %s%s, decodificacao %s, audio %s\n", vdec_->width, vdec_->height, fps_,
+           layoutName(layout_), proj_ == 1 ? ", VR180" : proj_ == 2 ? ", VR360" : "", vdec_->hw_device_ctx ? "NVDEC (GPU)" : "software",
            adec_ ? "sim" : "nao");
     return true;
 }
@@ -243,6 +291,7 @@ bool VideoSource::convertVideo(AVFrame* f, cudaStream_t s) {
     }
 
     auto region = [&](int i, int x0, int y0, int rw, int rh, float aspect) {
+        if (fill_) aspect = (float)eyeW_ / eyeH_;  // VR: o olho inteiro e a imagem esferica (sem barras)
         float dw = (float)eyeW_, dh = (float)eyeH_;
         if (aspect > (float)eyeW_ / eyeH_) dh = eyeW_ / aspect; else dw = eyeH_ * aspect;
         rect_[0] = (eyeW_ - dw) * 0.5f / eyeW_;

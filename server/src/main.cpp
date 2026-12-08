@@ -59,7 +59,8 @@ struct Config {
     int preset = 4;        // NVENC P1 (rapido) .. P7 (qualidade)
     int aiEvery = 1;       // intervalo minimo (em frames) entre execucoes da IA de profundidade
     bool flow = true;      // optical flow para levar a profundidade entre frames
-    int input = 0;         // 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
+    int input = 0;         // 0 = 2D (IA), 1 = Half SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade), 4 = Full SBS
+    int proj = 0;          // projecao: 0 = automatica (player detecta no arquivo), 1 = plana, 2 = VR180, 3 = VR360
     int depthReversed = -1;  // jogo: -1 automatico, 0 normal, 1 invertido
     bool depthFlip = false;  // jogo: depth de cabeca para baixo
     float depthCurve = 0.5f; // jogo: < 1 realca o cenario distante (o mais perto costuma ser a arma/maos)
@@ -99,7 +100,12 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--no-passthrough") c.passthrough = false;
         else if (a == "--input") {
             std::string m = next();
-            c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "ou" || m == "tb" || m == "hou") ? 2 : (m == "game" || m == "jogo") ? 3 : 0;
+            c.input = (m == "sbs" || m == "hsbs") ? 1 : (m == "fsbs" || m == "fullsbs") ? 4 : (m == "ou" || m == "tb" || m == "hou") ? 2
+                    : (m == "game" || m == "jogo") ? 3 : 0;
+        }
+        else if (a == "--proj") {
+            std::string m = next();
+            c.proj = (m == "flat" || m == "plana") ? 1 : (m == "180" || m == "vr180") ? 2 : (m == "360" || m == "vr360") ? 3 : 0;
         }
         else if (a == "--depth-reversed") { std::string m = next(); c.depthReversed = m == "1" ? 1 : m == "0" ? 0 : -1; }
         else if (a == "--depth-flip") c.depthFlip = true;
@@ -123,7 +129,15 @@ static bool keyPressed(int vk) {
     return hit;
 }
 
-struct Commands { bool quit = false, toggle2d = false, playPause = false, cfgChanged = false, passChanged = false; int seek = 0; };
+struct Commands { bool quit = false, toggle2d = false, playPause = false, cfgChanged = false, passChanged = false;
+                  bool projChanged = false, layoutChanged = false; int seek = 0; };
+
+// Formato do arquivo no player, como o Pico escolhe (indice de StreamCfg::layout).
+static const char* kLayoutOpts[6] = {"auto", "2d", "sbs", "hsbs", "ou", "hou"};
+static int layoutIndex(const std::string& l) {
+    for (int i = 1; i < 6; ++i) if (l == kLayoutOpts[i]) return i;
+    return 0;
+}
 
 static Commands handleKeys(Config& c, UdpServer& net) {
     Commands cmd;
@@ -148,6 +162,17 @@ static Commands handleKeys(Config& c, UdpServer& net) {
         c.autoRate = sc.autoRate != 0;
         c.passthrough = sc.passthrough != 0;
         if (sc.mbps >= 20 && sc.mbps <= 500) c.mbps = sc.mbps;
+        if (sc.proj <= 3 && sc.proj != c.proj) {
+            c.proj = sc.proj;
+            cmd.projChanged = true;
+            static const char* pn[4] = {"automatica", "plana", "VR180", "VR360"};
+            printf("Projecao: %s\n", pn[c.proj]);
+        }
+        if (sc.layout <= 5 && (int)sc.layout != layoutIndex(c.layout)) {
+            c.layout = kLayoutOpts[sc.layout];
+            cmd.layoutChanged = true;
+            printf("Formato do video no player: %s\n", c.layout.c_str());
+        }
         cmd.cfgChanged = true;
         cmd.passChanged = passOld != c.passthrough;
         changed = true;
@@ -665,6 +690,7 @@ int main() {
     // Ajustes atuais -> Pico (menu "Ajustes 3D e stream"), 1x por segundo ou logo apos uma mudanca.
     auto lastCfg = clk::now() - std::chrono::seconds(10);
     bool passActive = false;
+    int projOn = 0, layoutOn = 0;  // projecao em uso (0 plana, 1 VR180, 2 VR360) e formato do arquivo no player
     auto syncCfg = [&](bool force) {
         if (!force && clk::now() - lastCfg < std::chrono::seconds(1)) return;
         lastCfg = clk::now();
@@ -673,6 +699,10 @@ int main() {
         sc.swap = c.swapEyes; sc.autoRate = c.autoRate; sc.passthrough = c.passthrough;
         sc.mbps = (uint16_t)c.mbps;
         sc.curMbps = passActive ? 0 : (uint16_t)std::max(0, rate.cur.load());
+        sc.proj = (uint8_t)c.proj;
+        sc.projOn = (uint8_t)projOn;
+        sc.layout = (uint8_t)layoutIndex(c.layout);
+        sc.layoutOn = (uint8_t)layoutOn;
         net.sendCfg(sc);
     };
     auto toggle2d = [&] {
@@ -721,21 +751,27 @@ int main() {
             if (!net.hasClient()) { Sleep(50); pipe.reset = true; forceIdr = true; next = clk::now(); continue; }
             rate.update(c, net);
             stats.target = c.autoRate ? rate.cur.load() : 0;
+            {
+                const int p = (c.input == 3 || c.proj <= 1) ? 0 : c.proj - 1;  // jogo e "automatica": tela plana
+                if (p != projOn) { projOn = p; pipe.reset = true; forceIdr = true; cmd.cfgChanged = true; }
+                layoutOn = 0;
+            }
             syncCfg(cmd.cfgChanged);
             {
                 const int im = net.cmdInputMode.exchange(-1);
-                if (im >= 0 && im <= 3 && im != c.input) {
+                if (im >= 0 && im <= 4 && im != c.input) {
                     c.input = im;
                     pipe.reset = true;
                     forceIdr = true;
                     lastStatus = clk::now() - std::chrono::seconds(5);
-                    static const char* names[4] = {"2D (a IA converte para 3D)", "ja em SBS (lado a lado)", "ja em cima/embaixo",
-                                                   "jogo (depth do ReShade)"};
+                    static const char* names[5] = {"2D (a IA converte para 3D)", "Half SBS (lado a lado comprimido)", "ja em cima/embaixo",
+                                                   "jogo (depth do ReShade)", "Full SBS (lado a lado completo)"};
                     printf("Fonte da area de trabalho: %s\n", names[im]);
                 }
             }
             if (clk::now() - lastStatus > std::chrono::seconds(1)) {
-                uint8_t fl = c.input == 1 ? proto::ST_INPUT_SBS : c.input == 2 ? proto::ST_INPUT_OU : c.input == 3 ? proto::ST_INPUT_GAME : 0;
+                uint8_t fl = c.input == 1 ? proto::ST_INPUT_SBS : c.input == 4 ? (proto::ST_INPUT_SBS | proto::ST_INPUT_FULL)
+                           : c.input == 2 ? proto::ST_INPUT_OU : c.input == 3 ? proto::ST_INPUT_GAME : 0;
                 if (c.input == 3 && gameLive) fl |= proto::ST_GAME_LIVE;
                 net.sendStatus(0, 0, fl, "");
                 lastStatus = clk::now();
@@ -804,16 +840,33 @@ int main() {
             }
             cudaTextureObject_t tex = makeTexture(arr);
             static const float full[4] = {0, 0, 1, 1};
-            if (c.input == 1) {         // ja em SBS: metade esquerda -> olho esquerdo, direita -> direito
-                launchCopyRegion(tex, 0.f, 0.f, 0.5f, 1.f, pipe.out[buf], pipe.pitch, W, H, 0, stream);
-                if (!c.mode2d) launchCopyRegion(tex, 0.5f, 0.f, 1.f, 1.f, pipe.out[buf], pipe.pitch, W, H, W, stream);
-                static const float left[4] = {0, 0, 0.5f, 1};
-                sendAmbientEx(tex, left, full);
-            } else if (c.input == 2) {  // ja em cima/embaixo
-                launchCopyRegion(tex, 0.f, 0.f, 1.f, 0.5f, pipe.out[buf], pipe.pitch, W, H, 0, stream);
-                if (!c.mode2d) launchCopyRegion(tex, 0.f, 0.5f, 1.f, 1.f, pipe.out[buf], pipe.pitch, W, H, W, stream);
-                static const float top[4] = {0, 0, 1, 0.5f};
-                sendAmbientEx(tex, top, full);
+            // Area da tela com o video e o recorte de cada olho. Half SBS / cima-embaixo em tela plana usam a tela
+            // inteira (como antes). Full SBS: cada olho tem a proporcao inteira (16:9 na tela plana), entao o quadro
+            // 32:9 aparece com barras no monitor e so essa faixa e usada. VR: o quadro tem a proporcao do formato
+            // equiretangular (VR180 = 1:1 por olho, VR360 = 2:1 por olho), encaixado no monitor.
+            bool monoOut = c.mode2d;
+            bool sbsCut = c.input == 1 || c.input == 4, ouCut = c.input == 2;
+            float rc[4] = {0, 0, 1, 1};
+            if (projOn || c.input == 4) {
+                const float eyeA = projOn == 1 ? 1.f : projOn == 2 ? 2.f : 16.f / 9.f;
+                float fa = eyeA;                          // 2D (mono) ou Half SBS: o quadro tem a proporcao de um olho
+                if (c.input == 4) fa = eyeA * 2.f;        // Full SBS: dois olhos inteiros lado a lado
+                else if (c.input == 2) fa = eyeA * 0.5f;  // VR cima/embaixo (VR360 3D costuma ser 1:1)
+                const float ma = (float)cap.width() / std::max(1, cap.height());
+                if (fa > ma) { const float h = ma / fa; rc[1] = (1.f - h) * 0.5f; rc[3] = 1.f - rc[1]; }
+                else { const float w = fa / ma; rc[0] = (1.f - w) * 0.5f; rc[2] = 1.f - rc[0]; }
+            }
+            if (sbsCut || ouCut) {
+                float l[4] = {rc[0], rc[1], rc[2], rc[3]}, r[4] = {rc[0], rc[1], rc[2], rc[3]};
+                if (sbsCut) { l[2] = r[0] = (rc[0] + rc[2]) * 0.5f; }
+                else { l[3] = r[1] = (rc[1] + rc[3]) * 0.5f; }
+                launchCopyRegion(tex, l[0], l[1], l[2], l[3], pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                if (!monoOut) launchCopyRegion(tex, r[0], r[1], r[2], r[3], pipe.out[buf], pipe.pitch, W, H, W, stream);
+                sendAmbientEx(tex, l, full);
+            } else if (projOn) {  // video VR 2D: a mesma imagem esferica nos dois olhos (sem IA)
+                monoOut = true;
+                launchCopyRegion(tex, rc[0], rc[1], rc[2], rc[3], pipe.out[buf], pipe.pitch, W, H, 0, stream);
+                sendAmbientEx(tex, rc, full);
             } else {
                 if (c.mode2d) launchCopyToOut(tex, pipe.out[buf], pipe.pitch, W, H, 0, stream);
                 else pipe.convert3D(tex, c, stream, buf);
@@ -824,7 +877,7 @@ int main() {
             cudaGraphicsUnmapResources(1, &capRes, stream);
             double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
 
-            if (!encodeAndSend(buf, c.mode2d, c.fps, procMs, capMs)) return Next::Quit;
+            if (!encodeAndSend(buf, monoOut, c.fps, procMs, capMs)) return Next::Quit;
             stats.print(pipe, net, "");
 
             next += period;
@@ -861,11 +914,21 @@ int main() {
         net.cmdSeek = 0;
         net.cmdDesktop = 0;
 
+        // ---- Projecao (tela plana ou VR) ----
+        // VR: cada olho vira a imagem esferica inteira (sem barras); video VR 2D vai igual nos dois olhos, sem IA.
+        auto applyProj = [&] {
+            projOn = c.proj == 0 ? vid.proj() : c.proj - 1;
+            vid.setFill(projOn > 0);
+            layoutOn = (int)vid.layout() + 1;
+        };
+        applyProj();
+        auto monoOut = [&] { return c.mode2d || (projOn > 0 && !vid.stereo()); };
+
         // ---- Passthrough: video original direto ao Pico ----
         bool pass = false;
         auto setPass = [&](bool want) -> bool {  // true = mudou (o chamador deve reposicionar no keyframe)
             std::string why;
-            if (want && !vid.passEligible(c.mode2d, why)) {
+            if (want && !vid.passEligible(monoOut(), why)) {
                 static std::string lastWhy;
                 if (why != lastWhy) { printf("Video original: nao da para este arquivo (%s); recodificando.\n", why.c_str()); lastWhy = why; }
                 want = false;
@@ -977,7 +1040,19 @@ int main() {
                 stats.target = (c.autoRate && !pass) ? rate.cur.load() : 0;
                 syncCfg(cmd.cfgChanged);
             }
-            if (cmd.toggle2d || cmd.passChanged) {
+            if (cmd.layoutChanged) {  // outro formato 3D: reabre o arquivo no mesmo ponto
+                openPath = file;
+                startPos = started ? position() : lastPts;
+                startSub = vid.subTrack();
+                return Next::Open;
+            }
+            if (cmd.projChanged) {
+                applyProj();
+                pipe.reset = true;
+                forceIdr = true;
+                syncCfg(true);
+            }
+            if (cmd.toggle2d || cmd.passChanged || cmd.projChanged) {
                 if (setPass(c.passthrough) && pass) restartHere();
             }
             if (net.cmdDesktop.exchange(0)) {
@@ -1097,7 +1172,7 @@ int main() {
             if (vid.stereo()) {
                 launchCopyToOut(vid.texLeft(), pipe.out[buf], pipe.pitch, W, H, 0, stream);
                 if (!c.mode2d) launchCopyToOut(vid.texRight(), pipe.out[buf], pipe.pitch, W, H, W, stream);
-            } else if (c.mode2d) {
+            } else if (monoOut()) {
                 launchCopyToOut(vid.texLeft(), pipe.out[buf], pipe.pitch, W, H, 0, stream);
             } else {
                 pipe.convert3D(vid.texLeft(), c, stream, buf);
@@ -1105,7 +1180,7 @@ int main() {
             sendAmbient(vid.texLeft(), vid.contentRect());
             cudaStreamSynchronize(stream);
             double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-            if (!encodeAndSend(buf, c.mode2d, vfps, procMs, capMs)) return Next::Quit;
+            if (!encodeAndSend(buf, monoOut(), vfps, procMs, capMs)) return Next::Quit;
 
             char extra[64], posBuf[32];
             fmtTime(pts, posBuf);

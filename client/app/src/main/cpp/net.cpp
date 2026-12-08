@@ -74,20 +74,6 @@ void Receiver::sendCommand(uint16_t cmd, int32_t arg, const std::string& payload
     sendto(sock_, pkt, sizeof(h) + len, 0, (sockaddr*)&server_, sizeof(server_));
 }
 
-bool Receiver::takeOutpaint(std::vector<uint8_t>& rgb, float rect[4], int& side) {
-    std::lock_guard<std::mutex> lk(infoMx_);
-    if (!opAsm_.ready) return false;
-    opAsm_.ready = false;
-    if (opAsm_.out.size() < 20) return false;
-    uint32_t s = 0;
-    memcpy(&s, opAsm_.out.data() + 16, 4);
-    if (s < 16 || s > (uint32_t)kOpMaxSize || opAsm_.out.size() != 20 + (size_t)s * s * 3) return false;
-    memcpy(rect, opAsm_.out.data(), 16);
-    rgb.assign(opAsm_.out.begin() + 20, opAsm_.out.end());
-    side = (int)s;
-    return true;
-}
-
 bool Receiver::cfg(proto::StreamCfg& c, uint32_t& seq) {
     std::lock_guard<std::mutex> lk(infoMx_);
     if (!cfgValid_) return false;
@@ -358,7 +344,6 @@ void Receiver::onPacket(const uint8_t* p, int n, const sockaddr_in& from) {
     if (h.type == PKT_LIST) { onList(h, p + sizeof(Header)); return; }
     if (h.type == PKT_SUB) { std::lock_guard<std::mutex> lk(infoMx_); subAsm_.add(h, p + sizeof(Header)); return; }
     if (h.type == PKT_SUBTRACKS) { std::lock_guard<std::mutex> lk(infoMx_); tracksAsm_.add(h, p + sizeof(Header)); return; }
-    if (h.type == PKT_OUTPAINT) { std::lock_guard<std::mutex> lk(infoMx_); opAsm_.add(h, p + sizeof(Header)); return; }
     if (h.type == PKT_PONG && h.len >= 16) {
         uint64_t cli, srv;
         memcpy(&cli, p + sizeof(Header), 8);

@@ -40,6 +40,10 @@ public:
     // Area util do canvas (sem as barras pretas), normalizada 0..1: u0, v0, u1, v1.
     const float* contentRect() const { return rect_; }
     double duration() const { return duration_; }
+    // Video imersivo detectado no arquivo: 0 = comum, 1 = VR180, 2 = VR360.
+    int proj() const { return proj_; }
+    // VR: estica cada olho para o canvas inteiro (sem barras pretas nem correcao de proporcao).
+    void setFill(bool on) { fill_ = on; }
 
     // ---- Legendas ----
     struct SubTrack { std::string label; int stream = -1; std::string extPath; };
@@ -92,6 +96,8 @@ private:
     SrcLayout layout_ = SrcLayout::Mono2D;
     int eyeW_ = 0, eyeH_ = 0;
     float rect_[4] = {0, 0, 1, 1};
+    int proj_ = 0;
+    bool fill_ = false;
     int hdrLogged_ = 0;
     cudaArray_t canvas_[2] = {};
     cudaSurfaceObject_t surf_[2] = {};

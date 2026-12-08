@@ -64,7 +64,9 @@ struct SubHeader { uint8_t type; uint8_t rects; uint16_t reserved; };
 constexpr int kAmbW = 64, kAmbH = 36, kAmbRowsPerPkt = 7;
 
 // Status
-enum : uint8_t { ST_PLAYER = 1, ST_PAUSED = 2, ST_INPUT_SBS = 4, ST_INPUT_OU = 8, ST_INPUT_GAME = 16, ST_GAME_LIVE = 32 };
+// ST_INPUT_FULL (com ST_INPUT_SBS): area de trabalho em Full SBS (cada olho com a proporcao inteira).
+enum : uint8_t { ST_PLAYER = 1, ST_PAUSED = 2, ST_INPUT_SBS = 4, ST_INPUT_OU = 8, ST_INPUT_GAME = 16, ST_GAME_LIVE = 32,
+                 ST_INPUT_FULL = 64 };
 
 enum : uint16_t {
     CMD_TOGGLE_2D  = 1,  // alterna 2D/3D
@@ -76,7 +78,8 @@ enum : uint16_t {
     CMD_SUB_LIST   = 7,  // pede a lista de faixas de legenda (frameId = id do pedido)
     CMD_SUB_SET    = 8,  // escolhe a faixa de legenda (frameId = indice; -1 = desligada)
     CMD_RESUME     = 9,  // volta ao ultimo video, no ponto em que parou
-    CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA), 1 = ja em SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade)
+    CMD_INPUT_MODE = 10, // area de trabalho: 0 = 2D (IA), 1 = Half SBS, 2 = ja em cima/embaixo, 3 = jogo (depth do ReShade),
+                         //                   4 = Full SBS
     CMD_SET_CFG    = 11, // payload = StreamCfg (ajustes 3D e de stream feitos no Pico)
     CMD_GLOBE      = 12, // (nao usado mais)
     CMD_PIC        = 13, // payload = PicCfg: ajustes de imagem aplicados no PC antes do NVENC
@@ -95,7 +98,6 @@ struct PicCfg {
     uint32_t reserved;
 };
 #pragma pack(pop)
-constexpr int kOpMaxSize = 512;  // maior tela do outpaint enviada ao Pico (segue a resolucao do LaMa: 128..512)
 
 // Ajustes 3D / stream controlaveis pelo Pico (o servidor e a referencia e reenvia os valores atuais).
 #pragma pack(push, 1)
@@ -104,17 +106,18 @@ struct StreamCfg {
     float conv;       // convergencia: profundidade no plano da tela (0 = longe .. 1 = perto)
     float curve;      // jogo: curva de profundidade (0.1 .. 2)
     uint8_t swap;     // olhos invertidos
-    uint8_t focus;    // mais bits no centro da imagem
+    uint8_t proj;     // projecao pedida: 0 = automatica, 1 = plana, 2 = VR180, 3 = VR360
     uint8_t autoRate; // bitrate automatico
     uint8_t passthrough; // player: envia o video original do arquivo quando o Pico consegue decodificar
     uint16_t mbps;    // bitrate maximo (fixo se autoRate = 0)
     uint16_t curMbps; // servidor -> cliente: bitrate em uso agora (0 = video original, sem recodificar)
-    uint8_t outpaint; // globo ambiente preenchido pela IA (LaMa)
-    uint8_t outpaintOk; // servidor -> cliente: resolucoes do LaMa disponiveis (bit0 256, bit1 384, bit2 512, bit3 768)
-    uint16_t lamaSize;  // resolucao do LaMa (256/384/512/768); servidor -> cliente: a pedida (lamaActive = a carregada)
-    uint8_t lamaHz;     // execucoes do LaMa por segundo (2..15)
-    uint8_t lamaArea;   // area inventada em volta da imagem (0..100)
-    uint16_t lamaActive;  // servidor -> cliente: resolucao carregada agora (0 = nenhuma / carregando)
+    uint8_t projOn;   // servidor -> cliente: projecao em uso agora (0 = plana, 1 = VR180, 2 = VR360)
+    uint8_t reserved1;
+    uint16_t reserved2;
+    uint8_t layout;   // player: formato do arquivo pedido (0 = auto, 1 = 2D, 2 = Full SBS, 3 = Half SBS,
+                      //         4 = cima/embaixo, 5 = cima/embaixo comprimido)
+    uint8_t layoutOn; // servidor -> cliente: formato em uso no player (1..5 como acima; 0 = fora do player)
+    uint16_t reserved3;
 };
 #pragma pack(pop)
 

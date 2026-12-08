@@ -77,7 +77,7 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 
 ## 5. Opções do servidor (linha de comando)
 
-`--monitor N`, `--res WxH`, `--fps N`, `--mbps N` (máximo; padrão do código 180, .bat usam 150), `--8bit`, `--engine arq`, `--disp px` (força 3D, padrão 60), `--conv 0..1` (0,35), `--smooth`, `--swap`, `--link Mbps` (ritmo de envio, 450), `--2d`, `--no-audio`, `--play arq`, `--layout auto|sbs|ou|…`, `--audio-delay ms`, `--loop`, `--media pasta` (repetível), `--preset 1..7` (4), `--ai-every N`, `--no-flow`, `--fixed-rate`/`--no-auto-rate`, `--no-passthrough`, `--input 2d|sbs|ou|game`, `--depth-reversed`, `--depth-flip`, `--depth-curve`.
+`--proj auto|flat|180|360` (projeção; auto = o player detecta VR pelos metadados esféricos ou pelo nome), `--monitor N`, `--res WxH`, `--fps N`, `--mbps N` (máximo; padrão do código 180, .bat usam 150), `--8bit`, `--engine arq`, `--disp px` (força 3D, padrão 60), `--conv 0..1` (0,35), `--smooth`, `--swap`, `--link Mbps` (ritmo de envio, 450), `--2d`, `--no-audio`, `--play arq`, `--layout auto|sbs|ou|…`, `--audio-delay ms`, `--loop`, `--media pasta` (repetível), `--preset 1..7` (4), `--ai-every N`, `--no-flow`, `--fixed-rate`/`--no-auto-rate`, `--no-passthrough`, `--input 2d|sbs(=Half)|fsbs(=Full)|ou|game`, `--depth-reversed`, `--depth-flip`, `--depth-curve`.
 
 **Atalhos Ctrl+Alt:**
 - setas: força e convergência;
@@ -100,12 +100,14 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 - **Comandos:**
   - TOGGLE_2D 1, PLAY_PAUSE 2, SEEK 3, LIST 4, OPEN 5, DESKTOP 6;
   - SUB_LIST 7, SUB_SET 8, RESUME 9;
-  - INPUT_MODE 10 (0 IA, 1 SBS, 2 OU, 3 jogo);
+  - INPUT_MODE 10 (0 IA, 1 Half SBS, 2 OU, 3 jogo, 4 Full SBS; status com `ST_INPUT_SBS|ST_INPUT_FULL` para Full);
   - SET_CFG 11 (payload `StreamCfg`);
   - GLOBE 12 (não usado mais);
   - PIC 13 (payload `PicCfg`: ajustes de imagem aplicados no PC).
 - **Flags de vídeo:** KEYFRAME 1, MONO 2, RECOVERY 4, RETRANS 8, H264 16, OU 32, FILE 64, HALF 128. Formato/tamanho são capturados por frame no `submit`.
-- **`StreamCfg`:** disp, conv, curve, swap, autoRate, passthrough, mbps (máximo), curMbps. Os campos `focus` e de LaMa existem mas não são usados.
+- **`StreamCfg`:** disp, conv, curve, swap, autoRate, passthrough, mbps (máximo), curMbps,
+  `proj` (0 auto, 1 plana, 2 VR180, 3 VR360) / `projOn` (em uso: 0 plana, 1 VR180, 2 VR360),
+  `layout` (player: 0 auto, 1 2D, 2 Full SBS, 3 Half SBS, 4 OU, 5 Half OU) / `layoutOn` (em uso no player; 0 fora dele).
 
 ## 7. App do Pico — controles e recursos
 
@@ -129,6 +131,20 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 - **Nitidez:** CAS numa 2ª passada.
 - **Upscaling:** bicúbico, só com nitidez > 0 e stream abaixo de 5120x1440.
 - **Configurações salvas:** arquivo de texto com 15 campos (largura, distância, curva, fundo, brilho, contraste, saturação, AA (não usado), gama, HUD, boost, cmpColor, barCrop, nitidez, borda suave).
+
+## 7b. VR180 / VR360
+
+- **Servidor:** projeção efetiva = escolha do Pico; em "automática" o player usa `VideoSource::proj()` (metadados `sv3d`/`st3d`
+  do FFmpeg ou nome: VR180, 180, LR180, 3DH, VR360, 360, TB360, 3DV…). Em VR o canvas de cada olho é esticado inteiro
+  (`setFill`, sem barras) e vídeo VR 2D vai igual nos dois olhos, sem IA (`monoOut`). Sem metadados estéreo, VR180 2:1 → SBS
+  e VR360 quase quadrado → cima/embaixo.
+- **Área de trabalho:** Full SBS usa só a faixa 32:9 (16:9 por olho) encaixada no monitor; em VR o quadro é encaixado pela
+  proporção equiretangular (VR180 1:1 por olho, VR360 2:1 por olho; cima/embaixo VR = 3D completo). Jogo é sempre plano.
+- **Pico:** em VR desenha cada olho nos pixels nativos (sem upscaling, barras ou borda suave) e usa camadas
+  `XR_KHR_composition_layer_equirect2` (raio 20 m). Sem a extensão, desenha a esfera numa camada de projeção a cada frame
+  (`renderVrFallback`, lê direto da textura do vídeo). Analógico direito para os lados gira a esfera; B volta para a frente.
+- **Menu 3D e stream:** linhas "Projeção" e "Formato do vídeo (player)"; mudar o formato reabre o arquivo no mesmo ponto.
+  A fonte da área de trabalho cicla 2D → Full SBS → Half SBS → cima/embaixo → jogo.
 
 ## 8. Decisões e lições (importante)
 

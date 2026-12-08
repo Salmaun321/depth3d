@@ -110,6 +110,13 @@ struct App {
     std::string settingsPath;
     bool settingsDirty = false;
     bool hasCylinder = false;
+    bool hasEquirect2 = false;  // camada esferica do compositor (VR180/VR360)
+    float vrYaw = 0.f;          // VR: giro da esfera (analogico direito para os lados)
+    // VR sem a camada esferica: a esfera e desenhada aqui numa camada de projecao, a cada frame
+    GLuint vrProg = 0;
+    GLint locVrRot = -1, locVrTan = -1, locVrSpan = -1, locVrEye = -1, locVrMono = -1, locVrOu = -1, locVrScale = -1,
+          locVrFlipV = -1, locVrLin = -1, locVrPic = -1, locVrGamma = -1;
+    float recH = 2160.f;
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction actStickR = XR_NULL_HANDLE, actStickL = XR_NULL_HANDLE, actA = XR_NULL_HANDLE, actB = XR_NULL_HANDLE;
     XrAction actX = XR_NULL_HANDLE, actY = XR_NULL_HANDLE;
@@ -128,7 +135,7 @@ struct App {
 
     // Swapchains auxiliares (ambiente, barra de andamento, navegador)
     struct Sc { XrSwapchain sc = XR_NULL_HANDLE; std::vector<GLuint> fbos; int w = 0, h = 0; };
-    Sc ambSc, barSc, uiSc, subSc, hudSc;
+    Sc ambSc, barSc, uiSc, subSc, hudSc, vrSc;
     // Wi-Fi (Android, via JNI) e sobreposicao de estatisticas
     JNIEnv* env = nullptr;
     jobject wifiMgr = nullptr, wifiLock = nullptr;
@@ -201,6 +208,8 @@ struct App {
     EGLImageKHR curEglImage = EGL_NO_IMAGE_KHR;
 };
 static void effRect(const App& s, float r[4]);
+// Projecao em uso (o servidor decide; o Pico escolhe no menu): 0 = tela plana, 1 = VR180, 2 = VR360.
+static int vrMode(const App& s) { return (s.cfgValid && s.cfg.projOn <= 2) ? s.cfg.projOn : 0; }
 
 // ---------------------------------------------------------------- EGL / GL
 
@@ -507,6 +516,58 @@ static bool initGl(App& s) {
     s.locAmbDesat = glGetUniformLocation(s.ambProg, "uDesat");
     s.locAmbCrop = glGetUniformLocation(s.ambProg, "uCrop");
 
+    // VR sem a camada esferica do compositor: para cada pixel do olho, a direcao do olhar vira longitude/latitude
+    // e le direto do video (equiretangular). VR180 = 180 graus na horizontal; fora disso fica preto.
+    const char* vfs = R"(#version 320 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision highp float;
+        uniform samplerExternalOES uTex;
+        uniform mat3 uRot;     // olhar -> esfera (cabeca e giro)
+        uniform vec4 uTan;     // tangentes do campo de visao: esquerda, direita, baixo, cima
+        uniform float uSpan;   // largura horizontal da esfera em radianos (pi ou 2 pi)
+        uniform float uEyeIdx; // 0 = esquerdo, 1 = direito
+        uniform bool uMono;
+        uniform bool uOu;
+        uniform vec2 uScale;
+        uniform bool uFlipV;
+        uniform bool uLin;
+        uniform vec3 uPic;
+        uniform float uGamma;
+        in vec2 vEye;
+        out vec4 o;
+        void main() {
+            vec2 t = vec2(mix(uTan.x, uTan.y, vEye.x), mix(uTan.w, uTan.z, vEye.y));
+            vec3 d = normalize(uRot * vec3(t, -1.0));
+            float lon = atan(d.x, -d.z);
+            float lat = asin(clamp(d.y, -1.0, 1.0));
+            float u = 0.5 + lon / uSpan;
+            if (u < 0.0 || u > 1.0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+            vec2 e = vec2(u, clamp(0.5 - lat / 3.14159265, 0.0, 1.0));
+            vec2 uv = uMono ? e : (uOu ? vec2(e.x, (e.y + uEyeIdx) * 0.5) : vec2((e.x + uEyeIdx) * 0.5, e.y));
+            if (uFlipV) uv.y = 1.0 - uv.y;
+            vec3 c = texture(uTex, uv * uScale).rgb;
+            c = (c - 0.5) * uPic.y + 0.5 + uPic.x;
+            c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPic.z);
+            c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / uGamma));
+            if (uLin) c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), vec3(greaterThan(c, vec3(0.04045))));
+            o = vec4(c, 1.0);
+        })";
+    s.vrProg = glCreateProgram();
+    glAttachShader(s.vrProg, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(s.vrProg, compile(GL_FRAGMENT_SHADER, vfs));
+    glLinkProgram(s.vrProg);
+    s.locVrRot = glGetUniformLocation(s.vrProg, "uRot");
+    s.locVrTan = glGetUniformLocation(s.vrProg, "uTan");
+    s.locVrSpan = glGetUniformLocation(s.vrProg, "uSpan");
+    s.locVrEye = glGetUniformLocation(s.vrProg, "uEyeIdx");
+    s.locVrMono = glGetUniformLocation(s.vrProg, "uMono");
+    s.locVrOu = glGetUniformLocation(s.vrProg, "uOu");
+    s.locVrScale = glGetUniformLocation(s.vrProg, "uScale");
+    s.locVrFlipV = glGetUniformLocation(s.vrProg, "uFlipV");
+    s.locVrLin = glGetUniformLocation(s.vrProg, "uLin");
+    s.locVrPic = glGetUniformLocation(s.vrProg, "uPic");
+    s.locVrGamma = glGetUniformLocation(s.vrProg, "uGamma");
+
     glGenTextures(1, &s.ambTex);
     glBindTexture(GL_TEXTURE_2D, s.ambTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -546,10 +607,13 @@ static bool initXr(App& s) {
     for (auto& p : props) {
         if (!strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) s.hasCylinder = true;
         if (!strcmp(p.extensionName, "XR_BD_controller_interaction")) hasBdController = true;
+        if (!strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)) s.hasEquirect2 = true;
     }
     if (s.hasCylinder) exts.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    if (s.hasEquirect2) exts.push_back(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
     if (hasBdController) exts.push_back("XR_BD_controller_interaction");
-    LOG("Cilindro: %s, controle Pico: %s", s.hasCylinder ? "sim" : "nao", hasBdController ? "sim" : "nao");
+    LOG("Cilindro: %s, esfera (equirect2): %s, controle Pico: %s", s.hasCylinder ? "sim" : "nao", s.hasEquirect2 ? "sim" : "nao",
+        hasBdController ? "sim" : "nao");
     XrInstanceCreateInfoAndroidKHR ia{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
     ia.applicationVM = s.app->activity->vm;
     ia.applicationActivity = s.app->activity->clazz;
@@ -570,6 +634,7 @@ static bool initXr(App& s) {
         std::vector<XrViewConfigurationView> vcv(nvc, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
         xrEnumerateViewConfigurationViews(s.instance, s.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, nvc, &nvc, vcv.data());
         if (nvc > 0 && vcv[0].recommendedImageRectWidth > 0) s.recW = (float)vcv[0].recommendedImageRectWidth;
+        if (nvc > 0 && vcv[0].recommendedImageRectHeight > 0) s.recH = (float)vcv[0].recommendedImageRectHeight;
         LOG("Display: %.0f px por olho (recomendado)", s.recW);
     }
 
@@ -662,6 +727,7 @@ static bool initXr(App& s) {
     makeSc(s.uiSc, 1600, 1000);
     makeSc(s.subSc, 1920, 1080);
     makeSc(s.hudSc, 1400, 300);
+    if (!s.hasEquirect2) makeSc(s.vrSc, 2 * (int)s.recW, (int)s.recH);  // VR desenhado aqui (sem a camada esferica)
 
     // Acoes dos controles.
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -801,6 +867,11 @@ static void aaTarget(App& s, int& ow, int& oh) {
     const int eyeW = std::min(maxW, (int)g.dw) & ~1;
     ow = eyeW;
     oh = std::min(kH, (int)lrintf(eyeW / g.aspect())) & ~1;
+    if (vrMode(s)) {  // VR: os pixels do olho como vieram (a esfera estica sozinha), sem ampliacao
+        ow = std::min(maxW, g.pw) & ~1;
+        oh = std::min(kH, g.ph) & ~1;
+        return;
+    }
     if (eyeW <= 0) return;
     const float ppt = s.recW / std::max(s.tanSpan, 0.5f);
     const int need = (int)(ppt * s.set.width / std::max(s.set.distance, 0.3f));  // pixels do display que a tela ocupa
@@ -855,11 +926,12 @@ static void renderToSwapchain(App& s) {
     glUniform1i(s.locLinearize, (s.srgbSwapchain && !sharpOn) ? 1 : 0);
     glUniform1i(s.locFlip, kFlipVertical ? 1 : 0);
     glUniform2f(s.locScale, s.scaleU, s.scaleV);
-    float er[4];
-    effRect(s, er);
+    const bool vr = vrMode(s) != 0;
+    float er[4] = {0.f, 0.f, 1.f, 1.f};  // VR: a imagem inteira (sem barras nem borda suave)
+    if (!vr) effRect(s, er);
     glUniform4f(s.locVidRect, er[0], er[1], er[2], er[3]);
     glUniform1i(s.locVidMono, s.dec->mono() ? 1 : 0);
-    glUniform1i(s.locVidAmb, (bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
+    glUniform1i(s.locVidAmb, (!vr && bgAmbient(s.set.bg) && s.ambValid) ? 1 : 0);
     // Stream do NVENC: brilho/contraste/saturacao/gama/nitidez/desfoque da borda ja vem aplicados pelo PC.
     // Video original do arquivo (passthrough): o PC nao toca no video, entao aplica aqui.
     const bool fileStream = s.dec->format() != 0xff && (s.dec->format() & proto::FLAG_FILE);
@@ -869,7 +941,7 @@ static void renderToSwapchain(App& s) {
     glUniform1f(s.locVidGamma, fileStream ? s.set.gamma : 1.f);
     glUniform1f(s.locVidK, std::max((float)g.pw / std::max(1, ow), (float)g.ph / std::max(1, oh)));
     glUniform1i(s.locVidOu, g.ou ? 1 : 0);
-    glUniform1f(s.locVidFeather, s.set.feather * 0.06f);
+    glUniform1f(s.locVidFeather, vr ? 0.f : s.set.feather * 0.06f);
     glUniform1f(s.locVidSharp1, (fileStream && !upscaling && s.set.sharp > 0.01f) ? s.set.sharp : 0.f);
     glUniform1f(s.locVidEyeAspect, g.aspect());
     glUniform2f(s.locVidTexel, s.scaleU / std::max(1, s.vidW), s.scaleV / std::max(1, s.vidH));
@@ -1173,11 +1245,15 @@ static void renderSubtitle(App& s) {
 static int inputMode(App& s) {
     if (!s.rx) return 0;
     const auto st = s.rx->status();
-    return (st.flags & proto::ST_INPUT_SBS) ? 1 : (st.flags & proto::ST_INPUT_OU) ? 2 : (st.flags & proto::ST_INPUT_GAME) ? 3 : 0;
+    if (st.flags & proto::ST_INPUT_SBS) return (st.flags & proto::ST_INPUT_FULL) ? 4 : 1;
+    return (st.flags & proto::ST_INPUT_OU) ? 2 : (st.flags & proto::ST_INPUT_GAME) ? 3 : 0;
 }
 
-static const char* kInputNames[4] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: já em 3D lado a lado (SBS)",
-                                     "Fonte: já em 3D em cima/embaixo", "Fonte: jogo (depth do ReShade)"};
+static const char* kInputNames[5] = {"Fonte: 2D (a IA converte para 3D)", "Fonte: Half SBS (lado a lado comprimido)",
+                                     "Fonte: já em 3D em cima/embaixo", "Fonte: jogo (depth do ReShade)",
+                                     "Fonte: Full SBS (lado a lado completo)"};
+// Ordem no menu: 2D -> Full SBS -> Half SBS -> cima/embaixo -> jogo
+static int nextInputMode(int m) { static const int nx[5] = {4, 2, 3, 0, 1}; return nx[m < 0 || m > 4 ? 0 : m]; }
 
 static std::string inputLabel(App& s) {
     const int m = inputMode(s);
@@ -1280,15 +1356,20 @@ static void pollCfg(App& s) {
     uint32_t seq;
     if (!s.rx || !s.rx->cfg(c, seq) || seq == s.cfgSeq) return;
     s.cfgSeq = seq;
+    const int oldProj = s.cfgValid ? s.cfg.projOn : 0;
     if (!s.cfgValid || nowS() - s.cfgLocalT > 1.5) s.cfg = c;
     s.cfg.curMbps = c.curMbps;  // estes so o servidor sabe: sempre atualizados
-    s.cfg.lamaActive = c.lamaActive;
-    s.cfg.outpaintOk = c.outpaintOk;
+    s.cfg.projOn = c.projOn;
+    s.cfg.layoutOn = c.layoutOn;
+    if (oldProj != c.projOn) s.picDirty = true;  // tela plana <-> VR: redesenha no novo formato
     s.cfgValid = true;
     if (s.br.open && s.br.s3d) s.br.dirty = true;
 }
 
-static constexpr int kS3dRows = 8;  // 7 ajustes + restaurar
+static constexpr int kS3dRows = 10;  // 9 ajustes + restaurar
+static const char* kProjNames[4] = {"Automática", "Tela plana", "VR180", "VR360"};
+static const char* kProjOnNames[3] = {"tela plana", "VR180", "VR360"};
+static const char* kLayoutNames[6] = {"Automático", "2D", "Full SBS", "Half SBS", "Cima/embaixo", "Cima/embaixo comprimido"};
 static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
     auto& b = s.br;
     if (bEdge) { b.s3d = false; b.dirty = true; return; }
@@ -1314,7 +1395,13 @@ static void s3dInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float d
         case 4: if (flip) { c.autoRate = !c.autoRate; changed = true; } break;
         case 5: if (h) { c.mbps = (uint16_t)std::min(300, std::max(30, (int)c.mbps + h * 10)); changed = true; } break;
         case 6: if (flip) { c.passthrough = !c.passthrough; changed = true; } break;
-        case 7: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
+        case 7:  // projecao: lados escolhem, A avanca
+            if (h || aEdge) { c.proj = (uint8_t)((c.proj + (h ? h : 1) + 4) % 4); changed = true; }
+            break;
+        case 8:  // formato do arquivo no player
+            if (h || aEdge) { c.layout = (uint8_t)((c.layout + (h ? h : 1) + 6) % 6); changed = true; }
+            break;
+        case 9: if (aEdge) { c.disp = 60.f; c.conv = 0.35f; c.curve = 0.5f; c.swap = 0; changed = true; } break;
     }
     if (changed) { sendCfg(s); b.dirty = true; }
 }
@@ -1333,6 +1420,11 @@ static void renderS3d(App& s, Ui& ui, int W, int H) {
     else snprintf(cur, sizeof(cur), "%d Mbps", c.mbps);
     struct Row { const char* name; int kind; float val, def; std::string txt; };  // kind 0 = slider, 1 = chave, 2 = botao
     char t0[16], t1[16], t2[16];
+    std::string projTxt = std::string("<  ") + kProjNames[c.proj <= 3 ? c.proj : 0] + "  >";
+    if (c.proj == 0) projTxt += std::string("   agora: ") + kProjOnNames[c.projOn <= 2 ? c.projOn : 0];
+    std::string layTxt = std::string("<  ") + kLayoutNames[c.layout <= 5 ? c.layout : 0] + "  >";
+    if (c.layout == 0 && c.layoutOn >= 1 && c.layoutOn <= 5) layTxt += std::string("   agora: ") + kLayoutNames[c.layoutOn];
+    else if (c.layoutOn == 0) layTxt += "   (próximo vídeo)";
     snprintf(t0, sizeof(t0), "%.0f px", c.disp);
     snprintf(t1, sizeof(t1), "%.2f", c.conv);
     snprintf(t2, sizeof(t2), "%.2f", c.curve);
@@ -1344,6 +1436,8 @@ static void renderS3d(App& s, Ui& ui, int W, int H) {
         {"Bitrate automático", 1, (float)c.autoRate, 0, c.autoRate ? "Ligado" : "Desligado"},
         {c.autoRate ? "Bitrate máximo" : "Bitrate", 0, (c.mbps - 30) / 270.f, (150 - 30) / 270.f, cur},
         {"Player: vídeo original (sem recodificar)", 1, (float)c.passthrough, 0, c.passthrough ? "Ligado" : "Desligado"},
+        {"Projeção", 3, 0, 0, projTxt},
+        {"Formato do vídeo (player)", 3, 0, 0, layTxt},
         {"Restaurar 3D padrão (A)", 2, 0, 0, ""},
     };
     for (int i = 0; i < kS3dRows; ++i) {
@@ -1474,7 +1568,7 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
             b.s3d = true;
             b.s3dSel = 0;
         } else if (e.type == 'I') {
-            const int next = (inputMode(s) + 1) % 4;
+            const int next = nextInputMode(inputMode(s));
             s.rx->sendCommand(proto::CMD_INPUT_MODE, next);
             b.items[b.sel].label = kInputNames[next];  // o servidor confirma no proximo status
         } else if (e.type == 'H') {
@@ -1854,9 +1948,14 @@ static void handleInput(App& s, float dt) {
         return;
     }
     bool moving = false;
-    if (r.y != 0) { s.set.width = clampf(s.set.width * expf(r.y * dt * 0.9f), 0.8f, 12.f); moving = true; }
-    if (r.x != 0 && s.hasCylinder) { s.set.curve = clampf(s.set.curve + r.x * dt * 0.5f, 0.f, 1.f); moving = true; }
-    if (l.y != 0) { s.set.distance = clampf(s.set.distance - l.y * dt * 1.2f, 0.6f, 8.f); moving = true; }
+    const bool vr = vrMode(s) != 0;
+    if (vr) {  // VR: analogico direito para os lados gira a esfera (a tela plana nao existe)
+        if (r.x != 0) s.vrYaw = remainderf(s.vrYaw - r.x * dt * 1.2f, 6.2831853f);
+    } else {
+        if (r.y != 0) { s.set.width = clampf(s.set.width * expf(r.y * dt * 0.9f), 0.8f, 12.f); moving = true; }
+        if (r.x != 0 && s.hasCylinder) { s.set.curve = clampf(s.set.curve + r.x * dt * 0.5f, 0.f, 1.f); moving = true; }
+        if (l.y != 0) { s.set.distance = clampf(s.set.distance - l.y * dt * 1.2f, 0.6f, 8.f); moving = true; }
+    }
     if (a && !s.prevA) {
         int pos = 0;
         for (int i = 0; i < kBgCycleN; ++i) if (kBgCycle[i] == s.set.bg) pos = i;
@@ -1867,7 +1966,8 @@ static void handleInput(App& s, float dt) {
         LOG("Fundo: %s", s.set.bg == kBgAmbient ? "ambiente" : s.set.bg == kBgContrast ? "luz de contraste"
                          : s.set.bg == kBgAmbCmp ? "ambiente + contraste" : "cor");
     }
-    if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
+    if (b && !s.prevB && vr) s.vrYaw = 0.f;  // VR: volta a esfera para a frente
+    else if (b && !s.prevB) {  // reseta a tela (os ajustes de imagem ficam)
         Settings d;
         d.bright = s.set.bright; d.contrast = s.set.contrast; d.sat = s.set.sat; d.bg = s.set.bg; d.aa = s.set.aa; d.gamma = s.set.gamma; d.hud = s.set.hud;
         s.set = d;
@@ -1929,12 +2029,64 @@ static void syncPic(App& s) {
     p.sat = s.set.sat;
     p.gamma = s.set.gamma;
     p.sharp = s.set.sharp;
-    p.feather = s.set.feather * 0.06f;
-    p.crop = s.set.barCrop;
+    const bool vr = vrMode(s) != 0;
+    p.feather = vr ? 0.f : s.set.feather * 0.06f;  // VR: sem borda suave nem corte de barras
+    p.crop = vr ? 0.f : s.set.barCrop;
     if (memcmp(&p, &s.picSent, sizeof(p)) == 0 && nowS() - s.picSentT < 2.0) return;
     s.rx->sendCommand(proto::CMD_PIC, 0, std::string((const char*)&p, sizeof(p)));
     s.picSent = p;
     s.picSentT = nowS();
+}
+
+// Quaternions (x, y, z, w)
+static XrQuaternionf qMul(const XrQuaternionf& a, const XrQuaternionf& b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+static XrQuaternionf yawQuat(float yaw) { return {0.f, sinf(yaw * 0.5f), 0.f, cosf(yaw * 0.5f)}; }
+
+// VR sem a camada esferica do compositor: desenha a esfera para cada olho (chamado a cada frame, segue a cabeca).
+static bool renderVrFallback(App& s, const XrView views[2], int vr) {
+    if (!s.vrSc.sc || !s.vrProg || !s.hasContent) return false;
+    GLuint fbo = acquireSc(s.vrSc);
+    if (!fbo) return false;
+    const EyeGeo g = eyeGeo(s);
+    const bool fileStream = s.dec->format() != 0xff && (s.dec->format() & proto::FLAG_FILE);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(s.vrProg);
+    glUniform1f(s.locVrSpan, vr == 1 ? 3.14159265f : 6.2831853f);
+    glUniform1i(s.locVrMono, g.mono ? 1 : 0);
+    glUniform1i(s.locVrOu, g.ou ? 1 : 0);
+    glUniform2f(s.locVrScale, s.scaleU, s.scaleV);
+    glUniform1i(s.locVrFlipV, kFlipVertical ? 1 : 0);
+    glUniform1i(s.locVrLin, s.srgbSwapchain ? 1 : 0);
+    if (fileStream) glUniform3f(s.locVrPic, s.set.bright, s.set.contrast, s.set.sat);
+    else glUniform3f(s.locVrPic, 0.f, 1.f, 1.f);
+    glUniform1f(s.locVrGamma, fileStream ? s.set.gamma : 1.f);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, s.extTex);
+    glBindVertexArray(s.vao);
+    const XrQuaternionf inv = yawQuat(-s.vrYaw);
+    const int w = s.vrSc.w / 2, h = s.vrSc.h;
+    for (int e = 0; e < 2; ++e) {
+        const XrQuaternionf q = qMul(inv, views[e].pose.orientation);
+        const float x = q.x, y = q.y, z = q.z, ww = q.w;
+        // matriz de rotacao em colunas (GL)
+        const float m[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * ww), 2 * (x * z - y * ww),
+                            2 * (x * y - z * ww), 1 - 2 * (x * x + z * z), 2 * (y * z + x * ww),
+                            2 * (x * z + y * ww), 2 * (y * z - x * ww), 1 - 2 * (x * x + y * y)};
+        glUniformMatrix3fv(s.locVrRot, 1, GL_FALSE, m);
+        const XrFovf& f = views[e].fov;
+        glUniform4f(s.locVrTan, tanf(f.angleLeft), tanf(f.angleRight), tanf(f.angleDown), tanf(f.angleUp));
+        glUniform1f(s.locVrEye, g.mono ? 0.f : (float)e);
+        glViewport(e * w, 0, w, h);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    releaseSc(s.vrSc);
+    return true;
 }
 
 static void renderFrame(App& s) {
@@ -1970,7 +2122,10 @@ static void renderFrame(App& s) {
     XrCompositionLayerCylinderKHR cyls[2];
     XrCompositionLayerQuad ambQ, barQ, uiQ, subQ;
     XrCompositionLayerCylinderKHR ambC;
-    const XrCompositionLayerBaseHeader* layers[12];
+    XrCompositionLayerEquirect2KHR eqs[2];
+    XrCompositionLayerProjection vrProj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjectionView vrViews[2];
+    const XrCompositionLayerBaseHeader* layers[14];
     uint32_t layerCount = 0;
     if (fs.shouldRender) {
         // Fundo colorido (camada de projecao que cobre toda a visao).
@@ -1981,7 +2136,8 @@ static void renderFrame(App& s) {
         XrViewState vs{XR_TYPE_VIEW_STATE};
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
         uint32_t nv = 0;
-        if (s.bgRendered >= 0 && XR_SUCCEEDED(xrLocateViews(s.session, &vli, &vs, 2, &nv, views)) && nv == 2) {
+        const bool viewsOk = XR_SUCCEEDED(xrLocateViews(s.session, &vli, &vs, 2, &nv, views)) && nv == 2;
+        if (s.bgRendered >= 0 && viewsOk) {
             for (int e = 0; e < 2; ++e) {
                 pviews[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 pviews[e].pose = views[e].pose;
@@ -2000,11 +2156,47 @@ static void renderFrame(App& s) {
             const bool mono = s.dec->mono();  // 2D: a imagem inteira vai para os dois olhos
             const EyeGeo geo = eyeGeo(s);
             const int eyeW = (int)geo.dw;
-            const float height = s.set.width / geo.aspect();
+            const int vr = vrMode(s);
+            // VR: legenda e barra de andamento usam uma tela 16:9 virtual na distancia escolhida
+            const float height = vr ? s.set.width * 9.f / 16.f : s.set.width / geo.aspect();
             const bool curved = s.hasCylinder && s.set.curve > 0.01f;
+            const int rw = s.outEyeW > 0 ? s.outEyeW : eyeW, rh = s.outH > 0 ? s.outH : (int)geo.dh;
+
+            if (vr && s.hasEquirect2) {
+                // VR180/VR360: o compositor do Pico mapeia cada olho numa esfera em volta da cabeca
+                for (int eye = 0; eye < 2; ++eye) {
+                    XrCompositionLayerEquirect2KHR& q = eqs[eye];
+                    q = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR};
+                    q.layerFlags = 0;
+                    q.space = s.space;
+                    q.eyeVisibility = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+                    q.subImage.swapchain = s.swapchain;
+                    q.subImage.imageRect.offset = {mono ? 0 : eye * rw, 0};
+                    q.subImage.imageRect.extent = {rw, rh};
+                    q.pose.orientation = yawQuat(s.vrYaw);
+                    q.pose.position = {0.f, 0.f, 0.f};
+                    q.radius = 20.f;  // longe o bastante para o olho nao notar; a profundidade ja vem no video 3D
+                    q.centralHorizontalAngle = vr == 1 ? 3.14159265f : 6.2831853f;
+                    q.upperVerticalAngle = 1.5707963f;
+                    q.lowerVerticalAngle = -1.5707963f;
+                    layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&q;
+                }
+            } else if (vr && viewsOk && renderVrFallback(s, views, vr)) {
+                for (int e = 0; e < 2; ++e) {
+                    vrViews[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+                    vrViews[e].pose = views[e].pose;
+                    vrViews[e].fov = views[e].fov;
+                    vrViews[e].subImage.swapchain = s.vrSc.sc;
+                    vrViews[e].subImage.imageRect = {{e * (s.vrSc.w / 2), 0}, {s.vrSc.w / 2, s.vrSc.h}};
+                }
+                vrProj.space = s.space;
+                vrProj.viewCount = 2;
+                vrProj.views = vrViews;
+                layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&vrProj;
+            }
 
             // Extensao ambiente: camada grande atras da tela, 0,4 m mais longe.
-            if (bgAmbient(s.set.bg) && s.ambValid && s.ambRendered) {
+            if (!vr && bgAmbient(s.set.bg) && s.ambValid && s.ambRendered) {
                 XrSwapchainSubImage asub{};
                 asub.swapchain = s.ambSc.sc;
                 asub.imageRect = {{0, 0}, {s.ambSc.w, s.ambSc.h}};
@@ -2036,10 +2228,9 @@ static void renderFrame(App& s) {
                     layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&ambQ;
                 }
             }
-            for (int eye = 0; eye < 2; ++eye) {
+            for (int eye = 0; eye < 2 && !vr; ++eye) {
                 XrSwapchainSubImage sub{};
                 sub.swapchain = s.swapchain;
-                const int rw = s.outEyeW > 0 ? s.outEyeW : eyeW, rh = s.outH > 0 ? s.outH : (int)geo.dh;
                 sub.imageRect.offset = {mono ? 0 : eye * rw, 0};
                 sub.imageRect.extent = {rw, rh};
                 const XrEyeVisibility vis = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
