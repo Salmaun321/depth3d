@@ -149,6 +149,16 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 - **Menu 3D e stream:** linhas "Projeção" e "Formato do vídeo (player)"; mudar o formato reabre o arquivo no mesmo ponto.
   A fonte da área de trabalho cicla 2D → Full SBS → Half SBS → cima/embaixo → jogo.
 
+## 7c. Resolução e fps pelo Pico
+
+- Menu principal → "Resolução e fps": 3840x1080 / 5120x1440 / 7680x2160 e 60/72/90 fps; "Aplicar" manda `CMD_SET_VIDEO`
+  (payload `VideoMode`). O `StreamCfg` informa `streamW/streamH/fps` atuais.
+- **Servidor:** o .exe roda como supervisor leve (`supervise()`, sem CUDA) que inicia o servidor de verdade como processo filho
+  (`DEPTH3D_CHILD=1`). Ao receber outra resolução, o filho grava a nova linha de comando (`restartArgs`: estado atual, vídeo aberto
+  com `--play/--start/--sub`) em `DEPTH3D_RESTART_FILE` e sai com código 75; o supervisor relança. Novas opções: `--start`, `--sub`.
+- **Pico:** taxa de atualização via `XR_FB_display_refresh_rate` (`Settings::refresh`, 0 = automática: múltiplo exato do fps do
+  stream, senão a maior).
+
 ## 8. Decisões e lições (importante)
 
 - **Mapa de QP "mais bits no centro":** quebrava a divisão do frame entre os 2 NVENC (21,7 ms/frame, ~47 fps em 7680x2160). **Removido.** Não forçar `maxCUSize`.

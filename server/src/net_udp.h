@@ -57,6 +57,7 @@ public:
     // Ajustes 3D / stream feitos no Pico (true = chegou um novo desde a ultima chamada)
     bool takeCfg(proto::StreamCfg& c);
     void sendCfg(const proto::StreamCfg& c);
+    bool takeVideoMode(proto::VideoMode& v);  // nova resolucao/fps pedida pelo Pico
     bool pic(proto::PicCfg& p);  // ajustes de imagem atuais do Pico (false = ainda nao chegaram)
 
 private:
@@ -87,6 +88,8 @@ private:
     bool cfgNew_ = false;
     proto::PicCfg pic_{};
     bool picValid_ = false;
+    proto::VideoMode vmode_{};
+    bool vmodeNew_ = false;
 
     SOCKET sock_ = INVALID_SOCKET;
     sockaddr_in client_{};

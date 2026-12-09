@@ -66,6 +66,8 @@ struct Config {
     float depthCurve = 0.5f; // jogo: < 1 realca o cenario distante (o mais perto costuma ser a arma/maos)
     bool autoRate = true;    // bitrate automatico (ate --mbps) conforme o que o Pico aguenta
     bool passthrough = true; // player: manda o video original quando o Pico consegue decodificar
+    double startPos = 0;     // player: comecar neste ponto (segundos); usado ao reiniciar com outra resolucao
+    int startSub = -2;       // player: faixa de legenda ao comecar (-2 = padrao)
 };
 
 static Config parseArgs(int argc, std::vector<std::string>& argvS) {
@@ -110,6 +112,8 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--depth-reversed") { std::string m = next(); c.depthReversed = m == "1" ? 1 : m == "0" ? 0 : -1; }
         else if (a == "--depth-flip") c.depthFlip = true;
         else if (a == "--depth-curve") c.depthCurve = std::min(2.f, std::max(0.1f, (float)atof(next())));
+        else if (a == "--start") c.startPos = std::max(0.0, atof(next()));
+        else if (a == "--sub") c.startSub = atoi(next());
         else if (a == "--res") {
             int w = 0, h = 0;
             if (sscanf(next(), "%dx%d", &w, &h) == 2) { c.streamW = w; c.streamH = h; }
@@ -130,7 +134,7 @@ static bool keyPressed(int vk) {
 }
 
 struct Commands { bool quit = false, toggle2d = false, playPause = false, cfgChanged = false, passChanged = false;
-                  bool projChanged = false, layoutChanged = false; int seek = 0; };
+                  bool projChanged = false, layoutChanged = false, restart = false; int seek = 0; };
 
 // Formato do arquivo no player, como o Pico escolhe (indice de StreamCfg::layout).
 static const char* kLayoutOpts[6] = {"auto", "2d", "sbs", "hsbs", "ou", "hou"};
@@ -192,6 +196,17 @@ static Commands handleKeys(Config& c, UdpServer& net) {
     }
     if (keyPressed('F')) { c.depthFlip = !c.depthFlip; printf("Jogo: depth de cabeca para baixo = %s\n", c.depthFlip ? "sim" : "nao"); }
     if (keyPressed('Q')) cmd.quit = true;
+    // Nova resolucao/fps pedida no Pico: o servidor se reinicia com ela (o supervisor relanca o processo)
+    proto::VideoMode vm;
+    if (net.takeVideoMode(vm)) {
+        const int w = vm.w & ~3, h = vm.h & ~1, f = vm.fps;
+        if (w >= 640 && h >= 360 && w <= proto::kMaxW && h <= proto::kMaxH && f >= 24 && f <= 144 &&
+            (w != c.streamW || h != c.streamH || f != c.fps)) {
+            printf("Pico pediu %dx%d @ %d fps: reiniciando o servidor...\n", w, h, f);
+            c.streamW = w; c.streamH = h; c.fps = f;
+            cmd.restart = true;
+        }
+    }
     if (keyPressed('D')) cmd.toggle2d = true;
     if (keyPressed('P')) cmd.playPause = true;
     if (keyPressed(VK_NEXT)) cmd.seek += 10;   // Page Down
@@ -527,8 +542,131 @@ static std::string baseName(const std::string& p) {
 
 enum class Next { Quit, Desktop, Open };
 
+// ---- Reinicio com outra resolucao/fps ----
+// O .exe roda como um supervisor leve que inicia o servidor de verdade como processo filho. Quando o Pico pede
+// outra resolucao, o filho grava a nova linha de comando e sai com kRestartCode; o supervisor o relanca.
+// (Recriar captura, IA, optical flow e NVENC dentro do mesmo processo seria bem mais arriscado.)
+static constexpr int kRestartCode = 75;
+
+static std::wstring toWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+// Aspas no padrao do Windows (CommandLineToArgvW)
+static std::wstring quoteArg(const std::wstring& a) {
+    if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
+    std::wstring o = L"\"";
+    size_t bs = 0;
+    for (wchar_t ch : a) {
+        if (ch == L'\\') { ++bs; continue; }
+        if (ch == L'"') o.append(bs * 2 + 1, L'\\');
+        else o.append(bs, L'\\');
+        bs = 0;
+        o += ch;
+    }
+    o.append(bs * 2, L'\\');
+    return o + L"\"";
+}
+
+// Linha de comando do servidor com o estado atual (resolucao, fps, modo, ajustes e o video aberto).
+static std::string restartArgs(const std::vector<std::string>& orig, const Config& c, const std::string& file, double pos, int sub) {
+    static const char* withValue[] = {"--monitor", "--fps", "--mbps", "--engine", "--disp", "--conv", "--smooth", "--link", "--play",
+                                      "--layout", "--audio-delay", "--media", "--preset", "--ai-every", "--input", "--proj",
+                                      "--depth-reversed", "--depth-curve", "--res", "--start", "--sub"};
+    static const char* dropValue[] = {"--fps", "--mbps", "--disp", "--conv", "--play", "--layout", "--input", "--proj",
+                                      "--depth-curve", "--res", "--start", "--sub"};
+    static const char* dropFlag[] = {"--swap", "--2d", "--no-auto-rate", "--fixed-rate", "--no-passthrough"};
+    auto in = [](const std::string& a, auto& list) { for (const char* k : list) if (a == k) return true; return false; };
+    std::vector<std::string> out;
+    for (size_t i = 1; i < orig.size(); ++i) {
+        const std::string& a = orig[i];
+        if (in(a, withValue)) {
+            const bool drop = in(a, dropValue);
+            if (!drop) out.push_back(a);
+            if (i + 1 < orig.size()) { if (!drop) out.push_back(orig[i + 1]); ++i; }
+        } else if (a.size() > 1 && a[0] == '-') {
+            if (!in(a, dropFlag)) out.push_back(a);
+        }  // senao: arquivo arrastado (sai; o video atual vai em --play)
+    }
+    char b[64];
+    auto add = [&](const char* k, const std::string& v) { out.push_back(k); out.push_back(v); };
+    snprintf(b, sizeof(b), "%dx%d", c.streamW, c.streamH); add("--res", b);
+    add("--fps", std::to_string(c.fps));
+    add("--mbps", std::to_string(c.mbps));
+    snprintf(b, sizeof(b), "%.2f", c.maxDisp); add("--disp", b);
+    snprintf(b, sizeof(b), "%.3f", c.conv); add("--conv", b);
+    snprintf(b, sizeof(b), "%.3f", c.depthCurve); add("--depth-curve", b);
+    static const char* inputs[5] = {"2d", "sbs", "ou", "game", "fsbs"};
+    add("--input", inputs[c.input >= 0 && c.input <= 4 ? c.input : 0]);
+    static const char* projs[4] = {"auto", "flat", "180", "360"};
+    add("--proj", projs[c.proj >= 0 && c.proj <= 3 ? c.proj : 0]);
+    add("--layout", c.layout);
+    if (c.swapEyes) out.push_back("--swap");
+    if (c.mode2d) out.push_back("--2d");
+    if (!c.autoRate) out.push_back("--no-auto-rate");
+    if (!c.passthrough) out.push_back("--no-passthrough");
+    if (!file.empty()) {
+        add("--play", file);
+        snprintf(b, sizeof(b), "%.2f", std::max(0.0, pos - 1.0)); add("--start", b);
+        if (sub != -2) add("--sub", std::to_string(sub));
+    }
+    std::string line;
+    for (auto& a : out) { if (!line.empty()) line += ' '; std::wstring q = quoteArg(toWide(a)); line += toUtf8(q.c_str()); }
+    return line;
+}
+
+// Supervisor: relanca o servidor (este mesmo .exe, com DEPTH3D_CHILD=1) enquanto ele pedir reinicio.
+static int supervise() {
+    wchar_t exe[MAX_PATH * 4];
+    GetModuleFileNameW(nullptr, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring restartFile = std::wstring(tmp) + L"depth3d_restart_" + std::to_wstring(GetCurrentProcessId()) + L".txt";
+    SetEnvironmentVariableW(L"DEPTH3D_CHILD", L"1");
+    SetEnvironmentVariableW(L"DEPTH3D_RESTART_FILE", restartFile.c_str());
+    // Se o supervisor fechar, o servidor fecha junto
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job) SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    SetConsoleCtrlHandler(nullptr, TRUE);  // Ctrl+C: o servidor encerra; o supervisor so espera ele sair
+    std::wstring cmd = GetCommandLineW();
+    while (true) {
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(0);
+        if (!CreateProcessW(exe, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            printf("Falha ao iniciar o servidor (erro %lu).\n", GetLastError());
+            return 1;
+        }
+        if (job) AssignProcessToJobObject(job, pi.hProcess);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (code != kRestartCode) return (int)code;
+        std::string line;
+        if (FILE* f = _wfopen(restartFile.c_str(), L"rb")) {
+            char tmpb[4096];
+            size_t n;
+            while ((n = fread(tmpb, 1, sizeof(tmpb), f)) > 0) line.append(tmpb, n);
+            fclose(f);
+        }
+        _wremove(restartFile.c_str());
+        cmd = quoteArg(exe) + L" " + toWide(line);
+        printf("\n=== Reiniciando com a nova resolucao ===\n\n");
+    }
+}
+
 int main() {
     SetConsoleOutputCP(CP_UTF8);
+    if (!GetEnvironmentVariableW(L"DEPTH3D_CHILD", nullptr, 0)) return supervise();
     int wargc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     std::vector<std::string> args;
@@ -703,6 +841,9 @@ int main() {
         sc.projOn = (uint8_t)projOn;
         sc.layout = (uint8_t)layoutIndex(c.layout);
         sc.layoutOn = (uint8_t)layoutOn;
+        sc.fps = (uint8_t)std::min(255, c.fps);
+        sc.streamW = (uint16_t)c.streamW;
+        sc.streamH = (uint16_t)c.streamH;
         net.sendCfg(sc);
     };
     auto toggle2d = [&] {
@@ -719,8 +860,19 @@ int main() {
     std::string openPath = c.play;
     // Video para continuar depois de ir para a area de trabalho
     struct Resume { std::string file; double pos = 0; int sub = -2; } resume;
-    double startPos = 0;
-    int startSub = -2;
+    double startPos = c.startPos;
+    int startSub = c.startSub;
+    // Reinicio pedido pelo Pico (outra resolucao/fps): grava a nova linha de comando para o supervisor
+    bool restart = false;
+    auto requestRestart = [&](const std::string& file, double pos, int sub) {
+        const std::string line = restartArgs(args, c, file, pos, sub);
+        wchar_t path[MAX_PATH * 2];
+        if (GetEnvironmentVariableW(L"DEPTH3D_RESTART_FILE", path, MAX_PATH * 2)) {
+            if (FILE* f = _wfopen(path, L"wb")) { fwrite(line.data(), 1, line.size(), f); fclose(f); restart = true; }
+        }
+        if (!restart) printf("Nao foi possivel reiniciar sozinho: feche e abra o servidor com --res %dx%d --fps %d\n",
+                             c.streamW, c.streamH, c.fps);
+    };
 
     // ================================================================= MODO DESKTOP
     auto runDesktop = [&]() -> Next {
@@ -745,6 +897,7 @@ int main() {
             }
             Commands cmd = handleKeys(c, net);
             if (cmd.quit) return Next::Quit;
+            if (cmd.restart) { requestRestart("", 0, -2); if (restart) return Next::Quit; }
             if (cmd.toggle2d) toggle2d();
             openPath = net.takeOpenRequest();
             if (!openPath.empty()) return Next::Open;
@@ -1034,6 +1187,10 @@ int main() {
         while (true) {
             Commands cmd = handleKeys(c, net);
             if (cmd.quit) return Next::Quit;
+            if (cmd.restart) {
+                requestRestart(file, started ? position() : lastPts, vid.subTrack());
+                if (restart) return Next::Quit;
+            }
             if (cmd.toggle2d) toggle2d();
             if (net.hasClient()) {
                 rate.update(c, net);
@@ -1205,5 +1362,5 @@ int main() {
     cudaGraphicsUnregisterResource(capRes);
     timeEndPeriod(1);
     WSACleanup();
-    return 0;
+    return restart ? kRestartCode : 0;
 }

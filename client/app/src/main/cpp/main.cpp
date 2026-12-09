@@ -58,6 +58,7 @@ struct Settings {
     float barCrop = 0.f;    // barras pretas gravadas na imagem: fracao da altura cortada em cima e embaixo (0 .. 0.25)
     float sharp = 0.25f;    // nitidez (sharpening adaptativo): 0 = desligado .. 1 = maximo
     float feather = 0.f;    // borda suave do video (desfoque + transparencia): 0 = desligada .. 1 = 6% da altura
+    int refresh = 0;        // taxa de atualizacao do Pico em Hz (0 = automatica, segue o fps do stream)
 };
 static const float kBgColors[][3] = {
     {0.00f, 0.00f, 0.00f},  // preto
@@ -111,6 +112,12 @@ struct App {
     bool settingsDirty = false;
     bool hasCylinder = false;
     bool hasEquirect2 = false;  // camada esferica do compositor (VR180/VR360)
+    // Taxa de atualizacao do display (XR_FB_display_refresh_rate)
+    bool hasRefresh = false;
+    std::vector<float> rates;   // taxas que o Pico aceita (Hz)
+    float rateAsked = 0.f;      // ultima taxa pedida
+    PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
+    PFN_xrGetDisplayRefreshRateFB getRate = nullptr;
     float vrYaw = 0.f;          // VR: giro da esfera (analogico direito para os lados)
     // VR sem a camada esferica: a esfera e desenhada aqui numa camada de projecao, a cada frame
     GLuint vrProg = 0;
@@ -190,6 +197,8 @@ struct App {
         bool s3d = false;  // tela de ajustes 3D e stream
         int s3dSel = 0;
         bool lamaPage = false;  // subtela do globo com IA (LaMa)
+        bool vid = false;       // tela de resolucao e fps
+        int vidSel = 0, vidRes = 0, vidFps = 0;
         int lamaSel = 0;
         bool subs = false; // tela de escolha de legenda
         bool needRefresh = false;
@@ -209,6 +218,7 @@ struct App {
 };
 static void effRect(const App& s, float r[4]);
 // Projecao em uso (o servidor decide; o Pico escolhe no menu): 0 = tela plana, 1 = VR180, 2 = VR360.
+static float currentRate(const App& s);
 static int vrMode(const App& s) { return (s.cfgValid && s.cfg.projOn <= 2) ? s.cfg.projOn : 0; }
 
 // ---------------------------------------------------------------- EGL / GL
@@ -608,7 +618,9 @@ static bool initXr(App& s) {
         if (!strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) s.hasCylinder = true;
         if (!strcmp(p.extensionName, "XR_BD_controller_interaction")) hasBdController = true;
         if (!strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)) s.hasEquirect2 = true;
+        if (!strcmp(p.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) s.hasRefresh = true;
     }
+    if (s.hasRefresh) exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (s.hasCylinder) exts.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     if (s.hasEquirect2) exts.push_back(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
     if (hasBdController) exts.push_back("XR_BD_controller_interaction");
@@ -638,6 +650,10 @@ static bool initXr(App& s) {
         LOG("Display: %.0f px por olho (recomendado)", s.recW);
     }
 
+    if (s.hasRefresh) {
+        xrGetInstanceProcAddr(s.instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction*)&s.requestRate);
+        xrGetInstanceProcAddr(s.instance, "xrGetDisplayRefreshRateFB", (PFN_xrVoidFunction*)&s.getRate);
+    }
     PFN_xrGetOpenGLESGraphicsRequirementsKHR getReq = nullptr;
     XR(xrGetInstanceProcAddr(s.instance, "xrGetOpenGLESGraphicsRequirementsKHR", (PFN_xrVoidFunction*)&getReq));
     XrGraphicsRequirementsOpenGLESKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
@@ -653,6 +669,19 @@ static bool initXr(App& s) {
     sc.next = &gb;
     sc.systemId = s.system;
     XR(xrCreateSession(s.instance, &sc, &s.session));
+    if (s.hasRefresh) {
+        PFN_xrEnumerateDisplayRefreshRatesFB enumRates = nullptr;
+        xrGetInstanceProcAddr(s.instance, "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction*)&enumRates);
+        uint32_t nr = 0;
+        if (enumRates && XR_SUCCEEDED(enumRates(s.session, 0, &nr, nullptr)) && nr > 0) {
+            s.rates.resize(nr);
+            enumRates(s.session, nr, &nr, s.rates.data());
+            s.rates.resize(nr);
+        }
+        std::string rl;
+        for (float r : s.rates) { char t[16]; snprintf(t, sizeof(t), " %.0f", r); rl += t; }
+        LOG("Taxas de atualizacao do display:%s", rl.c_str());
+    }
 
     XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;  // recentralize com o botao Pico
@@ -976,8 +1005,9 @@ static void loadSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "r");
     if (!f) return;
     Settings t;
-    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f %f %f", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
-                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor, &t.barCrop, &t.sharp, &t.feather);
+    int n = fscanf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f %f %f %d", &t.width, &t.distance, &t.curve, &t.bg, &t.bright, &t.contrast,
+                   &t.sat, &t.aa, &t.gamma, &t.hud, &t.boost, &t.cmpColor, &t.barCrop, &t.sharp, &t.feather, &t.refresh);
+    if (n < 16 || t.refresh < 0 || t.refresh > 240) t.refresh = 0;
     if (n < 10) t.hud = 0;
     if (n < 11) t.boost = 0.5f;
     if (n < 12) t.cmpColor = 0.5f;
@@ -1007,8 +1037,9 @@ static void loadSettings(App& s) {
 static void saveSettings(App& s) {
     FILE* f = fopen(s.settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f %f %f\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
-            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor, s.set.barCrop, s.set.sharp, s.set.feather);
+    fprintf(f, "%f %f %f %d %f %f %f %f %f %d %f %f %f %f %f %d\n", s.set.width, s.set.distance, s.set.curve, s.set.bg, s.set.bright,
+            s.set.contrast, s.set.sat, s.set.aa, s.set.gamma, s.set.hud, s.set.boost, s.set.cmpColor, s.set.barCrop, s.set.sharp, s.set.feather,
+            s.set.refresh);
     fclose(f);
 }
 
@@ -1307,7 +1338,11 @@ static void pollBrowser(App& s) {
                            {'H', s.set.hud ? "Estatísticas: ligadas" : "Estatísticas: desligadas", "", 0});
             if (!s.lastPlayer) b.items.insert(b.items.begin() + std::min<size_t>(3, b.items.size()), {'I', inputLabel(s), "", 0});
             for (size_t i = 0; i < b.items.size(); ++i)
-                if (b.items[i].type == 'S') { b.items.insert(b.items.begin() + i + 1, {'G', "Ajustes 3D e stream", "", 0}); break; }
+                if (b.items[i].type == 'S') {
+                    b.items.insert(b.items.begin() + i + 1, {'G', "Ajustes 3D e stream", "", 0});
+                    b.items.insert(b.items.begin() + i + 2, {'V', "Resolução e fps", "", 0});
+                    break;
+                }
         }
         b.loading = false;
         b.sel = b.items.empty() ? 0 : std::min(std::max(b.pendingSel, 0), (int)b.items.size() - 1);
@@ -1473,11 +1508,113 @@ static void renderS3d(App& s, Ui& ui, int W, int H) {
     ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita ajusta  ·  A liga/desliga  ·  B volta", 28, 0xAEB4C0FF, W - 80);
 }
 
+// ---- Resolucao e fps ----
+struct ResOpt { int w, h; const char* name; };
+static const ResOpt kResOpts[3] = {{3840, 1080, "3840x1080 (1920x1080 por olho)"},
+                                   {5120, 1440, "5120x1440 (2560x1440 por olho)"},
+                                   {7680, 2160, "7680x2160 (3840x2160 por olho)"}};
+static const int kFpsOpts[3] = {60, 72, 90};
+static constexpr int kVidRows = 4;
+
+static void openVid(App& s) {
+    auto& b = s.br;
+    b.vid = true;
+    b.vidSel = 0;
+    b.vidRes = 2;
+    b.vidFps = 0;
+    if (s.cfgValid) {
+        for (int i = 0; i < 3; ++i) if (kResOpts[i].w == s.cfg.streamW && kResOpts[i].h == s.cfg.streamH) b.vidRes = i;
+        for (int i = 0; i < 3; ++i) if (kFpsOpts[i] == s.cfg.fps) b.vidFps = i;
+    }
+}
+
+static bool vidPending(const App& s) {
+    const auto& b = s.br;
+    return s.cfgValid && (kResOpts[b.vidRes].w != s.cfg.streamW || kResOpts[b.vidRes].h != s.cfg.streamH ||
+                          kFpsOpts[b.vidFps] != s.cfg.fps);
+}
+
+static void vidInput(App& s, float rx, float ry, bool aEdge, bool bEdge, float dt) {
+    auto& b = s.br;
+    if (bEdge) { b.vid = false; b.dirty = true; return; }
+    auto rep = [&](int dir, int& lastDir, float& t) {
+        int m = 0;
+        if (dir != lastDir) { m = dir; t = 0.35f; lastDir = dir; }
+        else if (dir != 0 && (t -= dt) <= 0) { m = dir; t = 0.25f; }
+        return m;
+    };
+    const int v = rep(ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0), b.repeatDir, b.repeatT);
+    if (v) { b.vidSel = std::min(std::max(b.vidSel + v, 0), kVidRows - 1); b.dirty = true; }
+    const int h = rep(rx > 0.5f ? 1 : (rx < -0.5f ? -1 : 0), b.picRepeatDir, b.picRepeatT);
+    const int step = h ? h : (aEdge ? 1 : 0);
+    switch (b.vidSel) {
+        case 0: if (step) { b.vidRes = (b.vidRes + step + 3) % 3; b.dirty = true; } break;
+        case 1: if (step) { b.vidFps = (b.vidFps + step + 3) % 3; b.dirty = true; } break;
+        case 2:
+            if (aEdge && vidPending(s) && s.rx) {
+                proto::VideoMode vm{(uint16_t)kResOpts[b.vidRes].w, (uint16_t)kResOpts[b.vidRes].h, (uint16_t)kFpsOpts[b.vidFps], 0};
+                s.rx->sendCommand(proto::CMD_SET_VIDEO, 0, std::string((const char*)&vm, sizeof(vm)));
+                b.vid = false;
+                b.open = false;  // fecha o menu: a imagem volta em alguns segundos
+                b.dirty = true;
+            }
+            break;
+        case 3: {
+            if (!step || s.rates.empty()) break;
+            // 0 = automatica, depois cada taxa disponivel
+            std::vector<int> opts{0};
+            for (float r : s.rates) opts.push_back((int)lrintf(r));
+            int cur = 0;
+            for (size_t i = 0; i < opts.size(); ++i) if (opts[i] == s.set.refresh) cur = (int)i;
+            cur = (cur + step + (int)opts.size()) % (int)opts.size();
+            s.set.refresh = opts[cur];
+            saveSettings(s);
+            b.dirty = true;
+            break;
+        }
+    }
+}
+
+static void renderVid(App& s, Ui& ui, int W, int H) {
+    auto& b = s.br;
+    ui.text(40, 60, "Resolução e fps", 42, 0xFFFFFFFF);
+    if (!s.cfgValid) {
+        ui.text(60, 180, "Aguardando os valores do servidor...", 36, 0xC8CCD6FF);
+        return;
+    }
+    char cur[96], rate[96];
+    snprintf(cur, sizeof(cur), "Agora: %dx%d a %d fps", s.cfg.streamW, s.cfg.streamH, s.cfg.fps);
+    const float now = currentRate(s);
+    if (s.rates.empty()) snprintf(rate, sizeof(rate), "Não disponível neste Pico");
+    else if (s.set.refresh == 0) snprintf(rate, sizeof(rate), "<  Automática  >   agora %.0f Hz", now > 0 ? now : s.rateAsked);
+    else snprintf(rate, sizeof(rate), "<  %d Hz  >", s.set.refresh);
+    const std::string resTxt = std::string("<  ") + kResOpts[b.vidRes].name + "  >";
+    const std::string fpsTxt = std::string("<  ") + std::to_string(kFpsOpts[b.vidFps]) + " fps  >";
+    const bool pend = vidPending(s);
+    const char* names[kVidRows] = {"Resolução do stream", "Fps do stream", pend ? "Aplicar (A): o servidor reinicia em ~5 s" : "Aplicar (sem mudanças)",
+                                   "Taxa de atualização do Pico"};
+    const std::string vals[kVidRows] = {resTxt, fpsTxt, "", rate};
+    ui.text(60, 150, cur, 32, 0xC8CCD6FF);
+    for (int i = 0; i < kVidRows; ++i) {
+        const float y = 200 + i * 90;
+        if (i == b.vidSel) ui.rect(20, y - 14, W - 40, 78, 0x3D6DE0FF);
+        ui.text(60, y + 36, names[i], 34, (i == 2 && !pend) ? 0x8A90A0FF : 0xFFFFFFFF);
+        if (!vals[i].empty()) {
+            const float tw = ui.textWidth(vals[i], 32);
+            ui.text(W - 60 - tw, y + 36, vals[i], 32, 0xC8CCD6FF);
+        }
+    }
+    ui.text(60, 620, "Jogos: 5120x1440 a 90 fps  ·  desktop e filmes: 7680x2160 a 60 fps", 30, 0xAEB4C0FF, W - 120);
+    ui.text(60, 670, "Taxa automática: acompanha o fps do stream (72 -> 72 Hz, 90 -> 90 Hz)", 30, 0xAEB4C0FF, W - 120);
+    ui.text(40, H - 24, "Analógico cima/baixo escolhe  ·  esquerda/direita muda  ·  A aplica  ·  B volta", 28, 0xAEB4C0FF, W - 80);
+}
+
 static void toggleBrowser(App& s) {
     s.br.open = !s.br.open;
     s.br.dirty = true;
     s.br.pic = false;
     s.br.s3d = false;
+    s.br.vid = false;
     s.br.lamaPage = false;
     s.br.subs = false;
     // a raiz muda conforme o modo (Legendas / Continuar): recarrega ao abrir
@@ -1526,6 +1663,7 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
     auto& b = s.br;
     if (b.pic) { picInput(s, rx, ry, aEdge, bEdge, dt); return; }
     if (b.s3d) { s3dInput(s, rx, ry, aEdge, bEdge, dt); return; }
+    if (b.vid) { vidInput(s, rx, ry, aEdge, bEdge, dt); return; }
     if (b.subs) {
         const int dir = ry > 0.5f ? -1 : (ry < -0.5f ? 1 : 0);
         int move = 0;
@@ -1567,6 +1705,8 @@ static void browserInput(App& s, float rx, float ry, bool aEdge, bool bEdge, flo
         } else if (e.type == 'G') {
             b.s3d = true;
             b.s3dSel = 0;
+        } else if (e.type == 'V') {
+            openVid(s);
         } else if (e.type == 'I') {
             const int next = nextInputMode(inputMode(s));
             s.rx->sendCommand(proto::CMD_INPUT_MODE, next);
@@ -1615,6 +1755,13 @@ static void renderBrowser(App& s) {
     ui.begin(fbo, W, H, s.srgbSwapchain);
     ui.rect(0, 0, W, H, 0x16181DF2);
     ui.rect(0, 0, W, 90, 0x23262EFF);
+    if (b.vid) {
+        renderVid(s, ui, W, H);
+        ui.end();
+        releaseSc(s.uiSc);
+        b.dirty = false;
+        return;
+    }
     if (b.s3d) {
         renderS3d(s, ui, W, H);
         ui.end();
@@ -1697,6 +1844,10 @@ static void renderBrowser(App& s) {
             ui.rect(44, y + 12, 40, 32, e.type == 'L' ? 0xF0C04AFF : (on ? 0x55C27AFF : 0x5A5F6BFF));
             ui.rect(50, y + 30, 28, 5, 0x16181DFF);
             ui.rect(50, y + 20, 18, 5, 0x16181DFF);
+        } else if (e.type == 'V') {
+            ui.rect(44, y + 12, 38, 26, 0x4FC3E8FF);
+            ui.rect(48, y + 16, 30, 18, 0x16181DFF);
+            ui.rect(56, y + 40, 14, 6, 0x4FC3E8FF);
         } else if (e.type == 'G') {
             ui.rect(44, y + 16, 22, 26, 0x4FC3E8C0);
             ui.rect(60, y + 16, 22, 26, 0xE85A9AC0);
@@ -2036,6 +2187,41 @@ static void syncPic(App& s) {
     s.rx->sendCommand(proto::CMD_PIC, 0, std::string((const char*)&p, sizeof(p)));
     s.picSent = p;
     s.picSentT = nowS();
+}
+
+// Taxa de atualizacao do Pico. Automatica: um multiplo exato do fps do stream (ex.: 72 fps -> 72 Hz,
+// 60 fps -> 120 Hz se existir), senao a maior taxa disponivel.
+static float wantedRate(const App& s) {
+    if (s.rates.empty()) return 0.f;
+    if (s.set.refresh > 0) {
+        float best = s.rates[0];
+        for (float r : s.rates) if (fabsf(r - s.set.refresh) < fabsf(best - s.set.refresh)) best = r;
+        return best;
+    }
+    const int fps = s.cfgValid ? s.cfg.fps : 0;
+    float best = 0.f, maxR = 0.f;
+    for (float r : s.rates) {
+        maxR = std::max(maxR, r);
+        if (fps > 0 && r >= fps - 0.5f) {
+            const float k = r / fps;
+            if (fabsf(k - roundf(k)) < 0.02f && (best == 0.f || r < best)) best = r;
+        }
+    }
+    return best > 0.f ? best : maxR;
+}
+
+static void applyRefresh(App& s) {
+    if (!s.requestRate || !s.sessionRunning) return;
+    const float r = wantedRate(s);
+    if (r <= 0.f || fabsf(r - s.rateAsked) < 0.5f) return;
+    if (XR_SUCCEEDED(s.requestRate(s.session, r))) LOG("Taxa de atualizacao: %.0f Hz", r);
+    s.rateAsked = r;
+}
+
+static float currentRate(const App& s) {
+    float r = 0.f;
+    if (s.getRate && s.session != XR_NULL_HANDLE) s.getRate(s.session, &r);
+    return r;
 }
 
 // Quaternions (x, y, z, w)
@@ -2384,7 +2570,7 @@ void android_main(android_app* app) {
             timeout = 0;
         }
         pollXrEvents(s);
-        if (s.sessionRunning) renderFrame(s);
+        if (s.sessionRunning) { applyRefresh(s); renderFrame(s); }
     }
 
     dec.stop();

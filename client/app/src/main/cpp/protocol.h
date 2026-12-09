@@ -83,10 +83,13 @@ enum : uint16_t {
     CMD_SET_CFG    = 11, // payload = StreamCfg (ajustes 3D e de stream feitos no Pico)
     CMD_GLOBE      = 12, // (nao usado mais)
     CMD_PIC        = 13, // payload = PicCfg: ajustes de imagem aplicados no PC antes do NVENC
+    CMD_SET_VIDEO  = 14, // payload = VideoMode: resolucao e fps do stream (o servidor se reinicia sozinho, ~5 s)
 };
 
 // Ajustes de imagem do Pico, aplicados pela GPU do PC na imagem final (o Pico so exibe).
 #pragma pack(push, 1)
+struct VideoMode { uint16_t w, h, fps, reserved; };
+
 struct PicCfg {
     float bright;    // -0.5 .. 0.5
     float contrast;  // 0.5 .. 1.5
@@ -112,12 +115,12 @@ struct StreamCfg {
     uint16_t mbps;    // bitrate maximo (fixo se autoRate = 0)
     uint16_t curMbps; // servidor -> cliente: bitrate em uso agora (0 = video original, sem recodificar)
     uint8_t projOn;   // servidor -> cliente: projecao em uso agora (0 = plana, 1 = VR180, 2 = VR360)
-    uint8_t reserved1;
-    uint16_t reserved2;
+    uint8_t fps;      // servidor -> cliente: fps do stream
+    uint16_t streamW; // servidor -> cliente: resolucao do stream (SBS inteiro)
     uint8_t layout;   // player: formato do arquivo pedido (0 = auto, 1 = 2D, 2 = Full SBS, 3 = Half SBS,
                       //         4 = cima/embaixo, 5 = cima/embaixo comprimido)
     uint8_t layoutOn; // servidor -> cliente: formato em uso no player (1..5 como acima; 0 = fora do player)
-    uint16_t reserved3;
+    uint16_t streamH;
 };
 #pragma pack(pop)
 
