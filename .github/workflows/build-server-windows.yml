@@ -9,6 +9,10 @@ on:
         description: 'Exportar tambem o modelo Large (vitl)'
         type: boolean
         default: false
+      da3:
+        description: 'Exportar tambem o Depth Anything 3 Mono Large'
+        type: boolean
+        default: false
 
 jobs:
   server:
@@ -60,7 +64,7 @@ jobs:
         shell: bash
         run: |
           mkdir pkg
-          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat server/build_engine_large.bat server/run_large.bat server/run_sbs.bat pkg/
+          cp server/build/Release/depth3d_server.exe server/run_server.bat server/run_2d.bat server/play_video.bat server/build_engine.bat server/build_engine_large.bat server/run_large.bat server/run_sbs.bat server/build_engine_da3.bat server/run_da3.bat pkg/
           cp server/third_party/ffmpeg/bin/*.dll pkg/
           mkdir -p pkg/reshade
           cp addon/build/Release/Depth3D.addon64 addon/Depth3D.fx pkg/reshade/
@@ -129,3 +133,34 @@ jobs:
         with:
           name: Depth3D-ONNX-vitl
           path: da/depth_anything_v2_vitl_1036x588.onnx
+
+  model-da3:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.da3 }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Memoria extra (swap de 24 GB)
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+      - name: Exportar Depth Anything 3 Mono Large para ONNX (1036x588)
+        run: |
+          pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet onnx onnxscript huggingface_hub safetensors einops omegaconf addict "numpy<2"
+          git clone --depth 1 https://github.com/ByteDance-Seed/depth-anything-3 da3
+          python -c "from huggingface_hub import hf_hub_download; hf_hub_download('depth-anything/DA3MONO-LARGE','model.safetensors',local_dir='w')"
+          OMP_NUM_THREADS=4 PYTHONPATH=da3/src python repo/server/tools/export_da3.py --weights w/model.safetensors --width 1036 --height 588
+          ls -la *.onnx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Depth3D-ONNX-da3mono
+          path: da3mono_large_1036x588.onnx

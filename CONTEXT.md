@@ -49,6 +49,9 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
   - `src/audio_loopback.*`: WASAPI loopback, 48 kHz estéreo.
   - `src/game_source.*`: modo jogo. Importa as texturas compartilhadas do add-on por CUDA external memory (D3D12/D3D11).
 - **`server/tools/export_onnx.py`**: exporta o Depth Anything V2 (vitb/vitl, 1036x588).
+- **`server/tools/export_da3.py`**: exporta o Depth Anything 3 Mono Large (Apache 2.0, 1036x588). A saída é convertida para o
+  formato do V2 (1/profundidade; céu da cabeça "sky" vai para 0), então o servidor não muda. CI: job `model-da3`
+  (workflow_dispatch com `da3=true`) → artefato `Depth3D-ONNX-da3mono`; `build_engine_da3.bat` → `depth_da3.engine`; `run_da3.bat`.
 - **`server/*.bat`**: lançadores (CRLF via `.gitattributes`). Todos rodam `depth3d_server.exe` com `--res 7680x2160 --fps 60 --mbps 150`:
   - `run_server` (IA), `run_2d`, `run_sbs`, `run_game` (`--input game`), `run_large` (`--engine depth_large.engine`);
   - `play_video` (arraste um arquivo; `--play`);
