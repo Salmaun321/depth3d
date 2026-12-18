@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Camera em convencao de visao computacional: x direita, y para baixo, z para frente.
 struct SplatCam {
@@ -15,10 +16,13 @@ struct SplatCam {
     float bg[3];         // cor de fundo (0..1)
 };
 
+// Descompacta um arquivo gzip inteiro (usado pelo .spz). splat_load.cpp, com o miniz.
+bool splatGunzip(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, std::string& err);
+
 class SplatRenderer {
 public:
     ~SplatRenderer();
-    // Carrega .ply (formato do 3DGS / Postshot / SuperSplat sem compressao) ou .splat. Mensagem de erro em err.
+    // Carrega .ply (3DGS / Postshot / SuperSplat, comprimido ou nao), .splat ou .spz. Mensagem de erro em err.
     bool load(const std::string& path, std::string& err);
     int count() const { return n_; }
     int shDegree() const { return deg_; }

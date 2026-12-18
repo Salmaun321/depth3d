@@ -299,7 +299,7 @@ static bool isMediaFile(const fs::path& p) {
     std::string e = p.extension().u8string();
     for (auto& ch : e) ch = (char)tolower((unsigned char)ch);
     static const char* exts[] = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".webm",
-                                 ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp", ".ply", ".splat"};
+                                 ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp", ".ply", ".splat", ".spz"};
     for (const char* x : exts) if (e == x) return true;
     return false;
 }

@@ -161,7 +161,7 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 
 ## 7d. Modo splat (gaussian splats)
 
-- Abrir um `.ply` (3DGS/Postshot/SuperSplat sem compressão) ou `.splat` pelo navegador do Pico, arrastando no .exe ou com
+- Abrir um `.ply` (3DGS/Postshot/SuperSplat, comprimido ou não), `.splat` ou `.spz` (v2/v3; v4 com zstd ainda não) pelo navegador do Pico, arrastando no .exe ou com
   `--splat arquivo`. `server/src/splat.cu`: leitor + rasterizador CUDA próprio (só renderização, esquema do 3DGS: projeção EWA,
   blocos 16x16, radix sort do CUB por bloco+profundidade, mistura de frente para trás, SH até grau 3). Saída BGRA direto em
   `pipe.out`, uma vista por olho (câmeras off-axis: foco no plano da tela), depois o NVENC normal.
@@ -169,6 +169,8 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
   Força 3D → distância entre os olhos (4% da distância a 60 px), convergência → plano de foco (0,4..2,5 × distância).
   Campo de visão horizontal de 55°.
 - Pico: status `ST_SPLAT`; analógicos vão em `CMD_SPLAT_INPUT` (4 floats; botões `SPLAT_BTN_RESET`/`SPLAT_BTN_UP`).
+  Formatos comprimidos: PLY do SuperSplat (blocos de 256 com min/max, `packed_*`, SH em 8 bits) e `.spz` (gzip via
+  `vendor/miniz`, `splat_load.cpp`); conferidos com os leitores de referência (splat-transform e nianticlabs/spz).
   Direito gira, esquerdo aproxima (passa a andar para frente quando chega perto do centro) e desloca; B volta a câmera;
   X troca o eixo "para cima" (-Y, +Y, +Z, -Z, +X, -X); segurando o grip os analógicos voltam a ajustar a tela.
 

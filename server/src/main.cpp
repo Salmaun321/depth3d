@@ -547,7 +547,8 @@ enum class Next { Quit, Desktop, Open };
 static bool isSplatFile(const std::string& p) {
     std::string e = p.size() > 6 ? p.substr(p.size() - 6) : p;
     for (auto& ch : e) ch = (char)tolower((unsigned char)ch);
-    return e == ".splat" || (e.size() >= 4 && e.substr(e.size() - 4) == ".ply");
+    const std::string e4 = e.size() >= 4 ? e.substr(e.size() - 4) : e;
+    return e == ".splat" || e4 == ".ply" || e4 == ".spz";
 }
 
 // Camera orbital da cena de splats. A cena nao tem um "para cima" padrao (COLMAP costuma usar -Y), entao o eixo

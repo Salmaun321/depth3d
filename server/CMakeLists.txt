@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(depth3d_server LANGUAGES CXX CUDA)
+project(depth3d_server LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
@@ -16,11 +16,12 @@ find_package(CUDAToolkit REQUIRED)
 
 add_executable(depth3d_server
     src/main.cpp src/capture.cpp src/depth_trt.cpp
-    src/encoder_nvenc.cpp src/net_udp.cpp src/kernels.cu src/splat.cu
+    src/encoder_nvenc.cpp src/net_udp.cpp src/kernels.cu src/splat.cu src/splat_load.cpp
+    vendor/miniz/miniz.c
     src/audio_loopback.cpp src/video_source.cpp src/optical_flow.cpp src/game_source.cpp)
 
 target_include_directories(depth3d_server PRIVATE
-    ${CMAKE_SOURCE_DIR}/../shared ${TENSORRT_INCLUDE} ${NVCODEC_INCLUDE} ${FFMPEG_DIR}/include ${NVOF_INCLUDE})
+    ${CMAKE_SOURCE_DIR}/../shared ${CMAKE_SOURCE_DIR}/vendor/miniz ${TENSORRT_INCLUDE} ${NVCODEC_INCLUDE} ${FFMPEG_DIR}/include ${NVOF_INCLUDE})
 target_link_directories(depth3d_server PRIVATE ${FFMPEG_DIR}/lib)
 target_compile_definitions(depth3d_server PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(depth3d_server PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>)
