@@ -6,6 +6,7 @@
 #endif
 #include <immintrin.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -120,6 +121,11 @@ void UdpServer::recvLoop() {
                 else if (h.idx == CMD_PLAY_PAUSE) cmdPlayPause++;
                 else if (h.idx == CMD_SEEK) cmdSeek += (int32_t)h.frameId;
                 else if (h.idx == CMD_GLOBE) cmdGlobe = (int32_t)h.frameId;
+                else if (h.idx == CMD_SPLAT_INPUT) {
+                    std::lock_guard<std::mutex> lk(cfgMx_);
+                    if (payload.size() >= 16) { memcpy(splatStick_, payload.data(), 16); splatT_ = GetTickCount64(); }
+                    splatBtn_ |= h.frameId;
+                }
                 else if (h.idx == CMD_PIC && payload.size() >= sizeof(PicCfg)) {
                     std::lock_guard<std::mutex> lk(cfgMx_);
                     memcpy(&pic_, payload.data(), sizeof(PicCfg));
@@ -293,7 +299,7 @@ static bool isMediaFile(const fs::path& p) {
     std::string e = p.extension().u8string();
     for (auto& ch : e) ch = (char)tolower((unsigned char)ch);
     static const char* exts[] = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".webm",
-                                 ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp"};
+                                 ".wmv", ".flv", ".mpg", ".mpeg", ".vob", ".3gp", ".ply", ".splat"};
     for (const char* x : exts) if (e == x) return true;
     return false;
 }
@@ -482,6 +488,15 @@ void UdpServer::sendCfg(const StreamCfg& c) {
     memcpy(pkt, &h, sizeof(h));
     memcpy(pkt + sizeof(h), &c, sizeof(c));
     sendto(sock_, (const char*)pkt, (int)sizeof(pkt), 0, (sockaddr*)&to, sizeof(to));
+}
+
+uint32_t UdpServer::splatInput(float s[4]) {
+    std::lock_guard<std::mutex> lk(cfgMx_);
+    const bool fresh = GetTickCount64() - splatT_ < 300;  // pacote de "soltou" perdido: para sozinho
+    for (int i = 0; i < 4; ++i) s[i] = fresh && std::isfinite(splatStick_[i]) ? std::max(-1.f, std::min(1.f, splatStick_[i])) : 0.f;
+    const uint32_t b = splatBtn_;
+    splatBtn_ = 0;
+    return b;
 }
 
 bool UdpServer::takeVideoMode(VideoMode& v) {

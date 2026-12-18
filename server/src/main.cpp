@@ -21,6 +21,7 @@
 #include "audio_loopback.h"
 #include "capture.h"
 #include "depth_trt.h"
+#include "splat.h"
 #include "encoder_nvenc.h"
 #include "kernels.h"
 #include "net_udp.h"
@@ -112,6 +113,7 @@ static Config parseArgs(int argc, std::vector<std::string>& argvS) {
         else if (a == "--depth-reversed") { std::string m = next(); c.depthReversed = m == "1" ? 1 : m == "0" ? 0 : -1; }
         else if (a == "--depth-flip") c.depthFlip = true;
         else if (a == "--depth-curve") c.depthCurve = std::min(2.f, std::max(0.1f, (float)atof(next())));
+        else if (a == "--splat") c.play = next();
         else if (a == "--start") c.startPos = std::max(0.0, atof(next()));
         else if (a == "--sub") c.startSub = atoi(next());
         else if (a == "--res") {
@@ -542,6 +544,42 @@ static std::string baseName(const std::string& p) {
 
 enum class Next { Quit, Desktop, Open };
 
+static bool isSplatFile(const std::string& p) {
+    std::string e = p.size() > 6 ? p.substr(p.size() - 6) : p;
+    for (auto& ch : e) ch = (char)tolower((unsigned char)ch);
+    return e == ".splat" || (e.size() >= 4 && e.substr(e.size() - 4) == ".ply");
+}
+
+// Camera orbital da cena de splats. A cena nao tem um "para cima" padrao (COLMAP costuma usar -Y), entao o eixo
+// pode ser trocado pelo Pico.
+struct SplatOrbit {
+    float tgt[3] = {0, 0, 0};
+    float yaw = 0.f, pitch = 0.2f, dist = 1.f;
+    int up = 0;  // 0 = -Y, 1 = +Y, 2 = +Z, 3 = -Z, 4 = +X, 5 = -X
+};
+static const float kSplatUp[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, -1}, {1, 0, 0}, {-1, 0, 0}};
+static const float kSplatFwd[6][3] = {{0, 0, 1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, 1}};
+static void cross3(const float a[3], const float b[3], float o[3]) {
+    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+}
+static void norm3(float v[3]) {
+    const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 1e-12f) { v[0] /= l; v[1] /= l; v[2] /= l; }
+}
+// Direcao do olhar (F), direita e baixo da camera para a orbita atual.
+static void splatAxes(const SplatOrbit& o, float F[3], float right[3], float down[3]) {
+    const float* u = kSplatUp[o.up];
+    const float* f = kSplatFwd[o.up];
+    float sdir[3];
+    cross3(f, u, sdir);
+    const float cp = std::cos(o.pitch), sp = std::sin(o.pitch), cy = std::cos(o.yaw), sy = std::sin(o.yaw);
+    for (int i = 0; i < 3; ++i) F[i] = cp * (cy * f[i] + sy * sdir[i]) - sp * u[i];
+    norm3(F);
+    cross3(F, u, right);
+    norm3(right);
+    cross3(F, right, down);
+}
+
 // ---- Reinicio com outra resolucao/fps ----
 // O .exe roda como um supervisor leve que inicia o servidor de verdade como processo filho. Quando o Pico pede
 // outra resolucao, o filho grava a nova linha de comando e sai com kRestartCode; o supervisor o relanca.
@@ -576,9 +614,9 @@ static std::wstring quoteArg(const std::wstring& a) {
 static std::string restartArgs(const std::vector<std::string>& orig, const Config& c, const std::string& file, double pos, int sub) {
     static const char* withValue[] = {"--monitor", "--fps", "--mbps", "--engine", "--disp", "--conv", "--smooth", "--link", "--play",
                                       "--layout", "--audio-delay", "--media", "--preset", "--ai-every", "--input", "--proj",
-                                      "--depth-reversed", "--depth-curve", "--res", "--start", "--sub"};
+                                      "--depth-reversed", "--depth-curve", "--res", "--start", "--sub", "--splat"};
     static const char* dropValue[] = {"--fps", "--mbps", "--disp", "--conv", "--play", "--layout", "--input", "--proj",
-                                      "--depth-curve", "--res", "--start", "--sub"};
+                                      "--depth-curve", "--res", "--start", "--sub", "--splat"};
     static const char* dropFlag[] = {"--swap", "--2d", "--no-auto-rate", "--fixed-rate", "--no-passthrough"};
     auto in = [](const std::string& a, auto& list) { for (const char* k : list) if (a == k) return true; return false; };
     std::vector<std::string> out;
@@ -1346,11 +1384,128 @@ int main() {
         }
     };
 
+    // ================================================================= MODO SPLAT
+    // Cena de gaussian splats renderizada aqui, uma vista por olho (3D exato, sem IA). Os analogicos do Pico
+    // giram a camera em volta da cena, aproximam e deslocam; a tela continua parada no espaco.
+    auto runSplat = [&](const std::string& file) -> Next {
+        const std::string name = baseName(file);
+        printf("Carregando a cena de splats: %s\n", name.c_str());
+        net.sendStatus(0, 0, proto::ST_SPLAT, "Carregando " + name + "...");
+        auto tLoad = clk::now();
+        SplatRenderer sr;
+        std::string err;
+        if (!sr.load(file, err)) {
+            printf("Nao foi possivel abrir a cena: %s\n", err.c_str());
+            return Next::Desktop;
+        }
+        printf("%d gaussianas (harmonicos esfericos grau %d), carregadas em %.1f s\n", sr.count(), sr.shDegree(),
+               std::chrono::duration<double>(clk::now() - tLoad).count());
+        printf("Pico: analogico direito gira, esquerdo aproxima (cima/baixo) e desloca (lados), B volta a camera,\n"
+               "      X troca o eixo \"para cima\" se a cena aparecer de lado ou de cabeca para baixo.\n");
+        SplatOrbit home;
+        for (int i = 0; i < 3; ++i) home.tgt[i] = sr.center()[i];
+        home.dist = sr.radius() * 1.6f;
+        SplatOrbit v = home;
+        net.cmdDesktop = 0;
+        { float tmp[4]; net.splatInput(tmp); }
+        projOn = 0;
+        layoutOn = 0;
+        for (int i = 0; i < 4; ++i) postRect[i] = i < 2 ? 0.f : 1.f;
+        syncCfg(true);
+        forceIdr = true;
+        const auto period = std::chrono::nanoseconds(1000000000LL / c.fps);
+        auto next = clk::now();
+        auto last = clk::now();
+        auto lastStatus = clk::now() - std::chrono::seconds(5);
+        double renderMs = 0;
+        while (true) {
+            next += period;
+            const auto now0 = clk::now();
+            if (next < now0) next = now0;
+            std::this_thread::sleep_until(next);
+            const auto now = clk::now();
+            const float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
+            last = now;
+            Commands cmd = handleKeys(c, net);
+            if (cmd.quit) return Next::Quit;
+            if (cmd.restart) { requestRestart(file, 0, -2); if (restart) return Next::Quit; }
+            if (cmd.toggle2d) toggle2d();
+            openPath = net.takeOpenRequest();
+            if (!openPath.empty()) return Next::Open;
+            if (net.cmdDesktop.exchange(0)) return Next::Desktop;
+            if (!net.hasClient()) { Sleep(50); forceIdr = true; next = clk::now(); continue; }
+            rate.update(c, net);
+            stats.target = c.autoRate ? rate.cur.load() : 0;
+            syncCfg(cmd.cfgChanged);
+            if (clk::now() - lastStatus > std::chrono::seconds(1)) {
+                net.sendStatus(0, 0, proto::ST_SPLAT, name);
+                lastStatus = clk::now();
+            }
+
+            // ---- controles ----
+            float st[4];
+            const uint32_t btn = net.splatInput(st);
+            if (btn & proto::SPLAT_BTN_UP) {
+                home.up = v.up = (v.up + 1) % 6;
+                static const char* ups[6] = {"-Y", "+Y", "+Z", "-Z", "+X", "-X"};
+                printf("Eixo para cima: %s\n", ups[v.up]);
+                const SplatOrbit keep = v;
+                v = home;
+                v.up = keep.up;
+            }
+            if (btn & proto::SPLAT_BTN_RESET) v = home;
+            const float lx = st[0], ly = st[1], rx = st[2], ry = st[3];
+            v.yaw += rx * 1.6f * dt;
+            v.pitch = std::min(1.5f, std::max(-1.5f, v.pitch - ry * 1.1f * dt));
+            float F[3], right[3], down[3];
+            splatAxes(v, F, right, down);
+            const float minDist = sr.radius() * 0.03f;
+            if (ly != 0.f) {
+                const float nd = v.dist * std::exp(-ly * 1.3f * dt);
+                if (nd < minDist) {  // ja perto do centro: passa a andar para frente (entrar na cena)
+                    const float step = (v.dist - nd);
+                    for (int i = 0; i < 3; ++i) v.tgt[i] += F[i] * step;
+                    v.dist = minDist;
+                } else v.dist = std::min(sr.radius() * 30.f, nd);
+            }
+            if (lx != 0.f) for (int i = 0; i < 3; ++i) v.tgt[i] += right[i] * lx * v.dist * 0.7f * dt;
+
+            // ---- duas vistas (off-axis: o ponto de foco fica no plano da tela) ----
+            const int buf = encTh.acquire();
+            if (encTh.failed) return Next::Quit;
+            const auto t0 = clk::now();
+            const uint16_t capMs = (uint16_t)((nowUs() / 1000) & 0xFFFF);
+            const float fx = (W * 0.5f) / std::tan(55.f * 3.14159265f / 360.f);  // campo de visao horizontal de 55 graus
+            const float sep = v.dist * 0.04f * (c.maxDisp / 60.f);              // distancia entre os olhos
+            const float focus = v.dist * (0.4f + 2.1f * c.conv);                 // distancia que fica no plano da tela
+            const bool mono = c.mode2d;
+            for (int eye = 0; eye < (mono ? 1 : 2); ++eye) {
+                SplatCam cam{};
+                for (int i = 0; i < 3; ++i) { cam.R[i] = right[i]; cam.R[3 + i] = down[i]; cam.R[6 + i] = F[i]; }
+                const float side = mono ? 0.f : ((eye == 0) != c.swapEyes ? -0.5f : 0.5f);
+                for (int i = 0; i < 3; ++i) cam.pos[i] = v.tgt[i] - F[i] * v.dist + right[i] * side * sep;
+                cam.fx = cam.fy = fx;
+                cam.cx = W * 0.5f - side * sep * fx / focus;
+                cam.cy = H * 0.5f;
+                cam.w = W;
+                cam.h = H;
+                sr.render(cam, pipe.out[buf], pipe.pitch, eye * W, stream);
+            }
+            cudaStreamSynchronize(stream);
+            const double procMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            renderMs = renderMs * 0.9 + procMs * 0.1;
+            if (!encodeAndSend(buf, mono, c.fps, procMs, capMs)) return Next::Quit;
+            char extra[64];
+            snprintf(extra, sizeof(extra), " | splats %.1f ms", renderMs);
+            stats.print(pipe, net, extra);
+        }
+    };
+
     Next nx = openPath.empty() ? Next::Desktop : Next::Open;
     while (nx != Next::Quit) {
         if (nx == Next::Open) {
             std::string f = openPath;
-            nx = runPlayer(f);
+            nx = isSplatFile(f) ? runSplat(f) : runPlayer(f);
             clearSubtitle();
         } else {
             nx = runDesktop();

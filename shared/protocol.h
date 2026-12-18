@@ -65,8 +65,10 @@ constexpr int kAmbW = 64, kAmbH = 36, kAmbRowsPerPkt = 7;
 
 // Status
 // ST_INPUT_FULL (com ST_INPUT_SBS): area de trabalho em Full SBS (cada olho com a proporcao inteira).
+// ST_SPLAT: o servidor esta mostrando uma cena de gaussian splats (os analogicos movem a camera).
 enum : uint8_t { ST_PLAYER = 1, ST_PAUSED = 2, ST_INPUT_SBS = 4, ST_INPUT_OU = 8, ST_INPUT_GAME = 16, ST_GAME_LIVE = 32,
-                 ST_INPUT_FULL = 64 };
+                 ST_INPUT_FULL = 64, ST_SPLAT = 128 };
+enum : uint32_t { SPLAT_BTN_RESET = 1, SPLAT_BTN_UP = 2 };  // volta a camera inicial; troca o eixo "para cima" da cena
 
 enum : uint16_t {
     CMD_TOGGLE_2D  = 1,  // alterna 2D/3D
@@ -84,6 +86,7 @@ enum : uint16_t {
     CMD_GLOBE      = 12, // (nao usado mais)
     CMD_PIC        = 13, // payload = PicCfg: ajustes de imagem aplicados no PC antes do NVENC
     CMD_SET_VIDEO  = 14, // payload = VideoMode: resolucao e fps do stream (o servidor se reinicia sozinho, ~5 s)
+    CMD_SPLAT_INPUT = 15, // modo splat: payload = 4 floats (analogicos lx, ly, rx, ry); frameId = botoes (SPLAT_BTN_*)
 };
 
 // Ajustes de imagem do Pico, aplicados pela GPU do PC na imagem final (o Pico so exibe).

@@ -58,6 +58,7 @@ public:
     bool takeCfg(proto::StreamCfg& c);
     void sendCfg(const proto::StreamCfg& c);
     bool takeVideoMode(proto::VideoMode& v);  // nova resolucao/fps pedida pelo Pico
+    uint32_t splatInput(float sticks[4]);     // modo splat: analogicos atuais; retorna os botoes desde a ultima chamada
     bool pic(proto::PicCfg& p);  // ajustes de imagem atuais do Pico (false = ainda nao chegaram)
 
 private:
@@ -89,6 +90,9 @@ private:
     proto::PicCfg pic_{};
     bool picValid_ = false;
     proto::VideoMode vmode_{};
+    float splatStick_[4] = {0, 0, 0, 0};
+    unsigned long long splatT_ = 0;
+    uint32_t splatBtn_ = 0;
     bool vmodeNew_ = false;
 
     SOCKET sock_ = INVALID_SOCKET;

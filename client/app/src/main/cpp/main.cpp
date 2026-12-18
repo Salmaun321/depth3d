@@ -126,7 +126,8 @@ struct App {
     float recH = 2160.f;
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction actStickR = XR_NULL_HANDLE, actStickL = XR_NULL_HANDLE, actA = XR_NULL_HANDLE, actB = XR_NULL_HANDLE;
-    XrAction actX = XR_NULL_HANDLE, actY = XR_NULL_HANDLE;
+    XrAction actX = XR_NULL_HANDLE, actY = XR_NULL_HANDLE, actGrip = XR_NULL_HANDLE;
+    bool splatSent = false;  // modo splat: ultimo envio dos analogicos foi diferente de zero
     bool prevA = false, prevB = false, prevX = false, prevY = false, seekArmed = true;
     Receiver* rx = nullptr;
     XrSwapchain bgSwapchain = XR_NULL_HANDLE;
@@ -777,6 +778,7 @@ static bool initXr(App& s) {
     mkAction("botao_x", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actX);
     mkAction("botao_y", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actY);
     mkAction("menu", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actMenu);
+    mkAction("grip", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.actGrip);
     auto path = [&](const char* str) { XrPath p = XR_NULL_PATH; xrStringToPath(s.instance, str, &p); return p; };
     const XrActionSuggestedBinding binds[] = {
         {s.actStickR, path("/user/hand/right/input/thumbstick")},
@@ -787,14 +789,21 @@ static bool initXr(App& s) {
         {s.actY, path("/user/hand/left/input/y/click")},
         {s.actMenu, path("/user/hand/right/input/thumbstick/click")},
         {s.actMenu, path("/user/hand/left/input/thumbstick/click")},
+        {s.actGrip, path("/user/hand/right/input/squeeze/value")},
+        {s.actGrip, path("/user/hand/left/input/squeeze/value")},
     };
+    const uint32_t nBinds = sizeof(binds) / sizeof(binds[0]);
     for (const char* prof : {"/interaction_profiles/bytedance/pico4_controller",
                              "/interaction_profiles/oculus/touch_controller"}) {
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         sb.interactionProfile = path(prof);
         sb.suggestedBindings = binds;
-        sb.countSuggestedBindings = sizeof(binds) / sizeof(binds[0]);
+        sb.countSuggestedBindings = nBinds;
         XrResult r = xrSuggestInteractionProfileBindings(s.instance, &sb);
+        if (XR_FAILED(r)) {  // runtime sem o grip nesse perfil: segue sem ele (os outros botoes continuam)
+            sb.countSuggestedBindings = nBinds - 2;
+            r = xrSuggestInteractionProfileBindings(s.instance, &sb);
+        }
         LOG("Bindings %s: %d", prof, r);
     }
     XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
@@ -2082,12 +2091,42 @@ static void handleInput(App& s, float dt) {
 
     const XrVector2f r = vec(s.actStickR), l = vec(s.actStickL);
     const bool a = btn(s.actA), b = btn(s.actB), x = btn(s.actX), y = btn(s.actY);
+    const bool grip = btn(s.actGrip);
+    // Modo splat: os analogicos movem a camera da cena no PC (com o grip apertado, voltam a ajustar a tela)
+    const bool splat = s.rx && s.rx->status().valid && (s.rx->status().flags & proto::ST_SPLAT);
+    const bool splatCam = splat && !grip && !s.br.open;
     if (y && !s.prevY && s.rx) s.rx->sendCommand(proto::CMD_TOGGLE_2D);
-    if (x && !s.prevX && s.rx) s.rx->sendCommand(proto::CMD_PLAY_PAUSE);
+    if (x && !s.prevX && s.rx && !s.br.open) {
+        if (splat) s.rx->sendCommand(proto::CMD_SPLAT_INPUT, (int32_t)proto::SPLAT_BTN_UP);
+        else s.rx->sendCommand(proto::CMD_PLAY_PAUSE);
+    }
     s.prevX = x;
     s.prevY = y;
+    if (s.rx && splat) {
+        const float st[4] = {splatCam ? l.x : 0.f, splatCam ? l.y : 0.f, splatCam ? r.x : 0.f, splatCam ? r.y : 0.f};
+        const bool any = st[0] != 0 || st[1] != 0 || st[2] != 0 || st[3] != 0;
+        int32_t bt = 0;
+        if (splatCam && b && !s.prevB) bt |= proto::SPLAT_BTN_RESET;
+        if (any || s.splatSent || bt) s.rx->sendCommand(proto::CMD_SPLAT_INPUT, bt, std::string((const char*)st, sizeof(st)));
+        s.splatSent = any;
+        if (splatCam) {  // a camera usa os analogicos; A ainda troca o fundo
+            if (a && !s.prevA) {
+                int pos = 0;
+                for (int i = 0; i < kBgCycleN; ++i) if (kBgCycle[i] == s.set.bg) pos = i;
+                s.set.bg = kBgCycle[(pos + 1) % kBgCycleN];
+                s.ambRendered = false;
+                saveSettings(s);
+            }
+            const bool menu = btn(s.actMenu);
+            if (menu && !s.prevMenu) toggleBrowser(s);
+            s.prevMenu = menu;
+            s.prevA = a;
+            s.prevB = b;
+            return;
+        }
+    }
     // analogico esquerdo para os lados: pula 10 s (um pulo por empurrao)
-    if (fabsf(l.x) > 0.7f && s.seekArmed && s.rx) { s.rx->sendCommand(proto::CMD_SEEK, l.x > 0 ? 10 : -10); s.seekArmed = false; }
+    if (!splat && fabsf(l.x) > 0.7f && s.seekArmed && s.rx) { s.rx->sendCommand(proto::CMD_SEEK, l.x > 0 ? 10 : -10); s.seekArmed = false; }
     if (fabsf(l.x) < 0.3f) s.seekArmed = true;
     const bool menu = btn(s.actMenu);
     if (menu && !s.prevMenu) toggleBrowser(s);

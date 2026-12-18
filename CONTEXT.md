@@ -159,6 +159,19 @@ PC (depth3d_server.exe)                                        Pico 4 (app nativ
 - **Pico:** taxa de atualização via `XR_FB_display_refresh_rate` (`Settings::refresh`, 0 = automática: múltiplo exato do fps do
   stream, senão a maior).
 
+## 7d. Modo splat (gaussian splats)
+
+- Abrir um `.ply` (3DGS/Postshot/SuperSplat sem compressão) ou `.splat` pelo navegador do Pico, arrastando no .exe ou com
+  `--splat arquivo`. `server/src/splat.cu`: leitor + rasterizador CUDA próprio (só renderização, esquema do 3DGS: projeção EWA,
+  blocos 16x16, radix sort do CUB por bloco+profundidade, mistura de frente para trás, SH até grau 3). Saída BGRA direto em
+  `pipe.out`, uma vista por olho (câmeras off-axis: foco no plano da tela), depois o NVENC normal.
+- Câmera orbital (`SplatOrbit`): centro = mediana das posições, distância inicial = 1,6 × raio (80% das gaussianas).
+  Força 3D → distância entre os olhos (4% da distância a 60 px), convergência → plano de foco (0,4..2,5 × distância).
+  Campo de visão horizontal de 55°.
+- Pico: status `ST_SPLAT`; analógicos vão em `CMD_SPLAT_INPUT` (4 floats; botões `SPLAT_BTN_RESET`/`SPLAT_BTN_UP`).
+  Direito gira, esquerdo aproxima (passa a andar para frente quando chega perto do centro) e desloca; B volta a câmera;
+  X troca o eixo "para cima" (-Y, +Y, +Z, -Z, +X, -X); segurando o grip os analógicos voltam a ajustar a tela.
+
 ## 8. Decisões e lições (importante)
 
 - **Mapa de QP "mais bits no centro":** quebrava a divisão do frame entre os 2 NVENC (21,7 ms/frame, ~47 fps em 7680x2160). **Removido.** Não forçar `maxCUSize`.
